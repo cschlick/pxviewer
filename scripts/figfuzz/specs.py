@@ -1496,6 +1496,54 @@ def corpus(data_dir, seed=0):
               "before sessions, servers, kernel clients or execution; valid "
               "helpers still behave truthfully.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("y01-cli-entrypoint-boundaries", "CLI entrypoint boundaries",
+              "Exercise __main__.main dispatch for create-view, serve-demo, "
+              "volume-demo, live-volume-demo, model and desktop commands with "
+              "malformed atom counts, frame rates, shapes, periods, paths and "
+              "ports. Bad arguments must fail before sessions, servers, file "
+              "creation or busy loops; valid dispatch still reaches helpers.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("y02-volume-demo-boundaries", "Volume demo helper boundaries",
+              "Exercise volume_demos.make_demo_grids/create_volume_demo/"
+              "run_volume_demo/run_live_volume_demo with malformed names, "
+              "grid shapes, voxel sizes, endpoints, serve flags and periods. "
+              "Bad inputs must fail before grids, tempdirs, maps, sessions or "
+              "server threads; valid demo files stay relative and finite.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("y03-api-guide-boundaries", "API guide schema boundaries",
+              "Exercise api_guide.build_groups/ApiGuide/find/full and its "
+              "repr/html rendering with malformed classes, categories, group "
+              "rows, titles, filter text and embedded markup. Bad inputs must "
+              "fail before misleading introspection; valid rows and escaping "
+              "stay exact.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("y04-gpu-process-boundaries", "GPU and display process boundaries",
+              "Exercise gpu.resolve_mode/configure/on_webgl_missing/"
+              "on_renderer_unavailable/ensure_display with malformed modes, "
+              "callbacks, finder/spawn hooks, timeouts and cache data. Bad "
+              "inputs must fail before environment mutation, cache writes, "
+              "process spawns or restarts; valid fake hooks still work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("y05-headless-viewport-boundaries", "Headless viewport boundaries",
+              "Exercise browser.BrowserViewport/try_browser_viewport/load "
+              "with malformed widths, heights, timeouts, URLs and keyword "
+              "arguments. Bad inputs must fail before browser threads, "
+              "subprocesses or navigation; missing optional Playwright remains "
+              "an honest degraded viewport.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("y06-desktop-helper-boundaries", "Desktop helper boundaries",
+              "Exercise desktop icon names, range-slider values, index runs, "
+              "label/source functions, file-manager reveals and event-filter "
+              "callbacks with malformed names, paths, numbers, callbacks and "
+              "sessions. Bad inputs must fail before file access, subprocesses "
+              "or state mutation; valid helpers still behave.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

@@ -26,12 +26,16 @@ if not have("numpy"):
 import numpy as np                                   # noqa: E402
 
 from pxviewer import appserver                       # noqa: E402
+from pxviewer.volume import read_volume             # noqa: E402
 from pxviewer.volume_demos import (                  # noqa: E402
     VOLUME_DEMOS,
     _VolumeDemoHandler,
     _VolumeDemoServer,
     create_volume_demo,
     list_volume_demos,
+    make_demo_grids,
+    run_live_volume_demo,
+    run_volume_demo,
 )
 
 SHAPE = (16, 16, 16)          # small enough that every demo can be built in a loop
@@ -118,6 +122,50 @@ def exercise_an_unknown_demo_is_rejected():
                 mrc_path=os.path.join(path, "volume.mrc"),
                 mvsj_path=os.path.join(path, "volume.mvsj"))
         assert "unknown volume demo" in str(e.value)
+
+
+def exercise_demo_boundaries_fail_before_grids_or_files():
+    """A bad shape, path or view option must not spend memory on a grid or
+    leave a first map behind when a later volume option fails."""
+    for shape in ("abc", (8,), (8, 8, 0), (8, 8, -1),
+                  (8, 8, True), (8.5, 8, 8)):
+        with raises(ValueError):
+            make_demo_grids("gaussian", shape=shape)
+
+    with tmp_dir() as path:
+        mrc = os.path.join(path, "volume.mrc")
+        mvsj = os.path.join(path, "volume.mvsj")
+        for kwargs in (
+                {"mrc_path": 3},
+                {"mvsj_path": path},
+                {"voxel_size": float("nan")},
+                {"shape": (4, 4, 0)},
+                {"write_kwargs": {"bogus": 1}},
+                {"view_kwargs": {"bogus": 1}},
+                {"view_kwargs": {3: "x"}}):
+            call = {"mrc_path": mrc, "mvsj_path": mvsj, "shape": (4, 4, 4)}
+            call.update(kwargs)
+            with raises(ValueError):
+                create_volume_demo("gaussian", **call)
+            assert not os.path.exists(mrc)
+            assert not os.path.exists(mvsj)
+
+        # The write-kwargs seam is real: a custom voxel size lands in the map.
+        create_volume_demo(
+            "gaussian", mrc_path=mrc, mvsj_path=mvsj, shape=(4, 4, 4),
+            write_kwargs={"voxel_size": 2.5})
+        assert approx_equal(read_volume(mrc)["voxel_size"], (2.5, 2.5, 2.5))
+
+    for call in (
+            lambda: run_volume_demo("gaussian", serve="yes"),
+            lambda: run_volume_demo("gaussian", shape=(4, 4, 0)),
+            lambda: run_volume_demo("gaussian", host=""),
+            lambda: run_volume_demo("gaussian", port=True),
+            lambda: run_live_volume_demo(shape=(4, 4, 0)),
+            lambda: run_live_volume_demo(period=float("nan")),
+            lambda: run_live_volume_demo(ws_port=-1)):
+        with raises(ValueError):
+            call()
 
 
 def exercise_the_demo_server_serves_the_scene_and_the_frontend():

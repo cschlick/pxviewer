@@ -14,8 +14,10 @@ volumes, clips, jobs.
 
 from __future__ import annotations
 
+import html
 import inspect
 import re
+from collections.abc import Mapping
 from typing import List, Optional, Tuple
 
 # `:class:`Selection`` -> `Selection`; then drop stray reST backticks.
@@ -127,10 +129,77 @@ def _row(name: str, obj, prefix: str) -> Optional[Row]:
     return None
 
 
-def build_groups(cls, categories=None, prefix: str = "session") -> List[Group]:
-    """Introspect ``cls`` into ``[(category, [(name, signature, doc)])]``."""
+def _text(value, label: str, *, nonempty: bool = True) -> str:
+    if not isinstance(value, str) or (nonempty and not value):
+        raise ValueError(f"{label} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _categories(categories, prefix: str) -> List[Tuple[str, List[str]]]:
     if categories is None:
         categories = _APP_CATEGORIES if prefix == "app" else _SESSION_CATEGORIES
+    if isinstance(categories, (str, bytes, Mapping)):
+        raise ValueError("guide categories must be a sequence")
+    try:
+        supplied = list(categories)
+    except TypeError as exc:
+        raise ValueError("guide categories must be a sequence") from exc
+    normalized = []
+    for item in supplied:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError("guide categories must be (name, methods) pairs")
+        category, names = item
+        category = _text(category, "guide category")
+        if isinstance(names, (str, bytes, Mapping)):
+            raise ValueError("guide category methods must be a sequence")
+        try:
+            method_names = list(names)
+        except TypeError as exc:
+            raise ValueError("guide category methods must be a sequence") from exc
+        normalized.append((
+            category,
+            [_text(name, "guide method name") for name in method_names]))
+    return normalized
+
+
+def _groups(groups) -> List[Group]:
+    if isinstance(groups, (str, bytes, Mapping)):
+        raise ValueError("guide groups must be a sequence")
+    try:
+        supplied = list(groups)
+    except TypeError as exc:
+        raise ValueError("guide groups must be a sequence") from exc
+    normalized = []
+    for item in supplied:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError("guide groups must be (category, rows) pairs")
+        category, rows = item
+        category = _text(category, "guide category")
+        if isinstance(rows, (str, bytes, Mapping)):
+            raise ValueError("guide rows must be a sequence")
+        try:
+            row_items = list(rows)
+        except TypeError as exc:
+            raise ValueError("guide rows must be a sequence") from exc
+        normalized_rows = []
+        for row in row_items:
+            if not isinstance(row, (tuple, list)) or len(row) != 3:
+                raise ValueError("guide rows must be (name, signature, doc) triples")
+            name, signature, doc = row
+            normalized_rows.append((
+                _text(name, "guide method name"),
+                _text(signature, "guide signature"),
+                _text(doc, "guide description", nonempty=False)))
+        normalized.append((category, normalized_rows))
+    return normalized
+
+
+def build_groups(cls, categories=None, prefix: str = "session") -> List[Group]:
+    """Introspect ``cls`` into ``[(category, [(name, signature, doc)])]``."""
+    if not inspect.isclass(cls):
+        raise ValueError(f"guide class must be a class, got {cls!r}")
+    prefix = _text(prefix, "guide prefix")
+    categories = _categories(categories, prefix)
     groups: List[Group] = []
     seen = set()
     for category, names in categories:
@@ -158,14 +227,14 @@ class ApiGuide:
     """A self-printing overview of the API (bound as ``api`` in the console)."""
 
     def __init__(self, cls=None, groups: Optional[List[Group]] = None, title: str = "pxviewer API"):
+        self._title = _text(title, "guide title")
         if groups is None:
             if cls is None:
                 from .live import LiveSession
 
                 cls = LiveSession
             groups = build_groups(cls, prefix=self._prefix_for(cls))
-        self._groups = groups
-        self._title = title
+        self._groups = _groups(groups)
 
     @staticmethod
     def _prefix_for(cls) -> str:
@@ -188,7 +257,7 @@ class ApiGuide:
 
     def find(self, text: str) -> "ApiGuide":
         """A filtered guide: rows whose name or description contains ``text``."""
-        t = text.lower()
+        t = _text(text, "guide filter", nonempty=False).lower()
         filtered = [
             (category, matched)
             for category, rows in self._groups
@@ -214,22 +283,25 @@ class ApiGuide:
         return "\n".join(lines)
 
     def _repr_html_(self) -> str:
+        title = html.escape(self._title)
         parts = [
             f'<div style="font-family:sans-serif">'
-            f'<div style="font-weight:600;margin-bottom:2px">{self._title}</div>'
+            f'<div style="font-weight:600;margin-bottom:2px">{title}</div>'
             f'<div style="color:#666;font-size:90%;margin-bottom:8px">'
             f'call <code>session.name(…)</code> or <code>app.name(…)</code> &middot; '
             f'help <code>name?</code></div>'
         ]
         for category, rows in self._groups:
-            parts.append(f'<div style="font-weight:600;margin-top:8px">{category}</div>')
+            parts.append(
+                f'<div style="font-weight:600;margin-top:8px">'
+                f'{html.escape(category)}</div>')
             parts.append('<table style="border-collapse:collapse">')
             for name, sig, doc in rows:
                 parts.append(
                     '<tr>'
                     f'<td style="padding:1px 12px 1px 8px;white-space:nowrap">'
-                    f'<code>{sig}</code></td>'
-                    f'<td style="padding:1px 0;color:#333">{doc}</td>'
+                    f'<code>{html.escape(sig)}</code></td>'
+                    f'<td style="padding:1px 0;color:#333">{html.escape(doc)}</td>'
                     '</tr>'
                 )
             parts.append('</table>')

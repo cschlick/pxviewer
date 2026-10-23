@@ -335,6 +335,23 @@ def _first_line(exc: Exception) -> str:
     return text.splitlines()[0].strip()
 
 
+def _validated_mcp_port(mcp_port):
+    if mcp_port is None:
+        return None
+    if isinstance(mcp_port, bool):
+        raise ValueError(
+            f"MCP port must be an integer in [1, 65535], got {mcp_port!r}")
+    try:
+        mcp_port = operator.index(mcp_port)
+    except TypeError as exc:
+        raise ValueError(
+            f"MCP port must be an integer in [1, 65535], got {mcp_port!r}") from exc
+    if not 1 <= mcp_port <= 65535:
+        raise ValueError(
+            f"MCP port must be in [1, 65535], got {mcp_port!r}")
+    return int(mcp_port)
+
+
 def _bipolar_map(stats: dict) -> bool:
     """Whether a loaded grid is a difference map by content — a real negative
     lobe, not an ordinary map's noise floor.
@@ -439,19 +456,7 @@ class AppCore:
                 not callable(getattr(viewport, method, None))
                 for method in ("load", "close")):
             raise ValueError("viewport must provide load() and close()")
-        if mcp_port is not None:
-            if isinstance(mcp_port, bool):
-                raise ValueError(
-                    f"MCP port must be an integer in [1, 65535], got {mcp_port!r}")
-            try:
-                mcp_port = operator.index(mcp_port)
-            except TypeError as exc:
-                raise ValueError(
-                    f"MCP port must be an integer in [1, 65535], got {mcp_port!r}") from exc
-            if not 1 <= mcp_port <= 65535:
-                raise ValueError(
-                    f"MCP port must be in [1, 65535], got {mcp_port!r}")
-            mcp_port = int(mcp_port)
+        mcp_port = _validated_mcp_port(mcp_port)
 
         # QCoreApplication, not QApplication: the core only needs the QObject
         # machinery — bridge signals and the GUI-thread invoker marshal work
@@ -3849,7 +3854,7 @@ class AppCore:
     def _serve_tug(self, mid: str, action: str, atom: int, target,
                    settle_animation: bool = True) -> None:
         """Apply one drag message. On the tug worker's thread."""
-        entry = self._model_entry(mid)
+        entry = self._model_entry(mid, missing_ok=True)
         if entry is None:
             # The model was unloaded mid-drag. Nothing left to move — and if this was the
             # model being dragged, close the drag out so its Tug (which holds the now-gone
@@ -9205,6 +9210,8 @@ def run_core(host: str = "127.0.0.1", port: int = 5173,
     installed (screenshots work either way over the wire; without a browser
     host everything but pixels runs).
     """
+    _validated_endpoint(host, port)
+    _validated_mcp_port(mcp_port)
     from .browser import try_browser_viewport
 
     app = AppCore(host=host, port=port, viewport=try_browser_viewport(),

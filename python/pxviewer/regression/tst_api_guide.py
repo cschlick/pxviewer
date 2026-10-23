@@ -9,6 +9,8 @@ from __future__ import absolute_import, division, print_function
 
 import sys
 
+from libtbx.test_utils import raises
+
 from pxviewer.api_guide import ApiGuide, build_groups
 from pxviewer.regression.tst_utils import _exercise_selected, have
 
@@ -84,6 +86,35 @@ def exercise_html_rendering():
     html = ApiGuide(Stand_in)._repr_html_()
     assert "<table" in html
     assert "session.color_by" in html
+
+
+def exercise_guide_boundaries_are_validated_before_introspection():
+    """The console can build a custom guide; malformed rows must not become
+    traceback text or executable markup in its HTML representation."""
+    for call in (
+            lambda: build_groups(3),
+            lambda: build_groups(Stand_in, prefix=3),
+            lambda: build_groups(Stand_in, categories=3),
+            lambda: build_groups(Stand_in, categories=[(3, ["select"])]),
+            lambda: build_groups(Stand_in, categories=[("x", "select")]),
+            lambda: ApiGuide(groups=3),
+            lambda: ApiGuide(groups=[("x", [("n", "sig")])]),
+            lambda: ApiGuide(groups=[], title=3)):
+        with raises(ValueError):
+            call()
+
+    with raises(ValueError):
+        ApiGuide(Stand_in).find(3)
+    with raises(ValueError):
+        ApiGuide(Stand_in).find(True)
+
+    guide = ApiGuide(groups=[(
+        "<category>", [("<name>", "session.<x>", "<script>alert(1)</script>")])],
+        title="<title>")
+    rendered = guide._repr_html_()
+    assert "<script>" not in rendered
+    assert "&lt;script&gt;" in rendered
+    assert "&lt;category&gt;" in rendered
 
 
 def exercise_the_real_livesession_is_mostly_categorized():

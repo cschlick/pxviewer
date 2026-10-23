@@ -10,13 +10,15 @@ the change landed, and the scene was not rebuilt to land it.
 from __future__ import absolute_import, division, print_function
 
 import contextlib
+import os
+import subprocess
 import sys
 
 from libtbx.test_utils import approx_equal, raises
 
 from pxviewer.regression.tst_utils import (closing_modals, data_path,
     dispose, _exercise_selected, have, process_events, qt_application,
-    shipped_defaults, skip)
+    shipped_defaults, skip, tmp_dir)
 
 if not have("PySide6.QtWebEngineWidgets", "websockets", "numpy"):
     skip("PySide6 QtWebEngine / websockets not available")
@@ -32,7 +34,9 @@ from PySide6.QtWidgets import (                      # noqa: E402
 
 from pxviewer.desktop import (                       # noqa: E402
     _CUSTOM_COLOR, _MODEL_REP_OPTIONS, _TREE_MAX_HEIGHT, _TREE_MIN_HEIGHT,
-    _VOLUME_COLORS, DesktopApp, _make_range_slider)
+    _VOLUME_COLORS, DesktopApp, ViewportWindow, _line_icon,
+    _make_close_filter, _make_range_slider, _reveal_in_file_manager,
+    run_desktop)
 from pxviewer.live import LiveSession                # noqa: E402
 from pxviewer.volume_io import DEFAULT_ISO_SIGMA, VolumeData   # noqa: E402
 
@@ -1036,6 +1040,65 @@ def exercise_the_range_slider_has_two_handles():
     assert slider.values() == (0.2, 0.2)
     slider.set_values(-1.0, 5.0)                         # out of range clamps
     assert slider.values() == (0.0, 1.0)
+
+
+def exercise_desktop_helpers_validate_before_side_effects():
+    """Icon names are asset keys, not paths; reveal() is a real subprocess;
+    and widget callbacks have to be callable before an event ever fires."""
+    for args in (
+            ("../icons/eye", "#000000"), (3, "#000000"),
+            ("", "#000000"), ("eye", "not-a-color")):
+        with raises(ValueError):
+            _line_icon(*args)
+    with raises(ValueError):
+        _line_icon("eye", "#000000", size=0)
+    assert _line_icon("eye", "#000000") is not None
+
+    slider = _make_range_slider()()
+    for values in ((float("nan"), 0.5), (True, 0.5), ("0.5", 0.5)):
+        with raises(ValueError):
+            slider.set_values(*values)
+    with raises(ValueError):
+        slider.set_values(0.1, 0.2, notify=1)
+
+    calls = []
+    saved_popen = subprocess.Popen
+    subprocess.Popen = lambda argv, *a, **k: calls.append(argv)
+    try:
+        for path in (3, "", {}, "/definitely/missing/file.pdb"):
+            with raises(ValueError):
+                _reveal_in_file_manager(path)
+        assert calls == []
+        with tmp_dir() as directory:
+            path = os.path.join(directory, "x.cif")
+            with open(path, "w") as handle:
+                handle.write("data_x\n")
+            _reveal_in_file_manager(path)
+        assert calls and calls[0][-1].endswith("x.cif")
+    finally:
+        subprocess.Popen = saved_popen
+
+    with raises(ValueError):
+        _make_close_filter(3)
+
+    viewport = ViewportWindow.__new__(ViewportWindow)
+    with raises(ValueError):
+        viewport.load(None)
+    with raises(ValueError):
+        viewport.load("javascript:alert(1)")
+    with raises(ValueError):
+        viewport.run_javascript(3)
+    with raises(ValueError):
+        viewport.run_javascript("1", callback=3)
+
+    for call in (
+            lambda: DesktopApp(host=3),
+            lambda: DesktopApp(can_hide=1),
+            lambda: DesktopApp(mcp_port=True),
+            lambda: run_desktop(port=-1),
+            lambda: run_desktop(mcp_port=0)):
+        with raises(ValueError):
+            call()
 
 
 def exercise_clipping_is_per_object():

@@ -12,6 +12,8 @@ import contextlib
 import os
 import sys
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import (closing_modals, data_path,
     dispose, _exercise_selected, have, process_events, qt_application,
     shipped_defaults, skip, tmp_dir)
@@ -24,7 +26,8 @@ qt_application()
 from PySide6.QtCore import Qt                    # noqa: E402
 
 from pxviewer.desktop import (                   # noqa: E402
-    DesktopApp, _make_atom_table_model, _make_restraint_table_model, _runs)
+    DesktopApp, _atom_label_fn, _geostd_source_fn, _make_atom_table_model,
+    _make_component_table_model, _make_restraint_table_model, _runs)
 from pxviewer.live import LiveSession            # noqa: E402
 
 #: Three atoms of one residue, with distinct B-factors so a column can be told apart from
@@ -89,6 +92,47 @@ def exercise_runs_collapses_contiguous_indices():
     """Selections go on the wire as ranges, so scattered picks must collapse."""
     assert list(_runs([3, 1, 2, 2, 5])) == [(1, 3), (5, 5)]
     assert list(_runs([])) == []
+
+
+def exercise_runs_rejects_indices_it_would_otherwise_truncate():
+    for indices in ([True], [1.7], ["x"], "12", {1: "a"}):
+        with raises(ValueError):
+            list(_runs(indices))
+
+
+def exercise_table_helpers_validate_atom_indices():
+    """A bool or float atom index is not a small off-by-one: it names the wrong atom."""
+    with three_atom_session() as session:
+        label = _atom_label_fn(session)
+        assert label(1) == "A/ALA1/CA"
+        for i in (True, 1.5, "1", -1, 3):
+            with raises(ValueError):
+                label(i)
+
+        source = _geostd_source_fn(session)
+        text, _path = source([0, 1, 2])
+        assert text == "ALA"
+        for indices in ("01", {0: "a"}, [True], [0.5], [-1], [3]):
+            with raises(ValueError):
+                source(indices)
+
+        atom_model = _make_atom_table_model()
+        atom_model.set_session(session)
+        atom_model.set_filter([2, 0])
+        assert [atom_model.row_atom(r) for r in range(atom_model.rowCount())] == [0, 2]
+        for indices in ([True], [0.5], ["0"], "02", {0: "a"}):
+            with raises(ValueError):
+                atom_model.set_filter(indices)
+        assert [atom_model.row_atom(r) for r in range(atom_model.rowCount())] == [0, 2]
+
+        component_model = _make_component_table_model()
+        component_model.set_session(session)
+        component_model.set_filter([0])
+        assert component_model.rowCount() == 1
+        for indices in ([False], [0.5], ["0"], "0", {0: "a"}):
+            with raises(ValueError):
+                component_model.set_filter(indices)
+        assert component_model.rowCount() == 1
 
 
 # -- the atoms table ----------------------------------------------------------

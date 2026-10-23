@@ -17,6 +17,7 @@ from __future__ import annotations
 import signal
 import json
 import math
+import operator
 import os
 import sys
 import threading
@@ -36,7 +37,7 @@ from .loader import (
     sample_structure_path,
 )
 from .palettes import suggested_colors
-from .webapp import Webapp
+from .webapp import Webapp, _validated_endpoint
 
 # Shared with the core (single definition lives in appcore).
 from .appcore import (
@@ -55,6 +56,7 @@ from .appcore import (
     _TUG_SETTLE_DURATION,
     _VALUE_PALETTE,
     _make_bridge,
+    _validated_mcp_port,
     _rep_shows_atoms,
 )
 
@@ -168,6 +170,40 @@ _SPLASH_SIDE = 320  # logical px; scaled from the 512px icon for the screen's pi
 _SPLASH_MAX_MS = 15000  # never leave the splash up if the page never reports a load
 
 
+def _nonempty_text(value, label: str) -> str:
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ValueError(f"{label} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _icon_name(name: str) -> str:
+    if (not isinstance(name, str) or not name
+            or any(not (c.isalnum() or c in "-_") for c in name)):
+        raise ValueError(f"icon name must contain only letters, digits, '-' or '_', got {name!r}")
+    return name
+
+
+def _unit_value(value, label: str) -> float:
+    if isinstance(value, (bool, np.bool_, str, bytes)):
+        raise ValueError(f"{label} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return min(max(number, 0.0), 1.0)
+
+
+def _strict_index(value, label: str = "index") -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        return int(operator.index(value))
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+
+
 def _app_icon():
     """The pxviewer window/dock icon as a QIcon, or None if the asset is missing."""
     from PySide6.QtGui import QIcon
@@ -186,6 +222,7 @@ def _set_macos_process_name(name: str = "pxviewer") -> None:
     dependency) right after QApplication exists, before the menubar is
     assembled. A no-op off darwin or if the runtime is unavailable.
     """
+    name = _nonempty_text(name, "macOS process name")
     if sys.platform != "darwin":
         return
     try:
@@ -273,9 +310,21 @@ def _line_icon(name: str, color, size: int = 20, selected_color=None):
     ``selected_color`` adds a QIcon Selected-mode rendering — item views use it
     automatically on selected rows, where the normal tint would sit dark-on-dark
     against the highlight."""
+    name = _icon_name(name)
+    size = _strict_index(size, "icon size")
+    if size <= 0:
+        raise ValueError(f"icon size must be positive, got {size!r}")
     from PySide6.QtCore import QByteArray, Qt
     from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
     from PySide6.QtSvg import QSvgRenderer
+
+    color = QColor(color)
+    if not color.isValid():
+        raise ValueError("icon color must be a valid Qt color")
+    if selected_color is not None:
+        selected_color = QColor(selected_color)
+        if not selected_color.isValid():
+            raise ValueError("selected icon color must be a valid Qt color")
 
     path = _CUSTOM_ICONS_DIR / f"{name}.svg"
     if not path.exists():
@@ -305,6 +354,10 @@ def _icon_img_tag(label, name: str) -> str:
     """An ``<img>`` tag for icon ``name`` — rendered into the label's document as a
     resource, tinted to its text color, sized to cap alongside the line. Lets coach
     text show the actual button glyph it is naming (``{icon:eye-off}``)."""
+    name = _icon_name(name)
+    if any(not callable(getattr(label, method, None))
+           for method in ("fontMetrics", "palette", "document")):
+        raise ValueError("icon label must be a Qt label-like object")
     from PySide6.QtCore import QByteArray, Qt, QUrl
     from PySide6.QtGui import QImage, QPainter, QTextDocument
     from PySide6.QtSvg import QSvgRenderer
@@ -351,6 +404,10 @@ _ACCENTS = {
 
 def _accent(widget, name: str) -> str:
     """The shade of a semantic accent (see :data:`_ACCENTS`) for ``widget``'s current theme."""
+    if name not in _ACCENTS:
+        raise ValueError(f"unknown accent {name!r}")
+    if not callable(getattr(widget, "palette", None)):
+        raise ValueError("accent widget must provide palette()")
     from PySide6.QtGui import QPalette
 
     light, dark = _ACCENTS[name]
@@ -395,6 +452,10 @@ def _tab_hover_filter(tabbar, on_hover):
     """A QObject event filter, parented to ``tabbar``, that calls ``on_hover(index)`` with
     the tab under the pointer (or -1 on leave). Defined lazily so the module imports without
     a running QApplication."""
+    if not callable(on_hover):
+        raise ValueError("tab hover callback must be callable")
+    if not callable(getattr(tabbar, "tabAt", None)):
+        raise ValueError("tab hover target must provide tabAt()")
     from PySide6.QtCore import QEvent, QObject
 
     class _TabHoverFilter(QObject):
@@ -415,6 +476,11 @@ def _viewport_dblclick_filter(tree, on_dblclick):
     route (``itemDoubleClicked``) dies whenever the first click's side effects rebuild
     the tree mid-gesture — see the caller. ``item`` may be None (empty area). Returns
     the filter (parented to the viewport, so it lives as long as the tree)."""
+    if not callable(on_dblclick):
+        raise ValueError("tree double-click callback must be callable")
+    if any(not callable(getattr(tree, method, None))
+           for method in ("viewport", "itemAt", "columnAt")):
+        raise ValueError("double-click target must be a tree-like object")
     from PySide6.QtCore import QEvent, QObject, Qt
 
     class _DblClickFilter(QObject):
@@ -437,6 +503,10 @@ def _palette_watch_filter(widget, on_change):
     Defer the callback by one event-loop turn. On macOS ``ApplicationPaletteChange`` can be
     delivered while QApplication still exposes parts of the old palette; repainting in the
     event itself creates the half-light/half-dark state this watcher exists to prevent."""
+    if not callable(on_change):
+        raise ValueError("palette change callback must be callable")
+    if not callable(getattr(widget, "installEventFilter", None)):
+        raise ValueError("palette watch target must be a Qt object")
     from PySide6.QtCore import QEvent, QObject, QTimer
 
     class _PaletteFilter(QObject):
@@ -560,8 +630,10 @@ def _make_range_slider():
             return self._front, self._back
 
         def set_values(self, front, back, *, notify=False):
-            front = min(max(float(front), 0.0), 1.0)
-            back = min(max(float(back), 0.0), 1.0)
+            front = _unit_value(front, "front clip value")
+            back = _unit_value(back, "back clip value")
+            if not isinstance(notify, bool):
+                raise ValueError(f"notify must be a bool, got {notify!r}")
             if front > back:
                 front = back
             if (front, back) == (self._front, self._back):
@@ -649,7 +721,13 @@ def _make_range_slider():
 
 def _runs(indices):
     """Yield contiguous ``(start, end)`` runs over sorted, de-duplicated indices."""
-    it = iter(sorted({int(i) for i in indices}))
+    if isinstance(indices, (str, bytes, dict)):
+        raise ValueError("indices must be a sequence of integers")
+    try:
+        normalized = {_strict_index(i, "index") for i in indices}
+    except TypeError as exc:
+        raise ValueError("indices must be a sequence of integers") from exc
+    it = iter(sorted(normalized))
     try:
         start = prev = next(it)
     except StopIteration:
@@ -718,8 +796,17 @@ def _make_atom_table_model():
             Backs the "show only selected" mode. Only the small selected subset is
             materialized, so the view stays cheap even against 100k+ atoms.
             """
-            new = (None if indices is None else
-                   [i for i in sorted({int(i) for i in indices}) if 0 <= i < self._n])
+            if indices is None:
+                new = None
+            elif isinstance(indices, (str, bytes, dict)):
+                raise ValueError("atom filter indices must be a sequence of integers")
+            else:
+                try:
+                    new = [i for i in sorted({_strict_index(i, "atom index")
+                                              for i in indices}) if 0 <= i < self._n]
+                except TypeError as exc:
+                    raise ValueError(
+                        "atom filter indices must be a sequence of integers") from exc
             if new == self._filter:
                 return  # a reset clears the view's selection — only pay it on change
             self.beginResetModel()
@@ -835,9 +922,18 @@ def _make_component_table_model():
 
         def set_filter(self, components) -> None:
             """Restrict the visible rows to these component indices; None = all."""
-            new = (None if components is None else
-                   [c for c in sorted({int(c) for c in components})
-                    if 0 <= c < len(self._rows)])
+            if components is None:
+                new = None
+            elif isinstance(components, (str, bytes, dict)):
+                raise ValueError("component filter indices must be a sequence of integers")
+            else:
+                try:
+                    new = [c for c in sorted({_strict_index(c, "component index")
+                                              for c in components})
+                           if 0 <= c < len(self._rows)]
+                except TypeError as exc:
+                    raise ValueError(
+                        "component filter indices must be a sequence of integers") from exc
             if new == self._filter:
                 return  # a reset clears the view's selection — only pay it on change
             self.beginResetModel()
@@ -914,10 +1010,13 @@ def _atom_label_fn(session):
     """A ``i_seq -> "chain/resnameresseq/name"`` labeler from a session's columns."""
     arrays = getattr(getattr(session, "_data", None), "arrays", None)
     if arrays is None:
-        return str
+        raise ValueError("atom labeler requires a session with atom arrays")
     chain, resname, resseq, name = arrays.chain, arrays.resname, arrays.resseq, arrays.name
 
     def label(i: int) -> str:
+        i = _strict_index(i, "atom index")
+        if not 0 <= i < len(chain):
+            raise ValueError(f"atom index out of range: {i}")
         return f"{chain[i]}/{resname[i]}{int(resseq[i])}/{name[i]}"
 
     return label
@@ -933,12 +1032,20 @@ def _geostd_source_fn(session):
 
     arrays = getattr(getattr(session, "_data", None), "arrays", None)
     if arrays is None:
-        return lambda iseqs: ("", None)
+        raise ValueError("geostd source requires a session with atom arrays")
     resname = arrays.resname
     cache: dict = {}
 
     def source(iseqs):
-        names = {resname[i] for i in iseqs}
+        if isinstance(iseqs, (str, bytes, dict)):
+            raise ValueError("geostd atom indices must be a sequence")
+        try:
+            indices = [_strict_index(i, "atom index") for i in iseqs]
+        except TypeError as exc:
+            raise ValueError("geostd atom indices must be a sequence") from exc
+        if not indices or any(not 0 <= i < len(resname) for i in indices):
+            raise ValueError("geostd atom index out of range")
+        names = {resname[i] for i in indices}
         if len(names) != 1:
             return ("(link)", None)  # spans residues -> a link, not one monomer file
         rn = next(iter(names))
@@ -953,7 +1060,15 @@ def _reveal_in_file_manager(path) -> None:
     """Reveal a file in the OS file browser (Finder / Explorer / folder on Linux)."""
     import subprocess
 
-    path = str(path)
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise ValueError(f"reveal path must be a filesystem path, got {path!r}") from exc
+    if not isinstance(raw, str) or not raw or "\0" in raw:
+        raise ValueError(f"reveal path must be a text filesystem path, got {path!r}")
+    path = str(Path(raw).expanduser())
+    if not Path(path).is_file():
+        raise ValueError(f"reveal path is not an existing file: {path}")
     try:
         if sys.platform == "darwin":
             subprocess.Popen(["open", "-R", path])
@@ -1012,7 +1127,16 @@ def _make_restraint_table_model():
 
         def set_filter(self, indices) -> None:
             """Restrict visible rows to ``indices`` (restraint order); None = all."""
-            new = None if indices is None else sorted({int(i) for i in indices})
+            if indices is None:
+                new = None
+            elif isinstance(indices, (str, bytes, dict)):
+                raise ValueError("restraint filter indices must be a sequence of integers")
+            else:
+                try:
+                    new = sorted({_strict_index(i, "restraint index") for i in indices})
+                except TypeError as exc:
+                    raise ValueError(
+                        "restraint filter indices must be a sequence of integers") from exc
             if new == self._filter:
                 return  # a reset clears the view's selection — only pay it on change
             self.beginResetModel()
@@ -1163,6 +1287,8 @@ def _make_close_filter(on_close):
     The viewport and controls are two halves of one app, so closing either one
     should bring the whole thing down rather than leaving the other orphaned.
     """
+    if not callable(on_close):
+        raise ValueError("close callback must be callable")
     from PySide6.QtCore import QEvent, QObject
 
     class _CloseFilter(QObject):
@@ -1182,6 +1308,11 @@ def _make_dock_close_filter(dock, host_alive):
     (``host_alive``) — during shutdown the window must be allowed to close so quitting is
     not blocked.
     """
+    if any(not callable(getattr(dock, method, None))
+           for method in ("isFloating", "setFloating")):
+        raise ValueError("dock close target must be a dock-like object")
+    if not callable(host_alive):
+        raise ValueError("dock close host-alive callback must be callable")
     from PySide6.QtCore import QEvent, QObject
 
     class _DockCloseFilter(QObject):
@@ -1216,6 +1347,7 @@ class ViewportWindow:
     """A Qt window wrapping the Mol* viewer in a QWebEngineView."""
 
     def __init__(self, title: str = "pxviewer — viewport"):
+        title = _nonempty_text(title, "viewport title")
         _check_qt()
 
         from PySide6.QtWebEngineCore import QWebEngineSettings
@@ -1334,6 +1466,9 @@ class ViewportWindow:
     def load(self, url: str) -> None:
         """Navigate the view. Safe from any thread — the webengine call itself
         is marshalled to the GUI thread, matching BrowserViewport's contract."""
+        from .browser import _validated_url
+
+        url = _validated_url(url)
         self._load_done = False
         self._on_gui(lambda: self._do_load(url))
 
@@ -1346,6 +1481,9 @@ class ViewportWindow:
 
     def run_javascript(self, code: str, callback=None) -> None:
         """Evaluate ``code`` in the page — marshalled like load()."""
+        code = _nonempty_text(code, "JavaScript code")
+        if callback is not None and not callable(callback):
+            raise ValueError("JavaScript callback must be callable or None")
         def _go():
             page = self._view.page()
             if page is None:
@@ -1435,6 +1573,9 @@ class ControlsWindow:
     _appearance_sig = _UNSET
 
     def __init__(self, desktop: "DesktopApp", title: str = "pxviewer — controls"):
+        if not isinstance(desktop, AppCore):
+            raise ValueError("controls window requires a DesktopApp/AppCore")
+        title = _nonempty_text(title, "controls title")
         _check_qt()
 
         from PySide6.QtWidgets import (
@@ -7029,6 +7170,10 @@ class DesktopApp(AppCore):
 
     def __init__(self, host: str = "127.0.0.1", port: int = 5173,
                  can_hide: bool = False, mcp_port: "int | None" = None):
+        _validated_endpoint(host, port)
+        if not isinstance(can_hide, bool):
+            raise ValueError(f"can_hide must be a bool, got {can_hide!r}")
+        _validated_mcp_port(mcp_port)
         _check_qt()
 
         from PySide6.QtWidgets import QApplication
@@ -7281,8 +7426,11 @@ def run_desktop(host: str = "127.0.0.1", port: int = 5173,
     Chromium for the Mol* page when playwright is installed). Nobody watches
     a spawned Xvfb, so headless never spins one up.
     """
+    _validated_endpoint(host, port)
+    _validated_mcp_port(mcp_port)
     from . import gpu as gpu_backend
 
+    gpu_backend.resolve_mode(gpu)
     headless_env = os.environ.get("PXVIEWER_HEADLESS", "").lower() in (
         "1", "true", "yes")
     # DISPLAY/WAYLAND_DISPLAY are X11/Wayland notions — macOS and Windows

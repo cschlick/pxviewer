@@ -50,6 +50,30 @@ def exercise_constructor_arguments_validate_before_qt():
             call()
 
 
+def exercise_run_core_validates_before_the_headless_browser():
+    """The optional Chromium fallback is a process spawn; it cannot be the
+    way an invalid endpoint is discovered."""
+    from libtbx.test_utils import raises
+
+    import pxviewer.browser as browser
+    from pxviewer.appcore import run_core
+
+    calls = []
+    saved = browser.try_browser_viewport
+    browser.try_browser_viewport = lambda *a, **k: calls.append((a, k))
+    try:
+        for call in (
+                lambda: run_core(host=3, port=0),
+                lambda: run_core(port=-1),
+                lambda: run_core(mcp_port=True),
+                lambda: run_core(mcp_port=0)):
+            with raises(ValueError):
+                call()
+        assert calls == []
+    finally:
+        browser.try_browser_viewport = saved
+
+
 def exercise_core_constructs_on_a_bare_qcoreapplication():
     """No QApplication, no platform plugin: the core needs only the QObject
     machinery (bridge signals, the app-thread invoker)."""

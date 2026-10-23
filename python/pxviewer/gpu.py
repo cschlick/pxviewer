@@ -32,6 +32,7 @@ from __future__ import annotations
 import atexit
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -92,9 +93,32 @@ _OWN_FLAG_SETS = (
 _STATE = {"autofix": False, "sandbox_autofix": False}
 
 
+def _callable(value, label: str):
+    if not callable(value):
+        raise ValueError(f"{label} must be callable, got {value!r}")
+    return value
+
+
+def _positive_timeout(value, label: str) -> float:
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError(f"{label} must be a positive number, got {value!r}")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a positive number, got {value!r}") from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"{label} must be a positive number, got {value!r}")
+    return seconds
+
+
 def resolve_mode(mode: Optional[str]) -> str:
     """The effective mode: explicit argument, else ``PXVIEWER_GPU``, else ``auto``."""
-    chosen = (mode or os.environ.get("PXVIEWER_GPU") or "auto").strip().lower()
+    if mode is not None and not isinstance(mode, str):
+        raise ValueError(f"gpu mode must be one of {_MODES}, got {mode!r}")
+    supplied = os.environ.get("PXVIEWER_GPU") if mode is None else mode
+    if supplied is None or (mode is None and not supplied):
+        return "auto"
+    chosen = supplied.strip().lower()
     if chosen not in _MODES:
         raise ValueError(f"gpu mode must be one of {_MODES}, not {chosen!r}")
     return chosen
@@ -107,6 +131,8 @@ def configure(mode: Optional[str] = None, *, log: Callable[[str], None] = print)
     set ``QTWEBENGINE_CHROMIUM_FLAGS`` themselves). Sets the software flags when falling
     back, and arms the post-load check when the outcome is not yet known.
     """
+    chosen = resolve_mode(mode)
+    log = _callable(log, "GPU log callback")
     _STATE["autofix"] = False
     _STATE["sandbox_autofix"] = False
 
@@ -133,7 +159,6 @@ def configure(mode: Optional[str] = None, *, log: Callable[[str], None] = print)
     else:
         _STATE["sandbox_autofix"] = os.environ.get(_SANDBOX_RETRY_ENV) is None
 
-    chosen = resolve_mode(mode)
     if chosen == "software":
         _enable_software()
         log("pxviewer: using software WebGL (SwiftShader), as requested.")
@@ -183,6 +208,8 @@ def on_webgl_missing(
     return, so a test that could not substitute it would have to fork to observe what was
     decided before it fired.
     """
+    log = _callable(log, "GPU log callback")
+    restart = _restart if restart is None else _callable(restart, "GPU restart callback")
     if not _STATE["autofix"]:
         return
     _STATE["autofix"] = False
@@ -194,7 +221,7 @@ def on_webgl_missing(
     sys.stdout.flush()
     os.environ[_RETRY_ENV] = "1"
     os.environ["PXVIEWER_GPU"] = "software"
-    (restart or _restart)(sys.executable, _relaunch_argv())
+    restart(sys.executable, _relaunch_argv())
 
 
 def sandbox_autofix_enabled() -> bool:
@@ -220,6 +247,8 @@ def on_renderer_unavailable(
     :func:`on_webgl_missing`. The viewport stays usable WebGL-wise either way; this
     only trades process isolation the app never relied on (it serves local content
     to itself) for a renderer that exists."""
+    log = _callable(log, "GPU log callback")
+    restart = _restart if restart is None else _callable(restart, "GPU restart callback")
     if not _STATE["sandbox_autofix"]:
         return
     _STATE["sandbox_autofix"] = False
@@ -231,7 +260,7 @@ def on_renderer_unavailable(
     sys.stdout.flush()
     os.environ[_SANDBOX_RETRY_ENV] = "1"
     _disable_sandbox()
-    (restart or _restart)(sys.executable, _relaunch_argv())
+    restart(sys.executable, _relaunch_argv())
 
 
 # -- display provisioning ------------------------------------------------------
@@ -262,6 +291,12 @@ def ensure_display(
     loopback content). Every default is a setdefault: an explicit environment
     always wins.
     """
+    log = _callable(log, "display log callback")
+    find_xvfb = (_find_xvfb if find_xvfb is None else
+                 _callable(find_xvfb, "Xvfb finder"))
+    spawn = _spawn if spawn is None else _callable(spawn, "Xvfb spawn callback")
+    ready_timeout = _positive_timeout(ready_timeout, "Xvfb readiness timeout")
+
     if sys.platform in ("darwin", "win32"):
         return True
     if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
@@ -269,7 +304,7 @@ def ensure_display(
     if os.environ.get("QT_QPA_PLATFORM"):  # an explicit platform choice wins
         return True
 
-    xvfb = (find_xvfb or _find_xvfb)()
+    xvfb = find_xvfb()
     if xvfb is None:
         log("pxviewer: no display (DISPLAY unset) and no Xvfb found — this run "
             "cannot show or render a viewport.")
@@ -277,6 +312,12 @@ def ensure_display(
         log("          or conda:    conda install -n pxviewer -c conda-forge "
             "xorg-x11-server-xvfb-cos7-x86_64")
         return False
+    try:
+        xvfb = os.fspath(xvfb)
+    except TypeError as exc:
+        raise ValueError(f"Xvfb finder must return a filesystem path or None, got {xvfb!r}") from exc
+    if not isinstance(xvfb, str) or not xvfb or "\0" in xvfb:
+        raise ValueError(f"Xvfb finder must return a filesystem path or None, got {xvfb!r}")
 
     for n in range(99, 200):
         if not Path(f"/tmp/.X{n}-lock").exists() \
@@ -286,7 +327,9 @@ def ensure_display(
         log("pxviewer: no free X display number in :99–:199")
         return False
 
-    proc = (spawn or _spawn)([xvfb, f":{n}", "-nolisten", "tcp", *_XVFB_SCREEN])
+    proc = spawn([xvfb, f":{n}", "-nolisten", "tcp", *_XVFB_SCREEN])
+    if not callable(getattr(proc, "poll", None)):
+        raise ValueError("Xvfb spawn callback must return a process-like object")
     sock = Path(f"/tmp/.X11-unix/X{n}")
     deadline = time.time() + ready_timeout
     while time.time() < deadline and proc.poll() is None:
@@ -398,6 +441,8 @@ def _cached() -> Optional[dict]:
     try:
         data = json.loads(_cache_file().read_text())
     except Exception:
+        return None
+    if not isinstance(data, dict):
         return None
     if data.get("version") == _CACHE_VERSION and data.get("signature") == _signature():
         return data

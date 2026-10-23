@@ -474,6 +474,49 @@ def exercise_ensure_display_env_defaults_do_not_clobber_user_choice():
                 os.unlink(sock)
 
 
+def exercise_process_hook_boundaries_are_transactional():
+    """Bad modes/callbacks must not write Chromium flags, disarm retries, write
+    the cache, or spawn Xvfb first."""
+    with clean_environment() as cache:
+        for mode in (3, True, "", "turbo"):
+            with raises(ValueError):
+                gpu.resolve_mode(mode)
+
+        with raises(ValueError):
+            gpu.configure(3, log=quiet)
+        assert flags() is None
+        assert not gpu.autofix_enabled()
+
+        restart = Recording_restart()
+        gpu._STATE["autofix"] = True
+        with raises(ValueError):
+            gpu.on_webgl_missing(log=3, restart=restart)
+        assert gpu._STATE["autofix"]
+        assert restart.calls == []
+        assert not os.path.exists(os.path.join(cache, "pxviewer", "gpu.json"))
+
+        gpu._STATE["sandbox_autofix"] = True
+        with raises(ValueError):
+            gpu.on_renderer_unavailable(log=quiet, restart=3)
+        assert gpu._STATE["sandbox_autofix"]
+        assert "QTWEBENGINE_DISABLE_SANDBOX" not in os.environ
+
+        saved = _linux_platform()
+        calls = []
+        try:
+            for timeout in ("3", True, -1, float("nan"), "x"):
+                with raises(ValueError):
+                    gpu.ensure_display(
+                        log=quiet, find_xvfb=lambda: "/sbin/Xvfb",
+                        spawn=_spawn_that_claims_ready(calls),
+                        ready_timeout=timeout)
+            assert calls == []
+        finally:
+            sys.platform = saved
+            for _argv, sock in calls:
+                os.unlink(sock)
+
+
 def run():
     for name, fn in sorted(globals().items()):
         if name.startswith("exercise") and _exercise_selected(name):

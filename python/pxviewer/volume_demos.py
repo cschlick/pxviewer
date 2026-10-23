@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import http.server
+import operator
 import os
 import posixpath
 import socketserver
@@ -17,13 +18,25 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .appserver import _normalized_frontend_dir, _validated_endpoint, _validated_ws_url
+from .cctbx_io import _normalized_output_path
 from .live import LiveSession
-from .volume import Volume, create_volume_view, write_volume
+from .volume import (
+    Volume,
+    _finite_vector,
+    _normalized_finite,
+    _normalize_volume_data,
+    _positive_spacing,
+    _strict_bool,
+    create_volume_view,
+    write_volume,
+)
 
 __all__ = [
     "VolumeDemo",
@@ -155,17 +168,74 @@ VOLUME_DEMOS: Dict[str, VolumeDemo] = {
 }
 
 
+def _normalized_demo_name(name: str, *, cli: bool = False) -> VolumeDemo:
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"volume demo name must be a non-empty string, got {name!r}")
+    demo = VOLUME_DEMOS.get(name)
+    if demo is None:
+        available = ", ".join(VOLUME_DEMOS)
+        error = SystemExit if cli else ValueError
+        raise error(f"unknown volume demo '{name}'. Available: {available}")
+    return demo
+
+
+def _normalized_shape(shape: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    if isinstance(shape, (str, bytes, Mapping)) or not isinstance(shape, Iterable):
+        raise ValueError(f"volume demo shape must be three positive integers, got {shape!r}")
+    try:
+        values = list(shape)
+    except TypeError as exc:
+        raise ValueError(f"volume demo shape must be three positive integers, got {shape!r}") from exc
+    if len(values) != 3:
+        raise ValueError(f"volume demo shape must have three values, got {shape!r}")
+    normalized = []
+    for value in values:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"volume demo shape values must be positive integers, got {shape!r}")
+        try:
+            value = operator.index(value)
+        except TypeError as exc:
+            raise ValueError(
+                f"volume demo shape values must be positive integers, got {shape!r}") from exc
+        if value <= 0:
+            raise ValueError(f"volume demo shape values must be positive, got {shape!r}")
+        normalized.append(int(value))
+    return tuple(normalized)
+
+
+def _normalized_mapping(value: Optional[dict], label: str) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping, got {value!r}")
+    result = dict(value)
+    if any(not isinstance(key, str) for key in result):
+        raise ValueError(f"{label} keys must be strings")
+    return result
+
+
+def _validated_mvsj_url(url: str) -> str:
+    if not isinstance(url, str) or not url or url.startswith("/") or "\\" in url:
+        raise ValueError(f"volume demo scene URL must be a relative path, got {url!r}")
+    parts = urllib.parse.urlsplit(url)
+    decoded_path = urllib.parse.unquote(parts.path)
+    if (parts.scheme or parts.netloc or ".." in Path(decoded_path).parts
+            or decoded_path.startswith("/")):
+        raise ValueError(f"volume demo scene URL must be a relative path, got {url!r}")
+    return url
+
+
 def list_volume_demos() -> List[Tuple[str, str]]:
     return [(d.name, d.description) for d in VOLUME_DEMOS.values()]
 
 
 def make_demo_grids(name: str, *, shape: Tuple[int, int, int] = (32, 32, 32)) -> List[np.ndarray]:
     """The raw numpy grid(s) for a demo (a list; most demos have one, multi has two)."""
-    demo = VOLUME_DEMOS.get(name)
-    if demo is None:
-        raise ValueError(f"unknown volume demo '{name}'. Available: {', '.join(VOLUME_DEMOS)}")
+    demo = _normalized_demo_name(name)
+    shape = _normalized_shape(shape)
     data = demo.make_data(shape)
-    return data if isinstance(data, list) else [data]
+    grids = data if isinstance(data, list) else [data]
+    return [_normalize_volume_data(grid) for grid in grids]
 
 
 def create_volume_demo(
@@ -182,54 +252,69 @@ def create_volume_demo(
 
     Returns the generated MVSJ string.
     """
-    demo = VOLUME_DEMOS.get(name)
-    if demo is None:
-        available = ", ".join(VOLUME_DEMOS)
-        raise ValueError(f"unknown volume demo '{name}'. Available: {available}")
+    demo = _normalized_demo_name(name)
+    shape = _normalized_shape(shape)
+    mrc_target = _normalized_output_path(mrc_path, "volume demo map path")
+    mvsj_target = _normalized_output_path(mvsj_path, "volume demo scene path")
+    if mrc_target.resolve() == mvsj_target.resolve():
+        raise ValueError("volume demo map and scene paths must differ")
+    _positive_spacing(voxel_size)
+    supplied_write_kwargs = _normalized_mapping(write_kwargs, "volume write kwargs")
+    view_kwargs = _normalized_mapping(view_kwargs, "volume view kwargs")
 
     data = demo.make_data(shape)
-    if not isinstance(data, list):
-        data = [data]
+    grids = data if isinstance(data, list) else [data]
+    grids = [_normalize_volume_data(grid) for grid in grids]
 
     demo_view_kwargs = demo.view_kwargs
-    if isinstance(demo_view_kwargs, list):
-        per_volume_demo_kwargs = demo_view_kwargs
-    else:
-        per_volume_demo_kwargs = [demo_view_kwargs] * len(data)
+    per_volume_demo_kwargs = (
+        demo_view_kwargs if isinstance(demo_view_kwargs, list)
+        else [demo_view_kwargs] * len(grids))
+    if len(per_volume_demo_kwargs) != len(grids):
+        raise ValueError("volume demo view kwargs must match the generated grids")
 
-    if view_kwargs is None:
-        view_kwargs = {}
-
-    volumes = []
-    mrc_path_obj = Path(mrc_path)
-    base_name = mrc_path_obj.name
-    for i, vol_data in enumerate(data):
-        mrc_name = base_name if i == 0 else f"{i}-{base_name}"
-        mrc_out = mrc_path_obj.with_name(mrc_name)
+    allowed_write_keys = {
+        "voxel_size", "origin", "origin_units", "data_order", "overwrite"}
+    prepared = []
+    for i, grid in enumerate(grids):
+        if not isinstance(per_volume_demo_kwargs[i], Mapping):
+            raise ValueError("volume demo view kwargs must contain mappings")
         vol_kwargs = dict(per_volume_demo_kwargs[i])
         vol_kwargs.update(view_kwargs)
 
-        write_kwargs = {
-            "voxel_size": vol_kwargs.pop("voxel_size", voxel_size),
-            "origin": vol_kwargs.pop("origin", None),
-            "origin_units": vol_kwargs.pop("origin_units", "angstrom"),
-            "data_order": "xyz",
-        }
+        per_write = dict(supplied_write_kwargs)
+        if any(key not in allowed_write_keys for key in per_write):
+            raise ValueError("volume write kwargs contain unsupported keys")
+        per_write.setdefault("voxel_size", vol_kwargs.pop("voxel_size", voxel_size))
+        per_write.setdefault("origin", vol_kwargs.pop("origin", None))
+        per_write.setdefault("origin_units", vol_kwargs.pop("origin_units", "angstrom"))
+        if per_write.get("data_order", "xyz") != "xyz":
+            raise ValueError("volume demo write kwargs cannot change data_order")
+        per_write["data_order"] = "xyz"
+        _positive_spacing(per_write["voxel_size"])
+        if per_write["origin"] is not None:
+            _finite_vector(per_write["origin"], 3, "volume origin")
+        if per_write["origin_units"] not in ("angstrom", "grid"):
+            raise ValueError("origin_units must be 'angstrom' or 'grid'")
+        _strict_bool(per_write.get("overwrite", True), "overwrite")
+
+        mrc_name = mrc_target.name if i == 0 else f"{i}-{mrc_target.name}"
         # write_volume always produces MRC/MAP, so parsing must be map.
         vol_kwargs["format"] = "map"
         vol_kwargs.pop("channel_id", None)
-        write_volume(vol_data, mrc_out, **write_kwargs)
-        volumes.append(
-            Volume(
-                url=mrc_out.name,
-                ref=f"volume-{i}",
-                **vol_kwargs,
-            )
-        )
+        try:
+            volume = Volume(url=mrc_name, ref=f"volume-{i}", **vol_kwargs)
+        except TypeError as exc:
+            raise ValueError(f"volume view kwargs are invalid: {exc}") from exc
+        prepared.append((grid, mrc_target.with_name(mrc_name), volume, per_write))
+
+    volumes = []
+    for grid, mrc_out, volume, per_write in prepared:
+        write_volume(grid, mrc_out, **per_write)
+        volumes.append(volume)
 
     mvsj = create_volume_view(volumes=volumes)
-    with open(mvsj_path, "w") as f:
-        f.write(mvsj)
+    mvsj_target.write_text(mvsj, encoding="utf-8")
     return mvsj
 
 
@@ -237,11 +322,11 @@ class _VolumeDemoHandler(http.server.SimpleHTTPRequestHandler):
     """Serve generated volume files from ``volume_dir`` with the frontend as fallback."""
 
     def __init__(self, *args, volume_dir: str, frontend_dir: str, mvsj_url: str, ws_url: Optional[str] = None, **kwargs):
-        self.volume_dir = Path(volume_dir)
-        self.frontend_dir = Path(frontend_dir)
-        self.mvsj_url = mvsj_url
-        self.ws_url = ws_url
-        super().__init__(*args, directory=str(volume_dir), **kwargs)
+        self.volume_dir = _normalized_frontend_dir(volume_dir)
+        self.frontend_dir = _normalized_frontend_dir(frontend_dir)
+        self.mvsj_url = _validated_mvsj_url(mvsj_url)
+        self.ws_url = None if ws_url is None else _validated_ws_url(ws_url)
+        super().__init__(*args, directory=str(self.volume_dir), **kwargs)
 
     def do_GET(self) -> None:  # noqa: N802 (name required by base class)
         if self.path in ("/", "/index.html"):
@@ -296,10 +381,11 @@ def run_volume_demo(
     serve: bool = True,
 ) -> None:
     """Generate a volume demo and optionally serve it with the built frontend."""
-    demo = VOLUME_DEMOS.get(name)
-    if demo is None:
-        available = ", ".join(VOLUME_DEMOS)
-        raise SystemExit(f"unknown volume demo '{name}'. Available: {available}")
+    demo = _normalized_demo_name(name, cli=True)
+    host, port = _validated_endpoint(host, port)
+    shape = _normalized_shape(shape)
+    _positive_spacing(voxel_size)
+    serve = _strict_bool(serve, "serve")
 
     if not serve:
         create_volume_demo(
@@ -375,6 +461,14 @@ def run_live_volume_demo(
     multi-volume addressing, live color changes, live opacity changes and live
     isosurface style changes (surface, mesh).
     """
+    host, http_port = _validated_endpoint(host, http_port)
+    host, ws_port = _validated_endpoint(host, ws_port)
+    shape = _normalized_shape(shape)
+    _positive_spacing(voxel_size)
+    period = _normalized_finite(period, "volume demo period")
+    if period <= 0:
+        raise ValueError(f"volume demo period must be positive, got {period!r}")
+
     frontend_dir = _find_frontend_dir()
     if frontend_dir is None or not (frontend_dir / "build" / "index.js").exists():
         raise SystemExit(

@@ -17,10 +17,13 @@ construction if the package or browser is missing, so callers can degrade to
 
 from __future__ import annotations
 
+import math
+import operator
 import os
 import queue
 import sys
 import threading
+import urllib.parse
 
 
 def _browser_env() -> dict:
@@ -51,6 +54,52 @@ def _browser_env() -> dict:
     return env
 
 
+def _positive_int(value, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}") from exc
+    if number <= 0:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    return int(number)
+
+
+def _positive_timeout(value, label: str) -> float:
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError(f"{label} must be a positive number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a positive number, got {value!r}") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{label} must be a positive number, got {value!r}")
+    return number
+
+
+def _validated_url(url: str) -> str:
+    if (not isinstance(url, str) or not url
+            or any(c.isspace() or ord(c) < 32 for c in url)):
+        raise ValueError(f"viewport URL is malformed: {url!r}")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"viewport URL is malformed: {url!r}") from exc
+    if parsed.scheme in ("http", "https"):
+        if not parsed.hostname:
+            raise ValueError(f"viewport URL must name a host, got {url!r}")
+        if port is not None and not (0 <= port <= 65535):
+            raise ValueError(f"viewport URL port is out of range: {url!r}")
+    elif parsed.scheme == "file":
+        if parsed.netloc not in ("", "localhost") or not parsed.path:
+            raise ValueError(f"viewport file URL is malformed: {url!r}")
+    elif url != "about:blank":
+        raise ValueError(f"viewport URL scheme is not supported: {url!r}")
+    return url
+
+
 def try_browser_viewport(**kwargs):
     """A :class:`BrowserViewport`, or None — with the reason printed.
 
@@ -60,6 +109,8 @@ def try_browser_viewport(**kwargs):
     """
     try:
         return BrowserViewport(**kwargs)
+    except (TypeError, ValueError):
+        raise
     except Exception as exc:  # noqa: BLE001 — degrade, don't die
         print(f"pxviewer: no headless viewport ({exc}) — load/select/validate "
               "all work; for screenshots: pip install playwright && "
@@ -78,6 +129,9 @@ class BrowserViewport:
         Bounded by ``timeout`` so a broken playwright install fails at
         startup (where the caller can fall back) rather than on first use.
         """
+        width = _positive_int(width, "viewport width")
+        height = _positive_int(height, "viewport height")
+        timeout = _positive_timeout(timeout, "viewport startup timeout")
         self._jobs: "queue.Queue" = queue.Queue()
         self._dead = threading.Event()
         self._ready: "queue.Queue" = queue.Queue(maxsize=1)
@@ -102,6 +156,7 @@ class BrowserViewport:
         page's own ws reconnect drives everything after that. Errors land on
         stderr — a dropped navigation is no worse than a dropped widget load.
         """
+        url = _validated_url(url)
         if self._dead.is_set():
             return
         self._jobs.put(url)

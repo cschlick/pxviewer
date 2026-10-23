@@ -187,7 +187,7 @@ def exercise_minimize_survives_concurrent_removal():
         drain("pxviewer-minimize")
         process_events()
         assert_viewer_consistent(app)
-        assert app._model_entry(victim) is None
+        assert app._model_entry(victim, missing_ok=True) is None
 
 
 def exercise_a_drag_ends_when_its_model_is_unloaded():

@@ -1,22 +1,57 @@
 """CLI entry point for pxviewer."""
 
 import argparse
+import math
+import operator
 import sys
 import time
 
 import numpy as np
 
 from .api import create_example_view, create_volume_view_from_data
-from .appserver import announce_viewer, stop_all, stop_frontend
+from .appserver import announce_viewer, stop_all, stop_frontend, _validated_endpoint
+from .cctbx_io import _normalized_filesystem_path, _normalized_output_path
 from .demos import DEMOS, list_demos, run_demo
 from .live import LiveSession, oscillating_frames
-from .volume_demos import create_volume_demo, list_volume_demos, run_live_volume_demo, run_volume_demo
+from .volume import _positive_spacing
+from .volume_demos import (
+    _normalized_demo_name,
+    _normalized_shape,
+    create_volume_demo,
+    list_volume_demos,
+    run_live_volume_demo,
+    run_volume_demo,
+)
 from .webapp import run_webapp
 
 
 def _demo_sites(n: int) -> np.ndarray:
     """A simple linear chain of carbons, one per angstrom along +x."""
     return np.stack([np.arange(n, dtype=float), np.zeros(n), np.zeros(n)], axis=1)
+
+
+def _positive_int(value, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}") from exc
+    if number <= 0:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    return int(number)
+
+
+def _positive_finite(value, label: str) -> float:
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError(f"{label} must be a positive number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a positive number, got {value!r}") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{label} must be a positive number, got {value!r}")
+    return number
 
 
 def main() -> None:
@@ -135,12 +170,15 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "create-example-view":
+        output = _normalized_output_path(args.output, "MVSJ output path")
         mvsj = create_example_view(args.url)
-        with open(args.output, "w") as f:
-            f.write(mvsj)
-        print(f"Wrote {args.output}")
+        output.write_text(mvsj, encoding="utf-8")
+        print(f"Wrote {output}")
 
     elif args.command == "create-volume-view":
+        mrc_output = _normalized_output_path(args.output_mrc, "volume output path")
+        mvsj_output = _normalized_output_path(args.output_mvsj, "MVSJ output path")
+        _positive_spacing(args.voxel_size)
         shape = (32, 32, 32)
         x = np.linspace(-1.5, 1.5, shape[2])
         y = np.linspace(-1.5, 1.5, shape[1])
@@ -149,15 +187,19 @@ def main() -> None:
         data = np.exp(-(X**2 + Y**2 + Z**2)) * 5.0
         create_volume_view_from_data(
             data,
-            mrc_path=args.output_mrc,
-            mvsj_path=args.output_mvsj,
+            mrc_path=mrc_output,
+            mvsj_path=mvsj_output,
             write_kwargs={"voxel_size": args.voxel_size, "data_order": "xyz"},
             view_kwargs={"isosurface_value": args.isovalue, "isosurface_kind": args.isovalue_kind, "color": "gold"},
         )
-        print(f"Wrote {args.output_mrc} and {args.output_mvsj}")
+        print(f"Wrote {mrc_output} and {mvsj_output}")
 
     elif args.command == "serve-demo":
-        sites = _demo_sites(args.atoms)
+        _validated_endpoint(args.host, args.port)
+        _validated_endpoint(args.host, args.http_port)
+        atoms = _positive_int(args.atoms, "atom count")
+        fps = _positive_finite(args.fps, "frame rate")
+        sites = _demo_sites(atoms)
         session = LiveSession.from_sites(sites)
         session.on_pick(lambda info: print(f"picked: {info}"))
         session.start(host=args.host, port=args.port)
@@ -165,7 +207,7 @@ def main() -> None:
         print(f"pxviewer live demo streaming at {url}")
         httpd = announce_viewer(args.host, url, http_port=args.http_port, serve=not args.no_frontend)
         print("Press Ctrl-C to stop.")
-        delay = 1.0 / args.fps if args.fps > 0 else 0.0
+        delay = 1.0 / fps
         try:
             for frame in oscillating_frames(sites):
                 session.push(frame)
@@ -199,17 +241,22 @@ def main() -> None:
             print("\nRun one with:  python -m pxviewer volume-demo <name>")
             return
 
+        _normalized_demo_name(args.name, cli=True)
+        shape = _normalized_shape(args.shape)
+        _positive_spacing(args.voxel_size)
         if args.output_dir:
-            from pathlib import Path
-
-            out = Path(args.output_dir)
+            out = _normalized_filesystem_path(
+                args.output_dir, "volume demo output directory")
+            if out.exists() and not out.is_dir():
+                raise ValueError(
+                    f"volume demo output directory is a file: {out}")
             out.mkdir(parents=True, exist_ok=True)
             create_volume_demo(
                 args.name,
                 mrc_path=out / "volume.mrc",
                 mvsj_path=out / "volume.mvsj",
                 voxel_size=args.voxel_size,
-                shape=tuple(args.shape),
+                shape=shape,
             )
             print(f"Wrote {out / 'volume.mrc'} and {out / 'volume.mvsj'}")
             return
@@ -219,7 +266,7 @@ def main() -> None:
             host=args.host,
             port=args.port,
             voxel_size=args.voxel_size,
-            shape=tuple(args.shape),
+            shape=shape,
             serve=not args.no_serve,
         )
 
@@ -236,6 +283,8 @@ def main() -> None:
     elif args.command == "model":
         from . import cctbx_io
 
+        _validated_endpoint(args.host, args.port)
+        _validated_endpoint(args.host, args.http_port)
         session = LiveSession.from_model_file(args.path)
         session.start(host=args.host, port=args.port)
         if cctbx_io.model_is_polymer(session.model):
