@@ -39,11 +39,13 @@ import argparse
 import glob
 import hashlib
 import json
+import operator
 import os
 import sys
 import time
 import traceback
 from collections import defaultdict
+from collections.abc import Mapping
 
 import numpy as np
 
@@ -52,8 +54,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hotspots"))
 sys.path.insert(0, HERE)
 
 from concern import FAMILIES, molprobity_concern_events  # noqa: E402
-from events import _ADAPTERS, _load_shared, add_hydrogens, load_model  # noqa: E402
-from figure_data import MAX_ATOMS, model_path  # noqa: E402
+from events import (_ADAPTERS, _finite_number, _finite_vec3, _load_shared,  # noqa: E402
+                    _model_interface, _nonempty_text, _strict_integer,
+                    add_hydrogens, load_model)
+from figure_data import (MAX_ATOMS, _hierarchy, _output_dir, _pdb_id,  # noqa: E402
+                         model_path, read_ids)
 
 ve = _load_shared()
 
@@ -84,10 +89,114 @@ MIN_SEQ_SEP = 6
 FAMILY_OF = {m: f for f, ms in FAMILIES.items() for m in ms}
 
 
+def _integer(value, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        return operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+
+
+def _residue_key(value, label: str = "residue key"):
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a (chain, resseq, icode) tuple")
+    try:
+        key = tuple(value)
+    except TypeError as exc:
+        raise ValueError(
+            f"{label} must be a (chain, resseq, icode) tuple") from exc
+    if len(key) != 3:
+        raise ValueError(f"{label} must be a (chain, resseq, icode) tuple")
+    chain = _nonempty_text(key[0], f"{label} chain")
+    resseq = _integer(key[1], f"{label} resseq")
+    icode = key[2]
+    if not isinstance(icode, str) or "\0" in icode:
+        raise ValueError(f"{label} insertion code must be text, got {icode!r}")
+    return (chain, resseq, icode)
+
+
+def _concern_map(value, label: str = "concern map"):
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping, got {value!r}")
+    out = {}
+    for key, concern in value.items():
+        key = _residue_key(key, f"{label} key")
+        out[key] = _finite_number(concern, f"{label}[{key!r}]")
+    return out
+
+
+def _ca_map(value, label: str = "residue sites"):
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping, got {value!r}")
+    return {_residue_key(key, f"{label} key"):
+            _finite_vec3(xyz, f"{label}[{key!r}]")
+            for key, xyz in value.items()}
+
+
+def _key_sequence(value, label: str):
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence of residue keys")
+    try:
+        values = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of residue keys") from exc
+    return [_residue_key(key, f"{label}[{i}]") for i, key in enumerate(values)]
+
+
+def _key_set(value, label: str = "excluded residues"):
+    return set(_key_sequence(value, label))
+
+
+def _integer_sequence(value, label: str):
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence of integers")
+    try:
+        values = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of integers") from exc
+    return [_integer(v, f"{label}[{i}]") for i, v in enumerate(values)]
+
+
+def _keys_by_chain(value):
+    if not isinstance(value, Mapping):
+        raise ValueError(f"keys_by_chain must be a mapping, got {value!r}")
+    return {_nonempty_text(chain, "keys_by_chain key"):
+            _integer_sequence(resseqs, f"keys_by_chain[{chain!r}]")
+            for chain, resseqs in value.items()}
+
+
+def _input_dir(value):
+    path = _output_dir(value)
+    if not os.path.isdir(path):
+        raise ValueError(f"result directory does not exist: {value!r}")
+    return path
+
+
+def _shard(value):
+    if not isinstance(value, str) or "/" not in value:
+        raise ValueError(f"shard must be K/N, got {value!r}")
+    try:
+        k, n = (int(x) for x in value.split("/", 1))
+    except ValueError as exc:
+        raise ValueError(f"shard must be K/N, got {value!r}") from exc
+    if n <= 0 or not 0 <= k < n:
+        raise ValueError(f"shard must satisfy 0 <= K < N, got {value!r}")
+    return k, n
+
+
 def _residue_ca(hierarchy):
     """(chain, resseq, icode) -> CA xyz, falling back to the residue centroid."""
+    hierarchy = _hierarchy(hierarchy)
+    if not callable(getattr(hierarchy, "only_model", None)):
+        raise ValueError(f"hierarchy cannot provide its model: {hierarchy!r}")
+    try:
+        model = hierarchy.only_model()
+        chains = list(model.chains())
+    except Exception as exc:
+        raise ValueError("hierarchy could not provide a model and chains") from exc
     out = {}
-    for ch in hierarchy.only_model().chains():
+    for ch in chains:
         for rg in ch.residue_groups():
             key = (ch.id.strip(), rg.resseq_as_int(), rg.icode.strip())
             xyz = None
@@ -110,6 +219,11 @@ def _dist_profile_seqfar(conc, ca, centers, exclude, min_sep=MIN_SEQ_SEP):
     Each residue is binned by its distance to the nearest *sequence-far* outlier, so it is
     counted once and the statistic stays comparable to the plain distance profile.
     """
+    conc = _concern_map(conc)
+    ca = _ca_map(ca)
+    centers = _key_sequence(centers, "outlier centers")
+    exclude = _key_set(exclude)
+    min_sep = _strict_integer(min_sep, "minimum sequence separation")
     keys = [k for k in ca if k not in exclude]
     centers = [c for c in centers if c in ca]
     if not keys or not centers:
@@ -143,6 +257,16 @@ def _cross_profile(by_metric, ca, centers, exclude, min_sep=None):
     One binning serves all metrics, so the whole metric-by-metric matrix costs about what the
     single-metric profile cost: six binnings rather than thirty-six.
     """
+    if not isinstance(by_metric, Mapping):
+        raise ValueError(f"by_metric must be a mapping, got {by_metric!r}")
+    by_metric = {_nonempty_text(metric, "by_metric key"):
+                 _concern_map(conc, f"by_metric[{metric!r}]")
+                 for metric, conc in by_metric.items()}
+    ca = _ca_map(ca)
+    centers = _key_sequence(centers, "outlier centers")
+    exclude = _key_set(exclude)
+    if min_sep is not None:
+        min_sep = _strict_integer(min_sep, "minimum sequence separation")
     keys = [k for k in ca if k not in exclude]
     centers = [c for c in centers if c in ca]
     nb = len(DIST_EDGES) - 1
@@ -179,6 +303,12 @@ def _cross_profile(by_metric, ca, centers, exclude, min_sep=None):
 
 def _profiles(conc, keys_by_chain, ca, centers, exclude, offsets=OFFSETS):
     """Mean concern at each sequence offset and distance bin around ``centers``."""
+    conc = _concern_map(conc)
+    keys_by_chain = _keys_by_chain(keys_by_chain)
+    ca = _ca_map(ca)
+    centers = _key_sequence(centers, "outlier centers")
+    exclude = _key_set(exclude)
+    offsets = _integer_sequence(offsets, "sequence offsets")
     seq = {o: [] for o in offsets}
     for (chain, resseq, icode) in centers:
         for o in offsets:
@@ -212,6 +342,8 @@ def _clash_by_residue(model, ca):
     lowest-indexed atom in the contact, which is one arbitrary side of a two-sided
     relationship; ``atom_indices`` carries both sides plus hydrogen parents.
     """
+    _model_interface(model)
+    ca = _ca_map(ca)
     hmodel = add_hydrogens(model)
     dots = ve.probe2_dots(hmodel)
     shared = ve.extract_clashes(hmodel, dots=dots)
@@ -235,6 +367,10 @@ def _clash_by_residue(model, ca):
 
 
 def run_one(pdb_id, seed=0, with_clash=False):
+    pdb_id = _pdb_id(pdb_id)
+    seed = _strict_integer(seed, "random seed")
+    if not isinstance(with_clash, bool):
+        raise ValueError(f"with_clash must be a bool, got {with_clash!r}")
     started = time.time()
     rec = {"id": pdb_id}
     try:
@@ -396,6 +532,7 @@ def _matrix_row(rows, channels, band=MATRIX_BAND):
 
 
 def report(out_dir):
+    out_dir = _input_dir(out_dir)
     recs = []
     for p in sorted(glob.glob(os.path.join(out_dir, "nbhd*.jsonl"))):
         with open(p) as fh:
@@ -498,19 +635,21 @@ def main():
                     help="also measure the clash channel (needs reduce2 + probe2; ~10x slower)")
     args = ap.parse_args()
 
-    if args.report:
-        report(args.out_dir)
-        return
-
-    ids = [l.strip() for l in open(args.ids) if l.strip()]
-    shard = None
-    if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
-        shard = (k, n)
+    try:
+        if args.report:
+            report(args.out_dir)
+            return
+        ids = read_ids(args.ids)
+        shard = _shard(args.shard) if args.shard is not None else None
+        out_dir = _output_dir(args.out_dir)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if shard is not None:
+        k, n = shard
         ids = [x for i, x in enumerate(ids) if i % n == k]
-    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     tag = "" if shard is None else ".shard%dof%d" % shard
-    path = os.path.join(args.out_dir, "nbhd%s.jsonl" % tag)
+    path = os.path.join(out_dir, "nbhd%s.jsonl" % tag)
     done = set()
     if os.path.exists(path):
         with open(path) as fh:

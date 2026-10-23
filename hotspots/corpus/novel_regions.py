@@ -49,10 +49,12 @@ sys.path.insert(0, HERE)
 
 from concern import build_concern_fields, molprobity_concern_events  # noqa: E402
 from density import build_density_fields  # noqa: E402
-from events import ALL_METRICS, extract_all, load_model  # noqa: E402
+from events import (ALL_METRICS, _nonnegative_finite, _positive_finite,  # noqa: E402
+                    _strict_integer, extract_all, load_model)
 from figure_data import (MAX_ATOMS, MAX_VOXELS, SIGMA, SPACING,  # noqa: E402
-                         MODEL_TIMEOUT_S, _arm_timeout, _Timeout, figure_c,
-                         heavy_mask, model_path, wait_for_memory)
+                         MODEL_TIMEOUT_S, _arm_timeout, _field, _output_dir,
+                         _pdb_id, _Timeout, figure_c, heavy_mask, model_path,
+                         read_ids, wait_for_memory)
 
 #: Clash is held out of BOTH fields so it can serve as the signal neither was told about.
 BUILD_METRICS = ("rama", "rota", "cablam", "ca_geom", "omega", "bond", "angle", "cbeta")
@@ -64,14 +66,44 @@ CONCERN_HOT = 0.5
 DENSITY_HOT = 1.0
 
 
+def _input_dir(value):
+    path = _output_dir(value)
+    if not os.path.isdir(path):
+        raise ValueError(f"result directory does not exist: {value!r}")
+    return path
+
+
+def _shard(value):
+    if not isinstance(value, str) or "/" not in value:
+        raise ValueError(f"shard must be K/N, got {value!r}")
+    try:
+        k, n = (int(x) for x in value.split("/", 1))
+    except ValueError as exc:
+        raise ValueError(f"shard must be K/N, got {value!r}") from exc
+    if n <= 0 or not 0 <= k < n:
+        raise ValueError(f"shard must satisfy 0 <= K < N, got {value!r}")
+    return k, n
+
+
 def _masked(field, mask):
     """A copy of ``field`` zeroed outside ``mask`` — figure_c reads its hot set from this."""
+    field = _field(field)
+    mask = np.asarray(mask)
+    if mask.shape != field.data.shape or mask.dtype != bool:
+        raise ValueError("mask must be a bool array matching the field shape")
     return type(field)(np.where(mask, field.data, 0.0), field.origin.copy(),
                        field.spacing, field.sigma, field.reference_level)
 
 
 def run_one(pdb_id, *, spacing=SPACING, sigma=SIGMA, radius=6.0, seed=0,
             concern_hot=CONCERN_HOT, density_hot=DENSITY_HOT):
+    pdb_id = _pdb_id(pdb_id)
+    spacing = _positive_finite(spacing, "grid spacing")
+    sigma = _positive_finite(sigma, "field sigma")
+    radius = _positive_finite(radius, "density radius")
+    seed = _strict_integer(seed, "random seed")
+    concern_hot = _nonnegative_finite(concern_hot, "concern threshold")
+    density_hot = _nonnegative_finite(density_hot, "density threshold")
     started = time.time()
     rec = {"id": pdb_id, "concern_hot": concern_hot, "density_hot": density_hot}
     _arm_timeout(MODEL_TIMEOUT_S)
@@ -160,6 +192,7 @@ def _done(rec, started):
 
 
 def report(out_dir):
+    out_dir = _input_dir(out_dir)
     recs = []
     for p in sorted(glob.glob(os.path.join(out_dir, "novel*.jsonl"))):
         with open(p) as fh:
@@ -226,19 +259,23 @@ def main():
     ap.add_argument("--report", action="store_true")
     args = ap.parse_args()
 
-    if args.report:
-        report(args.out_dir)
-        return
-
-    ids = [l.strip() for l in open(args.ids) if l.strip()]
-    shard = None
-    if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
-        shard = (k, n)
+    try:
+        if args.report:
+            report(args.out_dir)
+            return
+        ids = read_ids(args.ids)
+        shard = _shard(args.shard) if args.shard is not None else None
+        out_dir = _output_dir(args.out_dir)
+        concern_hot = _nonnegative_finite(args.concern_hot, "concern threshold")
+        density_hot = _nonnegative_finite(args.density_hot, "density threshold")
+    except ValueError as exc:
+        ap.error(str(exc))
+    if shard is not None:
+        k, n = shard
         ids = [x for i, x in enumerate(ids) if i % n == k]
-    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     tag = "" if shard is None else ".shard%dof%d" % shard
-    path = os.path.join(args.out_dir, "novel%s.jsonl" % tag)
+    path = os.path.join(out_dir, "novel%s.jsonl" % tag)
     done = set()
     if os.path.exists(path):
         with open(path) as fh:
@@ -249,8 +286,8 @@ def main():
 
     for n, pid in enumerate(todo, 1):
         seed = int(hashlib.sha256(pid.encode()).hexdigest()[:8], 16)
-        rec = run_one(pid, seed=seed, concern_hot=args.concern_hot,
-                      density_hot=args.density_hot)
+        rec = run_one(pid, seed=seed, concern_hot=concern_hot,
+                      density_hot=density_hot)
         with open(path, "a") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
         note = ("novel=%d shared=%d concern_only=%d" % (

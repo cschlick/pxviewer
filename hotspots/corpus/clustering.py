@@ -51,8 +51,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hotspots"))
 sys.path.insert(0, HERE)
 
 from concern import FAMILIES, molprobity_concern_events  # noqa: E402
-from events import ALL_METRICS, extract_all, load_model  # noqa: E402
-from figure_data import MAX_ATOMS, heavy_mask, model_path  # noqa: E402
+from events import (ALL_METRICS, _nonempty_text, _strict_integer,  # noqa: E402
+                    extract_all, load_model)
+from figure_data import (MAX_ATOMS, _output_dir, _pdb_id, _sites,  # noqa: E402
+                         heavy_mask, model_path, read_ids)
 
 FAMILY_OF = {m: f for f, ms in FAMILIES.items() for m in ms}
 FLAGGED = 1.0
@@ -60,8 +62,54 @@ NULL_TRIALS = 50
 MIN_EVENTS = 20          # below this a nearest-neighbor distribution is not worth reporting
 
 
+def _groups(value, size: int):
+    if isinstance(value, (str, bytes, bytearray, dict)):
+        raise ValueError("groups must be a sequence of family names")
+    try:
+        groups = list(value)
+    except TypeError as exc:
+        raise ValueError("groups must be a sequence of family names") from exc
+    if len(groups) != size:
+        raise ValueError(
+            f"groups must contain one family per point ({size}), got {len(groups)}")
+    return [_nonempty_text(group, f"groups[{i}]")
+            for i, group in enumerate(groups)]
+
+
+def _rng(value):
+    if not isinstance(value, (np.random.Generator, np.random.RandomState)):
+        raise ValueError(f"rng must be a NumPy random generator, got {value!r}")
+    return value
+
+
+def _input_dir(value):
+    path = _output_dir(value)
+    if not os.path.isdir(path):
+        raise ValueError(f"result directory does not exist: {value!r}")
+    return path
+
+
+def _shard(value):
+    if not isinstance(value, str) or "/" not in value:
+        raise ValueError(f"shard must be K/N, got {value!r}")
+    try:
+        k, n = (int(x) for x in value.split("/", 1))
+    except ValueError as exc:
+        raise ValueError(f"shard must be K/N, got {value!r}") from exc
+    if n <= 0 or not 0 <= k < n:
+        raise ValueError(f"shard must satisfy 0 <= K < N, got {value!r}")
+    return k, n
+
+
 def _nn_mean(points, groups=None, cross_family=False):
     """Mean nearest-neighbor distance. With ``cross_family``, the neighbor must differ."""
+    if not isinstance(cross_family, bool):
+        raise ValueError(f"cross_family must be a bool, got {cross_family!r}")
+    points = _sites(points, "event sites")
+    if groups is not None:
+        groups = _groups(groups, len(points))
+    elif cross_family:
+        raise ValueError("cross-family neighbors require group labels")
     n = len(points)
     if n < 2:
         return None
@@ -82,6 +130,14 @@ def _nn_mean(points, groups=None, cross_family=False):
 
 def _clark_evans(points, groups, atoms, rng, cross_family=False):
     """Observed mean NN against the same events re-placed on random atoms."""
+    if not isinstance(cross_family, bool):
+        raise ValueError(f"cross_family must be a bool, got {cross_family!r}")
+    points = _sites(points, "event sites")
+    groups = _groups(groups, len(points))
+    atoms = _sites(atoms, "null atom sites")
+    if not len(atoms):
+        raise ValueError("null atom sites cannot be empty")
+    rng = _rng(rng)
     obs = _nn_mean(points, groups, cross_family)
     if obs is None:
         return None
@@ -99,6 +155,8 @@ def _clark_evans(points, groups, atoms, rng, cross_family=False):
 
 
 def run_one(pdb_id, seed=0):
+    pdb_id = _pdb_id(pdb_id)
+    seed = _strict_integer(seed, "random seed")
     started = time.time()
     rec = {"id": pdb_id}
     try:
@@ -157,6 +215,7 @@ def _done(rec, started):
 
 
 def report(out_dir):
+    out_dir = _input_dir(out_dir)
     recs = []
     for p in sorted(glob.glob(os.path.join(out_dir, "clust*.jsonl"))):
         with open(p) as fh:
@@ -220,19 +279,21 @@ def main():
     ap.add_argument("--report", action="store_true")
     args = ap.parse_args()
 
-    if args.report:
-        report(args.out_dir)
-        return
-
-    ids = [l.strip() for l in open(args.ids) if l.strip()]
-    shard = None
-    if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
-        shard = (k, n)
+    try:
+        if args.report:
+            report(args.out_dir)
+            return
+        ids = read_ids(args.ids)
+        shard = _shard(args.shard) if args.shard is not None else None
+        out_dir = _output_dir(args.out_dir)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if shard is not None:
+        k, n = shard
         ids = [x for i, x in enumerate(ids) if i % n == k]
-    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     tag = "" if shard is None else ".shard%dof%d" % shard
-    path = os.path.join(args.out_dir, "clust%s.jsonl" % tag)
+    path = os.path.join(out_dir, "clust%s.jsonl" % tag)
     done = set()
     if os.path.exists(path):
         with open(path) as fh:

@@ -25,11 +25,13 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import operator
 import os
 import sys
 import time
 import traceback
 from collections import defaultdict
+from collections.abc import Mapping
 
 import numpy as np
 
@@ -37,7 +39,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hotspots"))
 
 from concern import build_concern_fields, molprobity_concern_events  # noqa: E402
-from events import ALL_METRICS, extract_all, load_model  # noqa: E402
+from events import (ALL_METRICS, Event, _nonempty_text,  # noqa: E402
+                    extract_all, load_model)
+from figure_data import _output_dir, _pdb_id, read_ids  # noqa: E402
 
 MIRROR = "/root/data/pdb_mmcif"
 SPACING = 1.0
@@ -57,20 +61,69 @@ FAMILIES = {
 FAMILY_OF = {m: f for f, ms in FAMILIES.items() for m in ms}
 
 
+def _integer(value, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        return operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+
+
+def _input_dir(value):
+    path = _output_dir(value)
+    if not os.path.isdir(path):
+        raise ValueError(f"result directory does not exist: {value!r}")
+    return path
+
+
+def _shard(value):
+    if not isinstance(value, str) or "/" not in value:
+        raise ValueError(f"shard must be K/N, got {value!r}")
+    try:
+        k, n = (int(x) for x in value.split("/", 1))
+    except ValueError as exc:
+        raise ValueError(f"shard must be K/N, got {value!r}") from exc
+    if n <= 0 or not 0 <= k < n:
+        raise ValueError(f"shard must satisfy 0 <= K < N, got {value!r}")
+    return k, n
+
+
 def model_path(pid):
+    pid = _pdb_id(pid)
     return os.path.join(MIRROR, pid[1:3], pid + ".cif.gz")
 
 
 def residue_key(event):
     """Residue this event is about, for cross-channel joins. None when unavailable."""
+    if not isinstance(event, Event):
+        raise ValueError(f"event must be an Event, got {event!r}")
+    if not isinstance(event.meta, Mapping):
+        raise ValueError(f"event metadata must be a mapping, got {event.meta!r}")
     r = event.meta.get("residue")
     if r is not None:
-        return tuple(r)
+        if isinstance(r, (str, bytes, bytearray, Mapping)):
+            raise ValueError(f"event residue must be a three-part key, got {r!r}")
+        try:
+            r = tuple(r)
+        except TypeError as exc:
+            raise ValueError(
+                f"event residue must be a three-part key, got {r!r}") from exc
+        if len(r) != 3:
+            raise ValueError(f"event residue must be a three-part key, got {r!r}")
+        chain = _nonempty_text(r[0], "event residue chain")
+        resseq = _integer(r[1], "event residue resseq")
+        icode = r[2]
+        if not isinstance(icode, str) or "\0" in icode:
+            raise ValueError(
+                f"event residue insertion code must be text, got {icode!r}")
+        return (chain, resseq, icode)
     ident = event.meta.get("id")
-    return ("id", ident) if ident else None
+    return ("id", ident) if isinstance(ident, str) and ident else None
 
 
 def survey_one(pid):
+    pid = _pdb_id(pid)
     started = time.time()
     rec = {"id": pid}
     try:
@@ -130,6 +183,7 @@ def survey_one(pid):
 
 
 def report(out_dir):
+    out_dir = _input_dir(out_dir)
     recs = []
     for p in sorted(glob.glob(os.path.join(out_dir, "survey*.jsonl"))):
         with open(p) as fh:
@@ -223,19 +277,21 @@ def main():
     ap.add_argument("--report", action="store_true")
     args = ap.parse_args()
 
-    if args.report:
-        report(args.out_dir)
-        return
-
-    ids = [l.strip() for l in open(args.ids) if l.strip()]
-    shard = None
-    if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
-        shard = (k, n)
+    try:
+        if args.report:
+            report(args.out_dir)
+            return
+        ids = read_ids(args.ids)
+        shard = _shard(args.shard) if args.shard is not None else None
+        out_dir = _output_dir(args.out_dir)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if shard is not None:
+        k, n = shard
         ids = [x for i, x in enumerate(ids) if i % n == k]
-    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     tag = "" if shard is None else ".shard%dof%d" % shard
-    path = os.path.join(args.out_dir, "survey%s.jsonl" % tag)
+    path = os.path.join(out_dir, "survey%s.jsonl" % tag)
 
     done = set()
     if os.path.exists(path):

@@ -40,7 +40,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hotspots"))
 
 from concern import FAMILIES, molprobity_concern_events  # noqa: E402
-from events import ALL_METRICS, extract_all, load_model  # noqa: E402
+from events import (ALL_METRICS, _nonnegative_finite, _positive_finite,  # noqa: E402
+                    _strict_integer, extract_all, load_model)
+from figure_data import _pdb_id, read_ids  # noqa: E402
 
 MIRROR = "/root/data/pdb_mmcif"
 HOT = 0.5
@@ -50,6 +52,11 @@ FAMILY_OF = {m: f for f, ms in FAMILIES.items() for m in ms}
 
 def peak_of_pair(s1, s2, d, sigma, n=257):
     """Max of two summed peak-normalized Gaussians separated by d, along their axis."""
+    s1 = _nonnegative_finite(s1, "first concern")
+    s2 = _nonnegative_finite(s2, "second concern")
+    d = _nonnegative_finite(d, "event separation")
+    sigma = _positive_finite(sigma, "kernel sigma")
+    n = _strict_integer(n, "sample count", minimum=3)
     x = np.linspace(-sigma, d + sigma, n)
     return float(np.max(s1 * np.exp(-x ** 2 / (2 * sigma ** 2))
                         + s2 * np.exp(-(d - x) ** 2 / (2 * sigma ** 2))))
@@ -57,6 +64,11 @@ def peak_of_pair(s1, s2, d, sigma, n=257):
 
 def coincidence_radius(s1, s2, sigma, hot=HOT, hi=25.0):
     """Largest separation at which this pair can still reach ``hot``. 0 if never."""
+    s1 = _nonnegative_finite(s1, "first concern")
+    s2 = _nonnegative_finite(s2, "second concern")
+    sigma = _positive_finite(sigma, "kernel sigma")
+    hot = _nonnegative_finite(hot, "hot threshold")
+    hi = _positive_finite(hi, "maximum separation")
     if s1 + s2 < hot:
         return 0.0                      # cannot reach the threshold even coincident
     if peak_of_pair(s1, s2, 0.0, sigma) < hot:
@@ -73,6 +85,14 @@ def coincidence_radius(s1, s2, sigma, hot=HOT, hi=25.0):
 
 def collect(pids, sub_max=HOT):
     """(concern, xyz, family) for every depositing event below ``sub_max``."""
+    if isinstance(pids, (str, bytes, bytearray, dict)):
+        raise ValueError(f"pids must be a sequence of PDB ids, got {pids!r}")
+    try:
+        pids = list(pids)
+    except TypeError as exc:
+        raise ValueError(f"pids must be a sequence of PDB ids, got {pids!r}") from exc
+    pids = [_pdb_id(pid) for pid in pids]
+    sub_max = _nonnegative_finite(sub_max, "sub-threshold maximum")
     rows = []
     for pid in pids:
         path = os.path.join(MIRROR, pid[1:3], pid + ".cif.gz")
@@ -101,12 +121,18 @@ def main():
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--sigma", type=float, default=SIGMA)
     args = ap.parse_args()
-    pids = [l.strip() for l in open(args.ids) if l.strip()][: args.limit]
+    try:
+        ids = read_ids(args.ids)
+        limit = _strict_integer(args.limit, "structure limit")
+        sigma = _positive_finite(args.sigma, "kernel sigma")
+    except ValueError as exc:
+        ap.error(str(exc))
+    pids = ids[:limit]
 
-    print("REQUIRED SEPARATION at sigma = %.1f A (equal concerns)" % args.sigma)
+    print("REQUIRED SEPARATION at sigma = %.1f A (equal concerns)" % sigma)
     print("  %-10s %s" % ("concern", "coincidence radius"))
     for s in (0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.49):
-        r = coincidence_radius(s, s, args.sigma)
+        r = coincidence_radius(s, s, sigma)
         print("  %-10.2f %s" % (s, "never" if r <= 0 else "%.2f A" % r))
 
     print("\ncollecting observed events from %d structures..." % len(pids), flush=True)
@@ -156,8 +182,8 @@ def main():
         print("  %-8.1f %9.1f%% %13.2f A   half-max radius %.2f A" % (
             sigma, 100 * frac, med_r, sigma * np.sqrt(2 * np.log(2))))
 
-    print("\nwhy pairs fail, at sigma = %.1f" % args.sigma)
-    radii = np.array([coincidence_radius(a, b, args.sigma) for a, b in zip(s1, s2)])
+    print("\nwhy pairs fail, at sigma = %.1f" % sigma)
+    radii = np.array([coincidence_radius(a, b, sigma) for a, b in zip(s1, s2)])
     too_weak = radii <= 0
     too_far = (~too_weak) & (d > radii)
     print("  concerns too weak to reach 0.5 even coincident : %5.1f%%" % (100 * too_weak.mean()))

@@ -29,16 +29,22 @@ except ImportError as exc:                                    # pragma: no cover
 import analyze_channels                                      # noqa: E402
 import analyze_planted                                       # noqa: E402
 import calibration_cuts                                      # noqa: E402
+import channel_survey                                        # noqa: E402
 import check_consistency                                     # noqa: E402
+import clustering                                            # noqa: E402
+import coincidence_radius                                    # noqa: E402
 import color_scale                                           # noqa: E402
 import concern                                               # noqa: E402
 import density                                               # noqa: E402
+import draw_sample                                           # noqa: E402
 import events                                                # noqa: E402
 import field                                                 # noqa: E402
 import figure_data                                           # noqa: E402
 import local_cc                                              # noqa: E402
 import make_concern_maps                                     # noqa: E402
 import make_local_cc_map                                     # noqa: E402
+import novel_regions                                         # noqa: E402
+import outlier_neighborhood                                  # noqa: E402
 import run_corpus                                            # noqa: E402
 
 
@@ -501,6 +507,125 @@ def exercise_figure_data_boundaries():
         finally:
             sys.argv = argv
         assert not os.path.exists(out_dir)
+
+
+def exercise_corpus_utility_boundaries():
+    key = ("A", 1, "")
+    neighbor = ("A", 2, "")
+    ca = {key: (0.0, 0.0, 0.0), neighbor: (4.0, 0.0, 0.0)}
+    concern_map = {key: 1.0, neighbor: 0.25}
+    _raises_value_error(outlier_neighborhood._residue_ca, object())
+    for args in (
+            (object(), ca, [key], {key}),
+            (concern_map, object(), [key], {key}),
+            (concern_map, ca, object(), {key}),
+            (concern_map, ca, [key], object()),
+            (concern_map, ca, [key], {key}, "6"),
+            ):
+        _raises_value_error(outlier_neighborhood._dist_profile_seqfar, *args)
+    _raises_value_error(
+        outlier_neighborhood._cross_profile,
+        object(), ca, [key], {key})
+    _raises_value_error(
+        outlier_neighborhood._profiles,
+        concern_map, {"A": ["bad"]}, ca, [key], {key})
+    seq, dist = outlier_neighborhood._profiles(
+        concern_map, {"A": [1, 2]}, ca, [key], {key}, offsets=(0, 1))
+    assert seq[1] == (0.25, 1) and dist[0] == (None, 0)
+
+    calls = []
+    old_hydrogens = outlier_neighborhood.add_hydrogens
+    outlier_neighborhood.add_hydrogens = lambda model: calls.append(model)
+    try:
+        _raises_value_error(
+            outlier_neighborhood._clash_by_residue, object(), ca)
+        _raises_value_error(
+            outlier_neighborhood._clash_by_residue, _fake_model(), object())
+        assert calls == [], "malformed clash inputs reached hydrogen placement"
+    finally:
+        outlier_neighborhood.add_hydrogens = old_hydrogens
+    _raises_value_error(outlier_neighborhood.run_one, 3)
+    _raises_value_error(outlier_neighborhood.run_one, "../x")
+    _raises_value_error(outlier_neighborhood.run_one, "1abc", seed=True)
+    _raises_value_error(outlier_neighborhood.run_one, "1abc", with_clash=1)
+
+    _raises_value_error(channel_survey.model_path, "../x")
+    _raises_value_error(channel_survey.residue_key, object())
+    bad_residue = events.Event(
+        "rama", 1.0, [(0.0, 0.0, 0.0)], meta={"residue": "A1"})
+    _raises_value_error(channel_survey.residue_key, bad_residue)
+    _raises_value_error(channel_survey.survey_one, 3)
+    _raises_value_error(channel_survey.survey_one, "../x")
+
+    points = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    assert clustering._nn_mean(points) == 1.0
+    _raises_value_error(clustering._nn_mean, "bad")
+    _raises_value_error(
+        clustering._nn_mean, points, groups=["one"], cross_family=True)
+    _raises_value_error(
+        clustering._nn_mean, points, groups=["a", "b"], cross_family=1)
+    rng = np.random.default_rng(0)
+    _raises_value_error(
+        clustering._clark_evans, points, ["a", "b"], [], rng)
+    _raises_value_error(
+        clustering._clark_evans, points, ["a", "b"], points, object())
+    _raises_value_error(clustering.run_one, 3)
+    _raises_value_error(clustering.run_one, "../x")
+
+    fld = field.Field(np.ones((2, 2, 2)), (0.0, 0.0, 0.0),
+                      1.0, 1.0, 1.0)
+    mask = np.zeros((2, 2, 2), dtype=bool)
+    mask[0, 0, 0] = True
+    masked = novel_regions._masked(fld, mask)
+    assert masked.data.shape == fld.data.shape and masked.data.sum() == 1.0
+    _raises_value_error(novel_regions._masked, object(), mask)
+    _raises_value_error(novel_regions._masked, fld, np.ones((2, 2, 2)))
+    _raises_value_error(novel_regions.run_one, 3)
+    _raises_value_error(novel_regions.run_one, "../x")
+    _raises_value_error(novel_regions.run_one, "1abc", concern_hot=float("nan"))
+    _raises_value_error(novel_regions.run_one, "1abc", radius=0.0)
+    _raises_value_error(novel_regions.run_one, "1abc", seed=True)
+
+    _raises_value_error(coincidence_radius.peak_of_pair, "x", 1.0, 1.0, 1.0)
+    _raises_value_error(coincidence_radius.peak_of_pair, 0.5, 0.5, -1.0, 1.0)
+    _raises_value_error(coincidence_radius.peak_of_pair, 0.5, 0.5, 1.0, 0.0)
+    _raises_value_error(coincidence_radius.peak_of_pair, 0.5, 0.5, 1.0, 1.0, n=2)
+    _raises_value_error(coincidence_radius.coincidence_radius, "x", 0.5, 1.0)
+    _raises_value_error(coincidence_radius.coincidence_radius, 0.5, 0.5, 0.0)
+    _raises_value_error(
+        coincidence_radius.coincidence_radius, 0.5, 0.5, 1.0, hot=float("nan"))
+    _raises_value_error(
+        coincidence_radius.coincidence_radius, 0.5, 0.5, 1.0, hi=0.0)
+    _raises_value_error(coincidence_radius.collect, "1abc")
+    _raises_value_error(coincidence_radius.collect, ["../x"])
+    _raises_value_error(coincidence_radius.collect, [object()])
+    assert coincidence_radius.collect([]) == []
+    assert coincidence_radius.coincidence_radius(0.5, 0.5, 2.0) > 0.0
+
+    _raises_value_error(draw_sample.sha256_of, 3)
+    with tempfile.TemporaryDirectory() as tmp:
+        population = os.path.join(tmp, "population.txt")
+        with open(population, "w") as handle:
+            handle.write("1abc\n2def\n3ghi\n")
+        argv = sys.argv
+        try:
+            sys.argv = ["draw_sample.py", "--population", population,
+                        "--n", "-1", "--out", os.path.join(tmp, "sample.txt")]
+            _raises_system_exit(draw_sample.main)
+            assert not os.path.exists(os.path.join(tmp, "sample.txt"))
+
+            sample = os.path.join(tmp, "sample")
+            sys.argv = ["draw_sample.py", "--population", population,
+                        "--n", "2", "--seed", "7", "--out", sample]
+            draw_sample.main()
+            with open(sample) as handle:
+                drawn = [line.strip() for line in handle if line.strip()]
+            assert len(drawn) == 2
+            with open(sample + ".json") as handle:
+                meta = json.load(handle)
+            assert meta["n"] == 2 and meta["sample"] == sample
+        finally:
+            sys.argv = argv
 
 
 def run():

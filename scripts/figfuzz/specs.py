@@ -1684,6 +1684,48 @@ def corpus(data_dir, seed=0):
               "Bad inputs must fail before memory waits, model loads, field "
               "builds or output files.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ac01-outlier-neighborhood-boundaries", "Outlier neighborhood boundaries",
+              "Exercise hotspots corpus outlier_neighborhood residue/profile "
+              "helpers and run_one with malformed hierarchies, concern maps, "
+              "centers, exclusions, offsets, seeds and clash flags. Bad inputs "
+              "must fail before model loads, probe work or misleading profiles.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ac02-channel-survey-boundaries", "Channel survey boundaries",
+              "Exercise hotspots corpus channel_survey model IDs, residue "
+              "keys, survey_one, report and CLI paths with malformed pids, "
+              "events, metadata, roots and shards. Bad inputs must fail "
+              "before model loading or output state.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ac03-clustering-boundaries", "Clustering boundaries",
+              "Exercise hotspots corpus clustering nearest-neighbor helpers "
+              "and run_one with malformed points, groups, atoms, generators, "
+              "seeds and pids. Bad inputs must fail before KD trees, null "
+              "trials or model loading.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ac04-novel-region-boundaries", "Novel region boundaries",
+              "Exercise hotspots corpus novel_regions masks and run_one with "
+              "malformed fields, masks, IDs, spacing, sigma, radius, seeds "
+              "and thresholds. Bad inputs must fail before timeouts, waits, "
+              "model loads or field builds.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ac05-coincidence-boundaries", "Coincidence boundaries",
+              "Exercise hotspots corpus coincidence_radius pair/radius/"
+              "collection helpers with malformed severities, distances, "
+              "sigma, sample counts, thresholds and ID lists. Bad inputs "
+              "must fail before numeric scans or model loads.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ac06-sample-draw-boundaries", "Sample draw boundaries",
+              "Exercise hotspots corpus draw_sample population, count, seed, "
+              "output and metadata paths with malformed paths, IDs, counts "
+              "and filenames. Bad inputs must fail before sampling or file "
+              "writes; metadata must never overwrite the drawn sample.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 
