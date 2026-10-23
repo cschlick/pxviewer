@@ -41,13 +41,17 @@ import time
 import traceback
 
 import numpy as np
+from collections.abc import Mapping
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hotspots"))
 
 from concern import build_concern_fields, molprobity_concern_events  # noqa: E402
 from density import build_density_fields  # noqa: E402
-from events import _load_shared, extract_all, load_model  # noqa: E402
+from events import (ALL_METRICS, _finite_number, _input_file_path,  # noqa: E402
+                    _nonempty_text, _positive_finite, _strict_integer,
+                    _load_shared, extract_all, load_model)
+from field import Field  # noqa: E402
 
 ve = _load_shared()
 
@@ -152,6 +156,131 @@ def _hot() -> float:
     return HOT if _HOT_OVERRIDE is None else _HOT_OVERRIDE
 
 
+def _path(value, label: str) -> str:
+    try:
+        path = os.fspath(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a filesystem path, got {value!r}") from exc
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError(f"{label} must be a filesystem path, got {value!r}")
+    return path
+
+
+def _output_dir(value) -> str:
+    path = _path(value, "output directory")
+    if os.path.exists(path) and not os.path.isdir(path):
+        raise ValueError(f"output directory is not a directory: {value!r}")
+    return path
+
+
+def _pdb_id(value) -> str:
+    if not isinstance(value, str) or len(value) != 4 or \
+            not value[0].isdigit() or not value.isalnum():
+        raise ValueError(f"PDB id must be four alphanumeric characters, got {value!r}")
+    return value.lower()
+
+
+def _field(value, label: str = "field") -> Field:
+    if not isinstance(value, Field):
+        raise ValueError(f"{label} must be a Field, got {value!r}")
+    return value
+
+
+def _sites(value, label: str = "atom sites") -> np.ndarray:
+    try:
+        sites = np.asarray(value, dtype=float).reshape(-1, 3)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite N-by-3 array") from exc
+    if not np.isfinite(sites).all():
+        raise ValueError(f"{label} must be finite")
+    return sites
+
+
+def _mask(value, size: int, label: str = "atom mask") -> np.ndarray:
+    mask = np.asarray(value)
+    if mask.shape != (size,) or mask.dtype != bool:
+        raise ValueError(f"{label} must be a bool vector of length {size}")
+    return mask
+
+
+def _hierarchy(value):
+    if not callable(getattr(value, "models", None)) or \
+            not callable(getattr(value, "atoms", None)):
+        raise ValueError(f"hierarchy must be a PDB hierarchy, got {value!r}")
+    try:
+        list(value.models())
+        value.atoms()
+    except Exception as exc:
+        raise ValueError("hierarchy could not provide models and atoms") from exc
+    return value
+
+
+def _shared_events(value, label: str = "validation events"):
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence of ValidationEvent objects")
+    try:
+        events = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of ValidationEvent objects") from exc
+    for event in events:
+        if not isinstance(event, ve.ValidationEvent):
+            raise ValueError(
+                f"{label} must contain ValidationEvent objects, got {event!r}")
+    return events
+
+
+def _fields_mapping(value, label: str = "fields"):
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping, got {value!r}")
+    for name, field in value.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{label} keys must be non-empty metric names")
+        _field(field, f"{label}[{name!r}]")
+    return value
+
+
+def _event_indices_in_range(events, size: int, label: str) -> None:
+    for event in events:
+        if isinstance(event.atom_indices, (str, bytes, bytearray, Mapping)):
+            raise ValueError(f"{label} atom indices must be a sequence")
+        try:
+            indices = list(event.atom_indices)
+        except TypeError as exc:
+            raise ValueError(f"{label} atom indices must be a sequence") from exc
+        for index in indices:
+            index = _strict_integer(index, f"{label} atom index")
+            if index >= size:
+                raise ValueError(f"{label} atom index {index} is out of range")
+
+
+def _metrics(value):
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError("metrics must be a sequence of metric names")
+    try:
+        metrics = tuple(value)
+    except TypeError as exc:
+        raise ValueError("metrics must be a sequence of metric names") from exc
+    if not metrics or any(not isinstance(m, str) or not m for m in metrics):
+        raise ValueError(f"metrics must contain non-empty names, got {metrics!r}")
+    unknown = [m for m in metrics if m not in ALL_METRICS]
+    if unknown:
+        raise ValueError(f"unknown metric(s) {unknown}; known: {list(ALL_METRICS)}")
+    return metrics
+
+
+def _bool(value, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a bool, got {value!r}")
+    return value
+
+
+def _nonnegative_finite(value, label: str) -> float:
+    number = _finite_number(value, label)
+    if number < 0:
+        raise ValueError(f"{label} must be non-negative, got {value!r}")
+    return number
+
+
 class _Timeout(Exception):
     """A model exceeded MODEL_TIMEOUT_S."""
 
@@ -167,19 +296,32 @@ def _arm_timeout(seconds: int):
     """
     import signal
 
+    seconds = _strict_integer(seconds, "timeout seconds")
     if not hasattr(signal, "SIGALRM"):
         return
     if seconds:
         signal.signal(signal.SIGALRM, lambda *_a: (_ for _ in ()).throw(_Timeout()))
-    signal.alarm(int(seconds))
+    signal.alarm(seconds)
 
 
 def model_path(pdb_id: str) -> str:
+    pdb_id = _pdb_id(pdb_id)
     return os.path.join(MIRROR, pdb_id[1:3], pdb_id + ".cif.gz")
 
 
 def read_ids(path: str):
-    return [l.strip() for l in open(path) if l.strip() and not l.startswith("#")]
+    path = _input_file_path(path, "ID list")
+    ids = []
+    with open(path) as handle:
+        for lineno, line in enumerate(handle, 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            try:
+                ids.append(_pdb_id(stripped))
+            except ValueError as exc:
+                raise ValueError(f"invalid PDB id on line {lineno}: {stripped!r}") from exc
+    return ids
 
 
 def available_gb() -> float:
@@ -202,6 +344,8 @@ def wait_for_memory(min_gb=MIN_AVAILABLE_GB, timeout_s=MEM_WAIT_TIMEOUT_S):
     work because the machine was briefly busy would leave a hole in the corpus that looks
     like a result. If it then dies, ``--resume`` picks the model up next time.
     """
+    min_gb = _nonnegative_finite(min_gb, "minimum available GB")
+    timeout_s = _nonnegative_finite(timeout_s, "memory wait timeout")
     started = time.time()
     while time.time() - started < timeout_s:
         avail = available_gb()
@@ -215,7 +359,8 @@ def sample_field(field, xyz) -> np.ndarray:
     """Read a Field at Cartesian points, trilinearly — the same thing the viewer does."""
     from scipy.ndimage import map_coordinates
 
-    sites = np.asarray(xyz, dtype=float).reshape(-1, 3)
+    field = _field(field)
+    sites = _sites(xyz)
     ijk = np.empty((3, sites.shape[0]), dtype=float)
     for axis in range(3):
         ijk[axis] = (sites[:, axis] - field.origin[axis]) / field.spacing
@@ -224,13 +369,17 @@ def sample_field(field, xyz) -> np.ndarray:
 
 def heavy_mask(hierarchy) -> np.ndarray:
     """True for every non-hydrogen atom. See the module docstring for why this exists."""
+    hierarchy = _hierarchy(hierarchy)
     elements = [e.strip().upper() for e in hierarchy.atoms().extract_element()]
     return np.array([e not in ("H", "D") for e in elements], dtype=bool)
 
 
 def hot_voxel_xyz(field, threshold=None) -> np.ndarray:
     """Cartesian centers of every voxel at or above the display threshold."""
-    idx = np.argwhere(field.data >= (_hot() if threshold is None else threshold))
+    field = _field(field)
+    threshold = (_hot() if threshold is None
+                 else _nonnegative_finite(threshold, "hot threshold"))
+    idx = np.argwhere(field.data >= threshold)
     if not idx.size:
         return np.empty((0, 3))
     return idx.astype(float) * field.spacing + np.asarray(field.origin, dtype=float)
@@ -252,6 +401,10 @@ def _scored_events(shared, metric):
     the same move for the same reason, scoring against *concerning* atoms rather than
     outliers.
     """
+    shared = _shared_events(shared)
+    metric = _nonempty_text(metric, "metric")
+    if metric not in ALL_METRICS:
+        raise ValueError(f"unknown metric {metric!r}")
     if metric != "omega":
         return shared, 0
     kept, dropped = [], 0
@@ -272,6 +425,19 @@ def figure_a(shared, sampled, heavy, metric) -> dict:
     from it: the sigma ~ 2 A splat is wider than the ~3.8 A between adjacent CA atoms, so
     most "false positives" are neighbors of concerning residues.
     """
+    shared = _shared_events(shared)
+    try:
+        sampled = np.asarray(sampled, dtype=float)
+        heavy = np.asarray(heavy)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sampled values and heavy mask must be arrays") from exc
+    if heavy.ndim != 1 or heavy.dtype != bool:
+        raise ValueError("heavy mask must be a one-dimensional bool array")
+    if sampled.shape != heavy.shape or not np.isfinite(sampled).all():
+        raise ValueError("sampled values must be a finite vector matching the mask")
+    metric = _nonempty_text(metric, "metric")
+    _event_indices_in_range(shared, heavy.size, "validation events")
+
     scored, n_excluded = _scored_events(shared, metric)
     flagged = np.zeros(heavy.size, dtype=bool)
     for i in ve.outlier_atoms(scored, metric=metric):
@@ -303,6 +469,15 @@ def figure_b(field, shared, sites, heavy, metric) -> dict:
     deposit are exactly the flagged ones and the default predicate is already right.
     """
     from scipy.spatial import cKDTree
+
+    field = _field(field)
+    shared = _shared_events(shared)
+    sites = _sites(sites)
+    heavy = _mask(heavy, len(sites), "heavy mask")
+    metric = _nonempty_text(metric, "metric")
+    if metric not in ALL_METRICS:
+        raise ValueError(f"unknown metric {metric!r}")
+    _event_indices_in_range(shared, len(sites), "validation events")
 
     # Judge each channel against the set it was actually built from, never against flagged
     # outliers alone -- that is the whole point of this figure. For rama/rota the concern
@@ -338,6 +513,8 @@ def figure_b(field, shared, sites, heavy, metric) -> dict:
 
 def _random_rotation(rng) -> np.ndarray:
     """Uniform random rotation, via QR of a Gaussian matrix."""
+    if not isinstance(rng, (np.random.Generator, np.random.RandomState)):
+        raise ValueError(f"rng must be a NumPy random generator, got {rng!r}")
     q, r = np.linalg.qr(rng.normal(size=(3, 3)))
     q *= np.sign(np.diag(r))
     if np.linalg.det(q) < 0:
@@ -362,6 +539,13 @@ def figure_c(fields_heldout, shared_clash, clash_sites, clash_heavy, seed) -> di
     comparable. The sampled-value count is recorded alongside for reference only.
     """
     from scipy.spatial import cKDTree
+
+    fields_heldout = _fields_mapping(fields_heldout, "held-out fields")
+    shared_clash = _shared_events(shared_clash, "clash events")
+    clash_sites = _sites(clash_sites, "clash atom sites")
+    clash_heavy = _mask(clash_heavy, len(clash_sites), "clash heavy mask")
+    _event_indices_in_range(shared_clash, len(clash_sites), "clash events")
+    seed = _strict_integer(seed, "seed")
 
     field = fields_heldout.get("combined")
     if field is None or not len(clash_sites):
@@ -488,6 +672,20 @@ def run_one(pdb_id, *, spacing=SPACING, sigma=SIGMA, seed=0, want_dump=True,
     the model is recorded ok. A shard that is OOM-killed mid-model then leaves no partial
     observations behind, so ``--resume`` re-running that model cannot double-count it.
     """
+    pdb_id = _pdb_id(pdb_id)
+    spacing = _positive_finite(spacing, "spacing")
+    sigma = _positive_finite(sigma, "sigma")
+    seed = _strict_integer(seed, "seed")
+    want_dump = _bool(want_dump, "want_dump")
+    metrics = _metrics(metrics)
+    if combine not in ("max", "family"):
+        raise ValueError(f"unknown combination mode {combine!r}")
+    norm_p = _positive_finite(norm_p, "norm p")
+    if field not in ("concern", "density"):
+        raise ValueError(f"field must be 'concern' or 'density', got {field!r}")
+    radius = _positive_finite(radius, "radius")
+    want_c = _bool(want_c, "want_c")
+
     path = model_path(pdb_id)
     started = time.time()
     obs: list = []
@@ -634,6 +832,17 @@ def _observation_lines(pdb_id, shared, shared_clash, fields,
     ``hotspots/concern.py``, so it is recomputable offline and storing it would only create a
     second copy that can disagree with the first.
     """
+    pdb_id = _pdb_id(pdb_id)
+    shared = _shared_events(shared)
+    shared_clash = _shared_events(shared_clash, "clash events")
+    fields = _fields_mapping(fields)
+    sites = _sites(sites)
+    heavy = _mask(heavy, len(sites), "heavy mask")
+    clash_sites = _sites(clash_sites, "clash atom sites")
+    clash_heavy = _mask(clash_heavy, len(clash_sites), "clash heavy mask")
+    _event_indices_in_range(shared, len(sites), "validation events")
+    _event_indices_in_range(shared_clash, len(clash_sites), "clash events")
+
     lines: list = []
     for evs, xyz, mask, tag in ((shared, sites, heavy, "geom"),
                                 (shared_clash, clash_sites, clash_heavy, "clash")):
@@ -669,6 +878,17 @@ def _paths(out_dir, shard):
     own tail -- losing at most the last model -- but it can no longer corrupt anyone else's,
     and every other file stays independently readable. Reduction globs them all.
     """
+    out_dir = _output_dir(out_dir)
+    if shard is not None:
+        try:
+            k, n = shard
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"shard must be a (K, N) pair, got {shard!r}") from exc
+        k = _strict_integer(k, "shard K")
+        n = _strict_integer(n, "shard N", minimum=1)
+        if k >= n:
+            raise ValueError(f"shard must satisfy 0 <= K < N, got {shard!r}")
+        shard = (k, n)
     tag = "" if shard is None else f".shard{shard[0]}of{shard[1]}"
     stamp = f"{os.getpid()}_{int(time.time())}"
     return (os.path.join(out_dir, f"results{tag}.jsonl"),
@@ -676,6 +896,9 @@ def _paths(out_dir, shard):
 
 
 def report(out_dir):
+    out_dir = _output_dir(out_dir)
+    if not os.path.isdir(out_dir):
+        raise ValueError(f"output directory does not exist: {out_dir!r}")
     recs = []
     for p in sorted(glob.glob(os.path.join(out_dir, "results*.jsonl"))):
         with open(p) as fh:
@@ -740,35 +963,53 @@ def main():
                          "per structure); the project no longer makes that claim")
     ap.add_argument("--report", action="store_true")
     args = ap.parse_args()
-    if args.null_budget:
-        global _NULL_BUDGET_OVERRIDE
-        _NULL_BUDGET_OVERRIDE = int(args.null_budget)
-    if args.hot_threshold is not None:
-        global _HOT_OVERRIDE
-        _HOT_OVERRIDE = float(args.hot_threshold)
-
-    from events import ALL_METRICS
-    metrics = (tuple(ALL_METRICS) if args.metrics.strip() == "all"
-               else tuple(m.strip() for m in args.metrics.split(",") if m.strip()))
-    unknown = [m for m in metrics if m not in ALL_METRICS]
-    if unknown:
-        ap.error("unknown metric(s) %s; known: %s" % (unknown, list(ALL_METRICS)))
+    try:
+        spacing = _positive_finite(args.spacing, "--output-pixel-size")
+        sigma = _positive_finite(args.sigma, "--sigma")
+        norm_p = _positive_finite(args.norm_p, "--norm-p")
+        radius = _positive_finite(args.radius, "--radius")
+        if args.limit is not None:
+            args.limit = _strict_integer(args.limit, "--limit")
+        if args.null_budget is not None:
+            global _NULL_BUDGET_OVERRIDE
+            _NULL_BUDGET_OVERRIDE = _strict_integer(
+                args.null_budget, "--null-budget", minimum=1)
+        if args.hot_threshold is not None:
+            global _HOT_OVERRIDE
+            _HOT_OVERRIDE = _nonnegative_finite(
+                args.hot_threshold, "--hot-threshold")
+        metrics = _metrics(
+            tuple(ALL_METRICS) if args.metrics.strip() == "all"
+            else tuple(m.strip() for m in args.metrics.split(",") if m.strip()))
+        args.out_dir = _output_dir(args.out_dir)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     if args.report:
-        report(args.out_dir)
+        try:
+            report(args.out_dir)
+        except ValueError as exc:
+            ap.error(str(exc))
         return
 
     shard = None
     if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
+        try:
+            k, n = (_strict_integer(x, "--shard component")
+                    for x in args.shard.split("/"))
+        except ValueError as exc:
+            ap.error(str(exc))
         if not (0 <= k < n):
             ap.error("--shard K/N needs 0 <= K < N")
         shard = (k, n)
 
-    ids = read_ids(args.sample)
+    try:
+        ids = read_ids(args.sample)
+    except ValueError as exc:
+        ap.error(str(exc))
     if shard:
         ids = [x for i, x in enumerate(ids) if i % shard[1] == shard[0]]
-    if args.limit:
+    if args.limit is not None:
         ids = ids[: args.limit]
     os.makedirs(args.out_dir, exist_ok=True)
     results_path, obs_path = _paths(args.out_dir, shard)
@@ -800,10 +1041,10 @@ def main():
             # Deterministic per-model seed: builtin hash() is salted per process, so the
             # null would be unreproducible across runs and differ between shards.
             seed = int(hashlib.sha256(pdb_id.encode()).hexdigest()[:8], 16)
-            rec, obs = run_one(pdb_id, spacing=args.spacing, sigma=args.sigma,
+            rec, obs = run_one(pdb_id, spacing=spacing, sigma=sigma,
                                seed=seed, want_dump=dump is not None,
                                metrics=metrics, combine=args.combine,
-                               norm_p=args.norm_p, field=args.field, radius=args.radius,
+                               norm_p=norm_p, field=args.field, radius=radius,
                                want_c=args.want_c)
             # Results first, then observations: both are appended only once the model is
             # complete, so the two files always agree about which models are in the run.

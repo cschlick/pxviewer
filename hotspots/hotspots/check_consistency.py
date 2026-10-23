@@ -5,17 +5,36 @@ miscalibrated. This is the evidence the calibration is inherited, not invented.
 Run under phenix python: libtbx.python hotspots/check_consistency.py [model]
 """
 import sys
-from events import load_hierarchy, extract_ramachandran, extract_rotamer, \
-    _residue_atom_map
+
+from events import (_load_shared, _rama_event, _rota_event, load_hierarchy)
+
+ve = _load_shared()
+
+
+def _hierarchy_interface(hierarchy):
+    if not callable(getattr(hierarchy, "models", None)) or \
+            not callable(getattr(hierarchy, "atoms", None)):
+        raise ValueError(f"hierarchy must be a PDB hierarchy, got {hierarchy!r}")
+    try:
+        list(hierarchy.models())
+        hierarchy.atoms()
+    except Exception as exc:
+        raise ValueError("hierarchy could not provide models and atoms") from exc
+    return hierarchy
 
 
 def check(hierarchy):
-    amap = _residue_atom_map(hierarchy)
+    hierarchy = _hierarchy_interface(hierarchy)
     ok = True
-    for name, extract in (("rama", extract_ramachandran), ("rota", extract_rotamer)):
-        events = extract(hierarchy, amap)
+    channels = (
+        ("rama", ve.extract_ramachandran, _rama_event),
+        ("rota", ve.extract_rotamer, _rota_event),
+    )
+    for name, extract, adapt in channels:
+        shared = extract(hierarchy)
+        events = [adapt(e) for e in shared]
         ours = {e.meta["id"] for e in events if e.is_outlier}
-        theirs = {e.meta["id"] for e in events if e.meta["outlier"]}
+        theirs = {e.detail["id"] for e in shared if e.outlier}
         missing = theirs - ours    # analyzer flagged, we didn't  (false negatives)
         extra = ours - theirs      # we flagged, analyzer didn't  (false positives)
         status = "OK" if not missing and not extra else "MISMATCH"

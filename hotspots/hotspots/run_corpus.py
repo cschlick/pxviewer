@@ -38,8 +38,11 @@ import time
 import traceback
 
 import numpy as np
+from collections.abc import Mapping
 
-from events import _load_shared
+from events import (_finite_number, _model_interface, _positive_finite,
+                    _strict_integer, _validated_events, _load_shared)
+from field import Field
 from make_concern_maps import generate
 
 ve = _load_shared()
@@ -55,14 +58,45 @@ DEFAULT_HOT = 0.5
 DEFAULT_TOLERANCE_A = 4.0
 
 
+def _path(value, label: str) -> str:
+    try:
+        path = os.fspath(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a filesystem path, got {value!r}") from exc
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError(f"{label} must be a filesystem path, got {value!r}")
+    return path
+
+
+def _output_dir(value, label: str = "output directory") -> str:
+    path = _path(value, label)
+    if os.path.exists(path) and not os.path.isdir(path):
+        raise ValueError(f"{label} is not a directory: {value!r}")
+    return path
+
+
+def _sites_array(value, label: str = "atom sites") -> np.ndarray:
+    try:
+        sites = np.asarray(value, dtype=float).reshape(-1, 3)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite array of 3-vectors") from exc
+    if not np.isfinite(sites).all():
+        raise ValueError(f"{label} must be finite")
+    return sites
+
+
 def find_models(source: str):
     """Every model under a directory, or every path listed in a file."""
+    source = _path(source, "model source")
     if os.path.isfile(source) and not source.lower().endswith(MODEL_SUFFIXES):
         with open(source) as handle:
             return [line.strip() for line in handle
-                    if line.strip() and not line.startswith("#")]
+                    if line.strip() and not line.strip().startswith("#")]
     if os.path.isfile(source):
         return [source]
+    if not os.path.isdir(source):
+        raise ValueError(
+            f"model source must be an existing directory or listing: {source!r}")
     found = []
     for suffix in MODEL_SUFFIXES:
         found += glob.glob(os.path.join(source, "**", "*" + suffix), recursive=True)
@@ -77,7 +111,9 @@ def _sample_field_at(field, sites_xyz):
     """
     from scipy.ndimage import map_coordinates
 
-    sites = np.asarray(sites_xyz, dtype=float).reshape(-1, 3)
+    if not isinstance(field, Field):
+        raise ValueError(f"field must be a Field, got {field!r}")
+    sites = _sites_array(sites_xyz)
     ijk = np.empty((3, sites.shape[0]), dtype=float)
     for axis in range(3):
         ijk[axis] = (sites[:, axis] - field.origin[axis]) / field.spacing
@@ -86,6 +122,20 @@ def _sample_field_at(field, sites_xyz):
 
 def check_model(fields, events, model, *, hot=DEFAULT_HOT, tolerance_a=DEFAULT_TOLERANCE_A):
     """Field-vs-validation agreement for each metric. See validation_events."""
+    if not isinstance(fields, Mapping):
+        raise ValueError(f"fields must be a mapping, got {fields!r}")
+    for name, field in fields.items():
+        if name == "_events":
+            continue
+        if not isinstance(name, str) or not isinstance(field, Field):
+            raise ValueError(f"fields must map metric names to Field objects")
+    _validated_events(events)
+    _model_interface(model)
+    hot = _finite_number(hot, "hot threshold")
+    if hot < 0:
+        raise ValueError(f"hot threshold must be non-negative, got {hot!r}")
+    tolerance_a = _positive_finite(tolerance_a, "tolerance")
+
     hierarchy = model.get_hierarchy()
     sites = np.asarray(hierarchy.atoms().extract_xyz()).reshape(-1, 3)
     shared = ve.extract_all(model, metrics=("rama", "rota"))   # cheap; clash needs probe2
@@ -110,7 +160,22 @@ def check_model(fields, events, model, *, hot=DEFAULT_HOT, tolerance_a=DEFAULT_T
 
 
 def run_one(model_path, out_root, *, spacing, sigma, heavy_atom_clashes, check, hot):
+    model_path = _path(model_path, "model path")
+    out_root = _output_dir(out_root)
+    spacing = _positive_finite(spacing, "spacing")
+    sigma = _positive_finite(sigma, "sigma")
+    if not isinstance(heavy_atom_clashes, bool):
+        raise ValueError(
+            f"heavy_atom_clashes must be a bool, got {heavy_atom_clashes!r}")
+    if not isinstance(check, bool):
+        raise ValueError(f"check must be a bool, got {check!r}")
+    hot = _finite_number(hot, "hot threshold")
+    if hot < 0:
+        raise ValueError(f"hot threshold must be non-negative, got {hot!r}")
+
     stem = os.path.basename(model_path).split(".")[0]
+    if not stem:
+        raise ValueError(f"model path must have a basename, got {model_path!r}")
     out_dir = os.path.join(out_root, stem)
     started = time.time()
     record = {"model": os.path.abspath(model_path), "stem": stem, "out_dir": out_dir}
@@ -138,12 +203,26 @@ def run_one(model_path, out_root, *, spacing, sigma, heavy_atom_clashes, check, 
 
 
 def _results_path(out_root, shard):
+    out_root = _output_dir(out_root)
+    if shard is not None:
+        try:
+            k, n = shard
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"shard must be a (K, N) pair, got {shard!r}") from exc
+        k = _strict_integer(k, "shard K")
+        n = _strict_integer(n, "shard N", minimum=1)
+        if k >= n:
+            raise ValueError(f"shard must satisfy 0 <= K < N, got {shard!r}")
+        shard = (k, n)
     tag = "" if shard is None else f".shard{shard[0]}of{shard[1]}"
     return os.path.join(out_root, f"corpus_results{tag}.jsonl")
 
 
 def report(out_root):
     """Merge every shard's results and summarize. Prints the things worth acting on."""
+    out_root = _output_dir(out_root)
+    if not os.path.isdir(out_root):
+        raise ValueError(f"output directory does not exist: {out_root!r}")
     records = []
     for path in sorted(glob.glob(os.path.join(out_root, "corpus_results*.jsonl"))):
         with open(path) as handle:
@@ -209,21 +288,41 @@ def main():
                         help="merge existing results and summarize; runs nothing")
     args = parser.parse_args()
 
+    try:
+        args.out_dir = _output_dir(args.out_dir)
+        if args.report:
+            report(args.out_dir)
+        else:
+            spacing = _positive_finite(args.spacing, "--output-pixel-size")
+            sigma = _positive_finite(args.sigma, "--sigma")
+            hot = _finite_number(args.hot_threshold, "--hot-threshold")
+            if hot < 0:
+                raise ValueError("--hot-threshold must be non-negative")
+            if args.limit is not None:
+                args.limit = _strict_integer(args.limit, "--limit")
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.report:
-        report(args.out_dir)
         return
 
     shard = None
     if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
+        try:
+            k, n = (_strict_integer(x, "--shard component")
+                    for x in args.shard.split("/"))
+        except ValueError as exc:
+            parser.error(str(exc))
         if not (0 <= k < n):
             parser.error("--shard K/N needs 0 <= K < N")
         shard = (k, n)
 
-    models = find_models(args.models)
+    try:
+        models = find_models(args.models)
+    except ValueError as exc:
+        parser.error(str(exc))
     if shard:
         models = [m for i, m in enumerate(models) if i % shard[1] == shard[0]]
-    if args.limit:
+    if args.limit is not None:
         models = models[: args.limit]
     os.makedirs(args.out_dir, exist_ok=True)
 
@@ -242,9 +341,9 @@ def main():
     for i, path in enumerate(models, 1):
         if args.resume and os.path.abspath(path) in done:
             continue
-        record = run_one(path, args.out_dir, spacing=args.spacing, sigma=args.sigma,
+        record = run_one(path, args.out_dir, spacing=spacing, sigma=sigma,
                          heavy_atom_clashes=args.heavy_atom_clashes,
-                         check=not args.no_check, hot=args.hot_threshold)
+                         check=not args.no_check, hot=hot)
         # Append and flush per model: a killed run keeps everything it finished.
         with open(results_path, "a") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")

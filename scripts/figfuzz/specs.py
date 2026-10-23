@@ -1639,6 +1639,51 @@ def corpus(data_dir, seed=0):
               "convolution, map writes or directory creation; valid output "
               "semantics stay unchanged.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ab01-corpus-runner-boundaries", "Corpus runner boundaries",
+              "Exercise hotspots run_corpus find_models, report, check_model "
+              "and run_one/CLI arguments with malformed roots, listings, "
+              "fields, models, limits, shards and thresholds. Bad inputs must "
+              "fail before directories, result files or model generation; "
+              "resume/report semantics stay unchanged.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ab02-calibration-swamping-boundaries", "Calibration swamping boundaries",
+              "Exercise hotspots calibration_cuts check and swamping with "
+              "malformed verbosity, model paths, spacing and sigma. Bad inputs "
+              "must fail before model loading or field computation; the cut "
+              "invariant remains exact.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ab03-channel-analysis-boundaries", "Channel analysis boundaries",
+              "Exercise hotspots analyze_channels helpers and analyze with "
+              "malformed paths, fields, events, spacing and sigma. Bad inputs "
+              "must fail before model loading, extraction or array sampling; "
+              "valid channel reports keep their keys.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ab04-planted-analysis-boundaries", "Planted analysis boundaries",
+              "Exercise hotspots analyze_planted residue mappings, field "
+              "loading, affected keys and corpus roots/sites with malformed "
+              "directories, hierarchies, keys, segment lengths and scores. "
+              "Bad inputs must fail before file or field work; valid planted "
+              "records keep their shape.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ab05-consistency-boundaries", "Consistency boundaries",
+              "Exercise hotspots check_consistency check/CLI with malformed "
+              "hierarchies and model paths. Bad inputs must fail before "
+              "residue mapping or extraction; valid analyzer parity remains "
+              "unchanged.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ab06-figure-data-boundaries", "Corpus figure-data boundaries",
+              "Exercise hotspots corpus figure_data model IDs, ID lists, "
+              "field sampling, masks, null analysis and runner/CLI arguments "
+              "with malformed paths, thresholds, shapes, metrics and flags. "
+              "Bad inputs must fail before memory waits, model loads, field "
+              "builds or output files.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

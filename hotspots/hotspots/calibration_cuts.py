@@ -26,6 +26,7 @@ from __future__ import annotations
 import sys
 
 import concern as C
+from events import _positive_finite
 
 #: (channel, description of the community cut, value at that cut, concern function).
 #: Each entry names *somebody else's* threshold. Nothing here is our own number.
@@ -64,6 +65,8 @@ def calibration_cuts():
 
 def check(verbose=True):
     """Assert the invariant. Returns the offenders, empty when it holds."""
+    if not isinstance(verbose, bool):
+        raise ValueError(f"verbose must be a bool, got {verbose!r}")
     bad = []
     if verbose:
         print("%-18s %-46s %s" % ("channel", "community cut", "concern"))
@@ -84,11 +87,11 @@ def swamping(model_path, spacing=1.0, sigma=2.0):
     overlap into a field marking the whole protein. Reported as the fraction of the box past
     the display threshold, per channel, so a channel that has swallowed the map is obvious.
     """
-    import numpy as np
-
     from concern import build_concern_fields, molprobity_concern_events
     from events import ALL_METRICS, extract_all, load_model
 
+    spacing = _positive_finite(spacing, "spacing")
+    sigma = _positive_finite(sigma, "sigma")
     model = load_model(model_path)
     extracted = extract_all(model, use_hydrogens=True, metrics=ALL_METRICS)
     events = molprobity_concern_events(extracted["events"])

@@ -6,13 +6,18 @@ when an argument is malformed.
 """
 from __future__ import absolute_import, division, print_function
 
+import json
 import math
 import os
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
-                                "hotspots"))
+_HOTSPOTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                         "hotspots")
+_CORPUS = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                       "corpus")
+sys.path.insert(0, _HOTSPOTS)
+sys.path.insert(0, _CORPUS)
 
 try:
     import numpy as np
@@ -21,14 +26,20 @@ except ImportError as exc:                                    # pragma: no cover
     print("OK")
     sys.exit(0)
 
+import analyze_channels                                      # noqa: E402
+import analyze_planted                                       # noqa: E402
+import calibration_cuts                                      # noqa: E402
+import check_consistency                                     # noqa: E402
 import color_scale                                           # noqa: E402
 import concern                                               # noqa: E402
 import density                                               # noqa: E402
 import events                                                # noqa: E402
 import field                                                 # noqa: E402
+import figure_data                                           # noqa: E402
 import local_cc                                              # noqa: E402
 import make_concern_maps                                     # noqa: E402
 import make_local_cc_map                                     # noqa: E402
+import run_corpus                                            # noqa: E402
 
 
 def _raises_value_error(fn, *args, **kwargs):
@@ -37,6 +48,14 @@ def _raises_value_error(fn, *args, **kwargs):
     except ValueError:
         return
     raise AssertionError("expected ValueError from %r" % (fn,))
+
+
+def _raises_system_exit(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except SystemExit:
+        return
+    raise AssertionError("expected SystemExit from %r" % (fn,))
 
 
 def _fake_model():
@@ -284,6 +303,204 @@ def exercise_generation_preflight_boundaries():
             binary=1)
         _raises_value_error(
             make_local_cc_map._atom_rows, _fake_model(), np.zeros(1))
+
+
+def exercise_corpus_runner_boundaries():
+    with tempfile.TemporaryDirectory() as tmp:
+        _raises_value_error(run_corpus.find_models, 3)
+        _raises_value_error(run_corpus.find_models,
+                            os.path.join(tmp, "missing"))
+        _raises_value_error(run_corpus.report, 3)
+        _raises_value_error(run_corpus.report,
+                            os.path.join(tmp, "missing"))
+        _raises_value_error(run_corpus._results_path, tmp, (1, 0))
+        _raises_value_error(run_corpus._results_path, tmp, "bad")
+
+        fld = field.Field(np.zeros((2, 2, 2)), (0.0, 0.0, 0.0),
+                          1.0, 1.0, 1.0)
+        _raises_value_error(run_corpus._sample_field_at, object(),
+                            [(0.0, 0.0, 0.0)])
+        _raises_value_error(run_corpus._sample_field_at, fld, "bad")
+        _raises_value_error(
+            run_corpus._sample_field_at, fld,
+            [(0.0, 0.0, float("nan"))])
+        _raises_value_error(run_corpus.check_model, object(), [], _fake_model())
+        _raises_value_error(run_corpus.check_model, {"rama": object()}, [],
+                            _fake_model())
+        _raises_value_error(run_corpus.check_model, {}, None, _fake_model())
+        _raises_value_error(run_corpus.check_model, {}, [], object())
+
+        model_path = os.path.join(tmp, "missing.cif")
+        _raises_value_error(
+            run_corpus.run_one, 3, tmp, spacing=1.0, sigma=2.0,
+            heavy_atom_clashes=True, check=False, hot=0.5)
+        _raises_value_error(
+            run_corpus.run_one, model_path, tmp, spacing=float("nan"),
+            sigma=2.0, heavy_atom_clashes=True, check=False, hot=0.5)
+        _raises_value_error(
+            run_corpus.run_one, model_path, tmp, spacing=1.0, sigma=2.0,
+            heavy_atom_clashes=1, check=False, hot=0.5)
+        _raises_value_error(
+            run_corpus.run_one, model_path, tmp, spacing=1.0, sigma=2.0,
+            heavy_atom_clashes=True, check=0, hot=0.5)
+        _raises_value_error(
+            run_corpus.run_one, model_path, tmp, spacing=1.0, sigma=2.0,
+            heavy_atom_clashes=True, check=False, hot=-0.1)
+
+        out_dir = os.path.join(tmp, "out")
+        argv = sys.argv
+        sys.argv = ["run_corpus.py", os.path.join(tmp, "missing"), out_dir,
+                    "--spacing", "nan"]
+        try:
+            _raises_system_exit(run_corpus.main)
+        finally:
+            sys.argv = argv
+        assert not os.path.exists(out_dir)
+
+
+def exercise_calibration_and_consistency_boundaries():
+    _raises_value_error(calibration_cuts.check, 1)
+    _raises_value_error(calibration_cuts.check, "yes")
+    _raises_value_error(
+        calibration_cuts.swamping, "/definitely/missing.cif", spacing=0.0)
+    _raises_value_error(
+        calibration_cuts.swamping, "/definitely/missing.cif", sigma=float("nan"))
+    _raises_value_error(check_consistency.check, object())
+
+    calls = []
+    old_rama = check_consistency.ve.extract_ramachandran
+    check_consistency.ve.extract_ramachandran = lambda *a, **k: calls.append((a, k))
+    try:
+        _raises_value_error(check_consistency.check, object())
+        assert calls == [], "malformed hierarchy reached Ramachandran extraction"
+    finally:
+        check_consistency.ve.extract_ramachandran = old_rama
+
+
+def exercise_channel_and_planted_boundaries():
+    fld = field.Field(np.zeros((2, 2, 2)), (0.0, 0.0, 0.0),
+                      1.0, 1.0, 1.0)
+    event = events.Event("rama", 1.0, [(0.0, 0.0, 0.0)])
+    _raises_value_error(analyze_channels._on_grid, object(), fld)
+    _raises_value_error(analyze_channels._on_grid, fld, object())
+    _raises_value_error(analyze_channels._site_peak, object(), event)
+    _raises_value_error(analyze_channels._site_peak, fld, object())
+
+    with tempfile.TemporaryDirectory() as tmp:
+        model_path = os.path.join(tmp, "model.cif")
+        with open(model_path, "w") as handle:
+            handle.write("data_model\n")
+        calls = []
+        old_load = analyze_channels.load_model
+        analyze_channels.load_model = lambda path: calls.append(path) or _fake_model()
+        try:
+            _raises_value_error(analyze_channels.analyze, model_path, sigma=0.0)
+            _raises_value_error(analyze_channels.analyze, model_path,
+                                spacing=float("nan"))
+            assert calls == [], "malformed analysis reached model loading"
+        finally:
+            analyze_channels.load_model = old_load
+
+        root = os.path.join(tmp, "corpus")
+        case = os.path.join(root, "1abc")
+        os.makedirs(case)
+        with open(os.path.join(case, "baseline.cif"), "w") as handle:
+            handle.write("data_model\n")
+        with open(os.path.join(case, "sites.json"), "w") as handle:
+            json.dump({"sites": "bad"}, handle)
+        calls = []
+        old_fields = analyze_planted.fields
+        analyze_planted.fields = lambda path: calls.append(path)
+        try:
+            _raises_value_error(analyze_planted.run, root)
+            assert calls == [], "malformed sites reached model field work"
+        finally:
+            analyze_planted.fields = old_fields
+
+    _raises_value_error(analyze_planted.residue_atoms, object())
+    _raises_value_error(analyze_planted.fields, 3)
+    _raises_value_error(analyze_planted.residue_scores, object(), {})
+    _raises_value_error(analyze_planted.residue_scores, {"rama": fld}, object())
+    _raises_value_error(
+        analyze_planted.affected_keys, "abc", {"A": [("A", "1")]}, 1)
+    _raises_value_error(
+        analyze_planted.affected_keys, [("A", "1")], object(), 1)
+    _raises_value_error(
+        analyze_planted.affected_keys, [("A", "1")], {"A": [("A", "1")]}, 0)
+    _raises_value_error(analyze_planted._roc_auc_score, [0], [0.5])
+    _raises_value_error(analyze_planted._roc_auc_score, [0, 1], [0.5, "bad"])
+    _raises_value_error(analyze_planted._roc_auc_score, [1, 1], [0.5, 0.6])
+    assert analyze_planted._roc_auc_score([0, 1], [0.2, 0.8]) == 1.0
+
+
+def exercise_figure_data_boundaries():
+    with tempfile.TemporaryDirectory() as tmp:
+        for value in (3, "", "x", "../abcd", "ab/cd", "abcde", "abc!"):
+            _raises_value_error(figure_data.model_path, value)
+
+        ids_path = os.path.join(tmp, "ids.txt")
+        with open(ids_path, "w") as handle:
+            handle.write("1abc\n")
+        assert figure_data.read_ids(ids_path) == ["1abc"]
+        bad_ids = os.path.join(tmp, "bad.txt")
+        with open(bad_ids, "w") as handle:
+            handle.write("../x\n")
+        _raises_value_error(figure_data.read_ids, bad_ids)
+        _raises_value_error(figure_data.read_ids, 3)
+
+        fld = field.Field(np.zeros((2, 2, 2)), (0.0, 0.0, 0.0),
+                          1.0, 1.0, 1.0)
+        _raises_value_error(figure_data.sample_field, object(), [(0.0, 0.0, 0.0)])
+        _raises_value_error(figure_data.sample_field, fld, "bad")
+        _raises_value_error(figure_data.heavy_mask, object())
+        _raises_value_error(figure_data.hot_voxel_xyz, object())
+        _raises_value_error(figure_data.hot_voxel_xyz, fld, float("nan"))
+        _raises_value_error(figure_data.wait_for_memory, "x", 0)
+        _raises_value_error(figure_data.wait_for_memory, 1.0, -1)
+        _raises_value_error(figure_data._arm_timeout, -1)
+        _raises_value_error(figure_data._random_rotation, object())
+
+        _raises_value_error(figure_data.figure_a, object(), [], np.array([], bool),
+                            "rama")
+        _raises_value_error(figure_data.figure_a, [], [float("nan")],
+                            np.array([True]), "rama")
+        _raises_value_error(figure_data.figure_b, object(), [],
+                            np.zeros((0, 3)), np.array([], bool), "rama")
+        _raises_value_error(figure_data.figure_b, fld, [],
+                            np.zeros((1, 3)), np.array([True]), "bogus")
+        _raises_value_error(figure_data.figure_c, object(), [], np.zeros((0, 3)),
+                            np.array([], bool), 0)
+        _raises_value_error(figure_data.figure_c, {"combined": fld}, [],
+                            np.zeros((1, 3)), np.array([1]), 0)
+
+        calls = []
+        old_wait = figure_data.wait_for_memory
+        figure_data.wait_for_memory = lambda *a, **k: calls.append((a, k))
+        try:
+            _raises_value_error(figure_data.run_one, 3)
+            _raises_value_error(figure_data.run_one, "../abcd")
+            _raises_value_error(figure_data.run_one, "1abc", spacing=0.0)
+            _raises_value_error(figure_data.run_one, "1abc", metrics="rama")
+            _raises_value_error(figure_data.run_one, "1abc", metrics=("bogus",))
+            _raises_value_error(figure_data.run_one, "1abc", combine="sum")
+            _raises_value_error(figure_data.run_one, "1abc", field="x")
+            _raises_value_error(figure_data.run_one, "1abc", want_dump=1)
+            assert calls == [], "malformed run reached the memory wait"
+        finally:
+            figure_data.wait_for_memory = old_wait
+
+        _raises_value_error(figure_data._paths, tmp, (1, 0))
+        _raises_value_error(figure_data.report, os.path.join(tmp, "missing"))
+
+        out_dir = os.path.join(tmp, "out")
+        argv = sys.argv
+        sys.argv = ["figure_data.py", ids_path, out_dir,
+                    "--output-pixel-size", "nan"]
+        try:
+            _raises_system_exit(figure_data.main)
+        finally:
+            sys.argv = argv
+        assert not os.path.exists(out_dir)
 
 
 def run():

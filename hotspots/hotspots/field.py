@@ -268,11 +268,11 @@ def contributions_near(events, xyz, radius):
 if __name__ == "__main__":
     import sys
     from collections import Counter
-    from events import load_hierarchy, extract_all
+    from events import extract_all, load_model
 
     path = sys.argv[1] if len(sys.argv) > 1 else "/root/data/pdb_mmcif/te/1tec.cif.gz"
-    h = load_hierarchy(path)
-    events = extract_all(h, use_hydrogens=True)["events"]
+    model = load_model(path)
+    events = extract_all(model, use_hydrogens=True)["events"]
 
     fld = compute_field(events, spacing=1.0, sigma=2.0)
     d = fld.data

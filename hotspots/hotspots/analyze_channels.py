@@ -16,12 +16,21 @@ import sys
 import numpy as np
 from scipy.ndimage import map_coordinates
 
-from events import extract_all, load_hierarchy
-from field import compute_field
+from events import (Event, _input_file_path, _positive_finite, extract_all,
+                    load_model)
+from field import Field, compute_field
+
+
+def _field(value, label: str = "field") -> Field:
+    if not isinstance(value, Field):
+        raise ValueError(f"{label} must be a Field, got {value!r}")
+    return value
 
 
 def _on_grid(source, target):
     """Sample source Field on every voxel of target Field."""
+    source = _field(source, "source field")
+    target = _field(target, "target field")
     ijk = np.indices(target.data.shape, dtype=float)
     for axis in range(3):
         xyz = target.origin[axis] + ijk[axis] * target.spacing
@@ -30,12 +39,18 @@ def _on_grid(source, target):
 
 
 def _site_peak(field, event):
+    field = _field(field)
+    if not isinstance(event, Event):
+        raise ValueError(f"event must be an Event, got {event!r}")
     return max(field.sample(xyz) for xyz in event.atoms_xyz)
 
 
 def analyze(path, sigma=2.0, spacing=1.0):
-    hierarchy = load_hierarchy(path)
-    result = extract_all(hierarchy, use_hydrogens=True)
+    path = _input_file_path(path, "model path")
+    sigma = _positive_finite(sigma, "sigma")
+    spacing = _positive_finite(spacing, "spacing")
+    model = load_model(path)
+    result = extract_all(model, use_hydrogens=True)
     events = result["events"]
     channels = {
         name: [e for e in events if e.metric == name]
@@ -107,5 +122,7 @@ def analyze(path, sigma=2.0, spacing=1.0):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        raise SystemExit("usage: analyze_channels.py MODEL [MODEL ...]")
     for model_path in sys.argv[1:]:
         print(json.dumps(analyze(model_path), sort_keys=True))
