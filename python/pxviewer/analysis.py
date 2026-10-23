@@ -22,6 +22,30 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+import numpy as np
+
+
+def _model(value: Any) -> Any:
+    """A cctbx model has the hierarchy/coordinate surface the analyzers consume."""
+    if value is None or not all(callable(getattr(value, name, None)) for name in (
+            "get_hierarchy", "get_sites_cart", "model_as_pdb")):
+        raise ValueError("model must provide get_hierarchy(), get_sites_cart() and model_as_pdb()")
+    return value
+
+
+def _data_manager(value: Any) -> Any:
+    if value is None:
+        return None
+    if not callable(getattr(value, "add_model", None)):
+        raise ValueError("data_manager must provide add_model()")
+    return value
+
+
+def _strict_bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool) or isinstance(value, np.bool_):
+        raise ValueError(f"{label} must be a bool, got {value!r}")
+    return value
+
 
 class ModelAnalysis:
     """Memoized ramalyze / rotalyze / probe for one model at one geometry.
@@ -32,8 +56,8 @@ class ModelAnalysis:
     """
 
     def __init__(self, model: Any, *, data_manager: Any = None):
-        self.model = model
-        self._data_manager = data_manager
+        self.model = _model(model)
+        self._data_manager = _data_manager(data_manager)
         self._cache: dict = {}
 
     def _memo(self, key: str, compute: Callable[[], Any]) -> Any:
@@ -83,6 +107,7 @@ class ModelAnalysis:
 
     def probe_model(self, use_hydrogens: bool = True) -> Any:
         """The model probe should run on — hydrogenated, or the bare one for a fast pass."""
+        use_hydrogens = _strict_bool(use_hydrogens, "use_hydrogens")
         return self.hydrogenated() if use_hydrogens else self.model
 
     def probe_dots(self, use_hydrogens: bool = True) -> Any:
@@ -99,6 +124,7 @@ class ModelAnalysis:
         """
         from .probe import run_probe_dots
 
+        use_hydrogens = _strict_bool(use_hydrogens, "use_hydrogens")
         key = "probe:h" if use_hydrogens else "probe:bare"
         return self._memo(key, lambda: run_probe_dots(
             self.probe_model(use_hydrogens), data_manager=self._data_manager))
@@ -107,6 +133,7 @@ class ModelAnalysis:
         """The cached probe run split into ``(contacts, clashes)`` drawable dots."""
         from .probe import split_dots
 
+        use_hydrogens = _strict_bool(use_hydrogens, "use_hydrogens")
         key = "probe_split:h" if use_hydrogens else "probe_split:bare"
         return self._memo(key, lambda: split_dots(self.probe_dots(use_hydrogens)))
 
@@ -117,6 +144,9 @@ def for_model(model: Any, analysis: Any = None, *, data_manager: Any = None) -> 
     Lets a function take an optional shared analysis and fall back to a private one without the
     caller having to build it — and guards against being handed one for a different model.
     """
+    model = _model(model)
+    if analysis is not None and not isinstance(analysis, ModelAnalysis):
+        raise ValueError("analysis must be a ModelAnalysis or None")
     if isinstance(analysis, ModelAnalysis) and analysis.model is model:
         return analysis
     return ModelAnalysis(model, data_manager=data_manager)

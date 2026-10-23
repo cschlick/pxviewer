@@ -12,6 +12,8 @@ from __future__ import absolute_import, division, print_function
 import sys
 import time
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import (data_path, dispose,
     _exercise_selected, have, skip)
 
@@ -64,6 +66,31 @@ def exercise_for_model_reuses_a_matching_analysis_but_not_a_foreign_one():
     assert analysis.for_model(m, a) is a            # same model -> reuse
     assert analysis.for_model(m, None) is not a     # nothing given -> fresh
     assert analysis.for_model(model(), a) is not a  # a different model -> fresh
+
+
+def exercise_analysis_arguments_validate_before_analyzer_work():
+    """A malformed model, DataManager, analysis object or hydrogen flag fails
+    before reduce2/probe runs or a misleading cache key is created."""
+    for bad_model in (None, object(), 3):
+        with raises(ValueError):
+            analysis.ModelAnalysis(bad_model)
+        with raises(ValueError):
+            analysis.for_model(bad_model)
+    for bad_dm in (object(), 3):
+        with raises(ValueError):
+            analysis.ModelAnalysis(model(), data_manager=bad_dm)
+    with raises(ValueError):
+        analysis.for_model(model(), analysis=object())
+
+    a = analysis.ModelAnalysis(model())
+    for flag in (None, "yes", 1):
+        with raises(ValueError):
+            a.probe_model(flag)
+        with raises(ValueError):
+            a.probe_dots(flag)
+        with raises(ValueError):
+            a.probe_dots_split(flag)
+    assert a._cache == {}, "a rejected probe flag still created cached work"
 
 
 # -- what the sharing is for --------------------------------------------------

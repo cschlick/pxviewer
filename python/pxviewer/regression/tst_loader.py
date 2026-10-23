@@ -55,7 +55,7 @@ def exercise_dialog_filter_offers_combined_and_all_files():
 
 def exercise_a_missing_file_raises():
     with tmp_dir() as work:
-        with raises(FileNotFoundError):
+        with raises(ValueError):
             create_volume_file_view(os.path.join(work, "absent.mrc"),
                                     out_dir=os.path.join(work, "out"))
 
@@ -106,6 +106,34 @@ def exercise_each_load_can_target_a_fresh_directory():
         assert "a.mrc" in first.read_text()
         assert "b.mrc" in second.read_text()
         assert "a.mrc" not in second.read_text()
+
+
+def exercise_loader_paths_validate_before_staging():
+    """Loader paths are part of the API: malformed values fail before a staged
+    directory or scene file appears, and staging beside the source is safe."""
+    for name in (3, "", "a\0b", "../outside.pdb", "a/b.pdb"):
+        with raises(ValueError):
+            sample_structure_path(name)
+    for path in (None, 3, "", "bad\0.mrc"):
+        with raises(ValueError):
+            file_kind(path)
+
+    with tmp_dir() as work:
+        src = os.path.join(work, "density.mrc")
+        write_volume(np.zeros((4, 4, 4), dtype=np.float32), src, data_order="xyz")
+        blocked = os.path.join(work, "blocked")
+        with open(blocked, "w") as fh:
+            fh.write("not a directory")
+        for out_dir in (None, 3, "", "bad\0dir", blocked):
+            with raises(ValueError):
+                create_volume_file_view(src, out_dir=out_dir)
+            assert not os.path.exists(os.path.join(work, "scene.mvsj"))
+
+        # In-place staging is a valid caller shape: there is no copy to make,
+        # only the sibling MVSJ to write.
+        scene = create_volume_file_view(src, out_dir=work)
+        assert scene.name == "scene.mvsj" and scene.is_file()
+        assert "density.mrc" in scene.read_text()
 
 
 def run():

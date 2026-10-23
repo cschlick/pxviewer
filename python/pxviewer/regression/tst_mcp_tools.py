@@ -24,6 +24,8 @@ import sys
 import threading
 import time
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import (closing_modals, data_path,
     dispose, _exercise_selected, have, process_events, qt_application,
     shipped_defaults, skip, tmp_dir)
@@ -294,6 +296,8 @@ def exercise_tool_arguments_validate_before_kernel_or_filesystem_work():
         for arguments in (
             {"code": None},
             {"code": 3},
+            {"code": ""},
+            {"code": "   "},
             {"code": "1", "timeout": True},
             {"code": "1", "timeout": "5"},
             {"code": "1", "timeout": 0},
@@ -311,6 +315,60 @@ def exercise_tool_arguments_validate_before_kernel_or_filesystem_work():
                 os.path.join(directory, "has\0nul.png"),
             ):
                 assert _expect_error(server, "save_screenshot", path=path)
+
+
+def exercise_mcp_helper_boundaries_are_checked_before_server_work():
+    """Attach/session/screenshot helpers fail before mutating module state,
+    creating a pending request, or starting the server thread."""
+    import math
+
+    from pxviewer import mcp_server
+
+    saved = mcp_server._app
+    calls = []
+    try:
+        mcp_server._app = None
+        with raises(RuntimeError):
+            mcp_server._session()
+        for timeout in (None, True, "5", 0, -1, math.nan, math.inf):
+            with raises(ValueError):
+                mcp_server._normalized_timeout(timeout)
+            with raises(ValueError):
+                mcp_server._wait_ready(timeout=timeout)
+
+        class Session(object):
+            def screenshot(self, timeout):
+                calls.append(timeout)
+                return b"png"
+
+        session = Session()
+        with raises(ValueError):
+            mcp_server._shot_frame(None, timeout=1)
+        for kwargs in (
+            {"timeout": None}, {"timeout": "5"},
+            {"retries": False}, {"retries": 0}, {"retries": 1.5},
+            {"settle": "0.1"}, {"settle": -0.1}, {"settle": math.nan},
+        ):
+            arguments = {"timeout": 1, **kwargs}
+            with raises(ValueError):
+                mcp_server._shot_frame(session, **arguments)
+        assert calls == [], "an invalid screenshot call still reached the session"
+
+        class App(object):
+            def _control_session(self):
+                return session
+
+            def invoke_on_gui(self, fn):
+                raise AssertionError("invalid attach reached the app")
+
+        with raises(ValueError):
+            mcp_server.attach(None)
+        for port in (None, True, "8753", 0, 65536, 1.5):
+            with raises(ValueError):
+                mcp_server.attach(App(), port=port)
+        assert mcp_server._app is None
+    finally:
+        mcp_server._app = saved
 
 
 def exercise_a_failed_background_job_is_reported():

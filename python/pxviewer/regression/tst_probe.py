@@ -5,7 +5,9 @@ from __future__ import absolute_import, division, print_function
 import struct
 import sys
 
-from pxviewer.probe import _dot_rgb, encode_dots
+from libtbx.test_utils import raises
+
+from pxviewer.probe import _dot_rgb, encode_dots, split_dots
 from pxviewer.regression.tst_utils import data_path, _exercise_selected, have
 
 _cache = []
@@ -91,6 +93,41 @@ def exercise_probe_dots_split_is_a_subset():
     # Clashes are a strict subset of the full surface, and match the clashes-only run.
     assert 0 < len(clashes) < len(contacts)
     assert clashes == probe_dots(model(), only_clashes=True)
+
+
+def exercise_probe_payloads_validate_before_splitting_or_work():
+    """Malformed flat_results rows never become drawable dots, and malformed
+    model/DataManager/flag arguments fail before probe work starts."""
+    from pxviewer.probe import probe_dots, run_probe_dots
+
+    for args in (("wc", "x"), ("bogus", 0.0), ("wc", float("nan"))):
+        with raises(ValueError):
+            _dot_rgb(*args)
+
+    valid = {"loc": (0, 0, 0), "spike": (0, 0, 0), "type": "wc", "gap": 0.2}
+    bad_rows = [
+        None, "not rows", {"loc": (0, 0, 0)},
+        [None], [{"loc": (0, 0, 0)}],
+        [{**valid, "type": "bogus"}], [{**valid, "gap": "0.2"}],
+        [{**valid, "gap": float("nan")}], [{**valid, "loc": (0, 0)}],
+        [{**valid, "loc": (0, 0, "x")}], [{**valid, "spike": "000"}],
+    ]
+    for rows in bad_rows:
+        with raises(ValueError):
+            split_dots(rows)
+
+    contacts, clashes = split_dots([valid])
+    assert len(contacts) == 1 and clashes == []
+
+    for flag in (None, "yes", 1):
+        with raises(ValueError):
+            probe_dots(model(), only_clashes=flag)
+    for bad_model in (None, object(), 3):
+        with raises(ValueError):
+            run_probe_dots(bad_model)
+    for bad_dm in (object(), 3):
+        with raises(ValueError):
+            run_probe_dots(model(), data_manager=bad_dm)
 
 
 def run():

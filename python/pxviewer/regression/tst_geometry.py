@@ -5,7 +5,7 @@ from __future__ import absolute_import, division, print_function
 import os
 import sys
 
-from libtbx.test_utils import approx_equal
+from libtbx.test_utils import approx_equal, raises
 
 from pxviewer.regression.tst_utils import (data_path, _exercise_selected,
     have, skip, tmp_dir)
@@ -15,7 +15,9 @@ if not have("iotbx.data_manager"):
 
 from pxviewer.geometry import (CATEGORIES, GeometryRestraints,      # noqa: E402
                                build_geometry, geostd_monomer_path,
-                               monomer_library_available, monomer_library_root)
+                               monomer_cif_path,
+                               monomer_library_available, monomer_library_root,
+                               origin_name)
 
 _cache = []
 
@@ -116,6 +118,44 @@ def exercise_row_arities_match_restraint_type():
     assert len(geo.row("planarity", 0)[0]) >= 4      # a plane is >= 4 atoms
     # planarity exposes rms/max deltas rather than an ideal/model pair
     assert set(geo.row("planarity", 0)[1]) == set(["rms_delta", "max_delta", "residual"])
+
+
+def exercise_lookup_arguments_validate_before_traversal_or_row_access():
+    """The direct geometry helpers fail loudly instead of traversing a bad
+    monomer code, indexing a restraint with a coerced value, or trusting a
+    non-model."""
+    with raises(ValueError):
+        build_geometry(object())
+    with raises(ValueError):
+        GeometryRestraints(object())
+    for value in (None, 3, "", "bad\0res", "A/LA", "ALA "):
+        with raises(ValueError):
+            monomer_cif_path(value)
+    for args in (
+        (3, "ALA"), ("", "ALA"), ("bad\0root", "ALA"),
+        (None, "../ALA"), (None, "A LA"), (None, 3),
+    ):
+        with raises(ValueError):
+            geostd_monomer_path(*args)
+    for value in (False, -1, "edits", 1.5):
+        with raises(ValueError):
+            origin_name(value)
+
+    if not have_monlib():
+        return
+    geo = GeometryRestraints(model())
+    for category in (None, "bonds", 3):
+        with raises(ValueError):
+            geo.count(category)
+    for index in (False, "0"):
+        with raises(ValueError):
+            geo.row("bond", index)
+    for index in (-1, geo.count("bond")):
+        with raises(IndexError):
+            geo.row("bond", index)
+    for selected in (None, "0", [False], [-1], [geo.sites.size()]):
+        with raises(ValueError):
+            geo.indices_within("bond", selected)
 
 
 def run():

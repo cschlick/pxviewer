@@ -806,6 +806,28 @@ def exercise_volume_boxed_iso_reads_back_in_sigma():
         look = app.volume_appearance(vid)
         assert look["iso"] == 4.5, look
         assert look["negative_iso"] == 3.0, look   # the magnitude, not a level
+
+        # The boxed scene carries absolute levels: the negative side is
+        # mean - n*sigma, not -(mean + n*sigma). Recompose once so the scene
+        # includes the detached level rather than the contour linked at 4.5σ.
+        app._reload_viewport()
+        import json
+
+        scene = max((app._webapp.volume_dir / "scene").glob("*/scene.mvsj"),
+                    key=lambda path: int(path.parent.name))
+        found = []
+
+        def walk(node):
+            found.append(node)
+            for child in node.get("children") or []:
+                walk(child)
+
+        walk(json.loads(scene.read_text())["root"])
+        levels = [node["params"]["absolute_isovalue"] for node in found
+                  if node["kind"] == "volume_representation"]
+        mean, std = app._display_map_stats(entry)
+        expected = mean - 3.0 * std
+        assert abs(levels[1] - expected) < 1e-5, (levels, expected)
     finally:
         app.stop()
 

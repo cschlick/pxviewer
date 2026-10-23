@@ -17,7 +17,9 @@ import json
 import math
 import operator
 import struct
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+
+import numpy as np
 from typing import Any, List, Tuple
 
 # MolProbity gap -> RGB (mirrors probe2._color_for_gap); H-bonds get green-tint.
@@ -25,6 +27,9 @@ _HBOND_RGB = (0x8C, 0xFF, 0xB4)
 
 
 def _dot_rgb(dtype: str, gap: float) -> Tuple[int, int, int]:
+    if dtype not in _DOT_TYPES:
+        raise ValueError(f"probe dot type must be one of {sorted(_DOT_TYPES)}, got {dtype!r}")
+    gap = _finite_number(gap, "probe dot gap")
     if dtype == "hb":
         return _HBOND_RGB
     if gap > 0.35:
@@ -47,8 +52,73 @@ def _dot_rgb(dtype: str, gap: float) -> Tuple[int, int, int]:
 
 
 def _model_has_hydrogens(model: Any) -> bool:
-    elements = model.get_hierarchy().atoms().extract_element()
+    from .cctbx_io import _require_interface
+
+    hierarchy = _require_interface(
+        model.get_hierarchy(), ("atoms",), "model hierarchy")
+    atoms = _require_interface(
+        hierarchy.atoms(), ("extract_element",), "model atoms")
+    elements = atoms.extract_element()
+    if isinstance(elements, (str, bytes)) or not isinstance(elements, Iterable):
+        raise ValueError("model atoms did not return element symbols")
+    if any(not isinstance(e, str) for e in elements):
+        raise ValueError("model atoms returned a non-string element symbol")
     return any(e.strip() == "H" for e in elements)
+
+
+_DOT_TYPES = {"wc", "cc", "hb", "so", "bo"}
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, np.bool_, str, bytes, Mapping)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return number
+
+
+def _finite_vector(value: Any, label: str) -> Tuple[float, float, float]:
+    if isinstance(value, (str, bytes, Mapping)):
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}")
+    try:
+        values = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}") from exc
+    if len(values) != 3:
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}")
+    return tuple(_finite_number(v, label) for v in values)
+
+
+def _probe_row(row: Any, index: int = 0) -> dict:
+    """Return a validated copy of one probe2 ``flat_results`` row."""
+    if not isinstance(row, Mapping):
+        raise ValueError(f"probe row {index} must be a mapping, got {row!r}")
+    missing = {"loc", "spike", "type", "gap"} - row.keys()
+    if missing:
+        raise ValueError(f"probe row {index} is missing {sorted(missing)}")
+    dtype = row["type"]
+    if dtype not in _DOT_TYPES:
+        raise ValueError(f"probe row {index} has an invalid type: {dtype!r}")
+    return {
+        **row,
+        "loc": _finite_vector(row["loc"], f"probe row {index} location"),
+        "spike": _finite_vector(row["spike"], f"probe row {index} spike"),
+        "gap": _finite_number(row["gap"], f"probe row {index} gap"),
+    }
+
+
+def _probe_rows(rows: Any) -> List[dict]:
+    if isinstance(rows, (str, bytes, Mapping)):
+        raise ValueError("probe rows must be a sequence of mappings")
+    try:
+        rows = list(rows)
+    except TypeError as exc:
+        raise ValueError("probe rows must be a sequence of mappings") from exc
+    return [_probe_row(row, i) for i, row in enumerate(rows)]
 
 
 def run_probe_dots(model: Any, *, data_manager: Any = None) -> List[dict]:
@@ -61,6 +131,13 @@ def run_probe_dots(model: Any, *, data_manager: Any = None) -> List[dict]:
     out — so the Program is built and run directly, mirroring how the CLI parser
     assembles the master phil (probe2's scope plus the base output scope).
     """
+    from .cctbx_io import _require_interface
+
+    _require_interface(model, ("get_hierarchy",), "model")
+    has_hydrogens = _model_has_hydrogens(model)
+    if data_manager is not None:
+        _require_interface(data_manager, ("add_model",), "data manager")
+
     import iotbx.phil
     from libtbx.program_template import ProgramTemplate
     from libtbx.utils import null_out
@@ -68,7 +145,7 @@ def run_probe_dots(model: Any, *, data_manager: Any = None) -> List[dict]:
 
     from .cctbx_io import data_manager as _dm
 
-    dm = _dm(data_manager)
+    dm = _require_interface(_dm(data_manager), ("add_model",), "data manager")
     dm.add_model("model", model)
 
     master = iotbx.phil.parse(probe2.Program.master_phil_str, process_includes=True)
@@ -79,13 +156,17 @@ def run_probe_dots(model: Any, *, data_manager: Any = None) -> List[dict]:
     params.output.format = "json"
     params.output.write_files = False        # capture the JSON from run()'s return, not a file
     params.output.filename = "probe.json"    # set (never written) so validate() stays quiet
-    if not _model_has_hydrogens(model):
+    if not has_hydrogens:
         params.ignore_lack_of_explicit_hydrogens = True
 
     task = probe2.Program(dm, params, master_phil=master, logger=null_out())
     task.validate()
     _results, out_string = task.run()
-    return json.loads(out_string)["flat_results"]
+    try:
+        rows = json.loads(out_string).get("flat_results")
+    except (AttributeError, json.JSONDecodeError) as exc:
+        raise ValueError("probe2 returned malformed JSON") from exc
+    return _probe_rows(rows)
 
 
 # probe2 dot types: wc/cc wide+close contact, hb hydrogen bond, so small overlap,
@@ -99,7 +180,14 @@ _BAD_CLASH_RGB = (0xFF, 0x66, 0xB4)
 
 def _is_clash(row: Any) -> bool:
     """Whether a probe2 ``flat_results`` row is a bad-overlap (pink) dot."""
+    row = _probe_row(row)
     return _dot_rgb(row["type"], row["gap"]) == _BAD_CLASH_RGB
+
+
+def _strict_bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool) or isinstance(value, np.bool_):
+        raise ValueError(f"{label} must be a bool, got {value!r}")
+    return value
 
 
 def probe_dots(
@@ -110,6 +198,7 @@ def probe_dots(
     With ``only_clashes`` the result is limited to bad-overlap dots (the MolProbity
     clashes), for drawing a clash-only overlay separate from the full surface.
     """
+    only_clashes = _strict_bool(only_clashes, "only_clashes")
     dots = []
     for row in run_probe_dots(model, data_manager=data_manager):
         if only_clashes and not _is_clash(row):
@@ -131,7 +220,7 @@ def split_dots(rows: Any):
     again — it is by far the most expensive step in the validation stack.
     """
     contacts, clashes = [], []
-    for row in rows:
+    for row in _probe_rows(rows):
         dot = (tuple(row["loc"]), tuple(row["spike"]), _dot_rgb(row["type"], row["gap"]))
         (clashes if _is_clash(row) else contacts).append(dot)
     return contacts, clashes
@@ -163,7 +252,7 @@ def encode_dots(dots) -> bytes:
             raise ValueError(f"{label} must be a 3-vector, got {value!r}")
         numbers = []
         for coordinate in out:
-            if isinstance(coordinate, (bool, str, bytes)):
+            if isinstance(coordinate, (bool, np.bool_, str, bytes)):
                 raise ValueError(f"{label} must be numeric, got {value!r}")
             try:
                 coordinate = float(coordinate)
@@ -185,7 +274,7 @@ def encode_dots(dots) -> bytes:
             raise ValueError(f"{label} must be an RGB triple, got {value!r}")
         channels = []
         for channel in raw:
-            if isinstance(channel, bool):
+            if isinstance(channel, (bool, np.bool_)):
                 raise ValueError(f"{label} must contain integer channels, got {value!r}")
             try:
                 channel = operator.index(channel)

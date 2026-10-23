@@ -5043,12 +5043,28 @@ class ControlsWindow:
 
     _STATUS_STYLE = "color: palette(placeholder-text);"
 
+    @staticmethod
+    def _widget_alive(widget) -> bool:
+        """Whether a Qt wrapper still has its C++ object behind it."""
+        if widget is None:
+            return False
+        try:
+            import shiboken6
+
+            return bool(shiboken6.isValid(widget))
+        except Exception:  # pragma: no cover - non-Qt test doubles
+            return True
+
     def _status_warn_style(self) -> str:
         """The amber flash, in the shade that reads on the current theme (see :func:`_accent`)."""
+        if not self._widget_alive(self._window):
+            return self._STATUS_STYLE
         return f"color: {_accent(self._window, 'warn')}; font-weight: 600;"
 
     def _set_status(self, text: str) -> None:
         self._real_status = text
+        if not self._widget_alive(self._status_label):
+            return
         self._status_label.setStyleSheet(self._STATUS_STYLE)  # a new message clears a flash
         if not self._tab_hover:  # don't stomp a tab label the pointer is showing
             self._status_label.setText(text)
@@ -5074,7 +5090,8 @@ class ControlsWindow:
         guarantees *something* names the wait if a worker never got round to saying anything.
         """
         running, label, active = payload
-        self._busy_bar.setVisible(bool(running))
+        if self._widget_alive(self._busy_bar):
+            self._busy_bar.setVisible(bool(running))
         for key, buttons in self._busy_buttons.items():
             for button in buttons:
                 try:
@@ -5093,6 +5110,8 @@ class ControlsWindow:
         from PySide6.QtCore import QTimer
 
         self._real_status = text
+        if not self._widget_alive(self._status_label):
+            return
         self._status_label.setText(text)
         self._status_label.setStyleSheet(self._status_warn_style())
         # The label is passed as the timer's context object, not captured only by the
@@ -5106,6 +5125,8 @@ class ControlsWindow:
 
     def _on_tab_hover(self, index: int) -> None:
         """Name the hovered tab in the status line; restore the real status on leave."""
+        if not self._widget_alive(self._status_label):
+            return
         if 0 <= index < len(self._tab_labels):
             self._tab_hover = True
             self._status_label.setText(self._tab_labels[index])

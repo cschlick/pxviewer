@@ -1534,7 +1534,8 @@ class AppCore:
                 # level the sigma value means on the full map, so the pane still
                 # reads in map sigma rather than needing a boxed-σ correction.
                 mean, std = self._display_map_stats(v)
-                neg_iso = (float(v["iso"]) if neg_iso is None else float(neg_iso)) * std - mean
+                neg_iso = mean - (float(v["iso"]) if neg_iso is None
+                                  else float(neg_iso)) * std
                 iso, iso_kind = mean + float(iso) * std, "absolute"
             nodes.append(Volume(
                 url=url, ref=v["ref"], format="map",

@@ -441,11 +441,95 @@ def exercise_the_old_dict_shape_is_refused_rather_than_ignored():
     try:
         edits.set_edits(model, [{"kind": "bond", "selections": ["name ZN", "name O"],
                                  "ideal": 2.1, "sigma": 0.05}])
-    except TypeError as exc:
+    except ValueError as exc:
         assert "scope" in str(exc)
         assert "edits_from_phil" in str(exc)      # says what to do instead
     else:
         raise AssertionError("a list of dicts was accepted as an edits scope")
+
+
+def exercise_helper_arguments_validate_before_scope_or_model_mutation():
+    """The low-level helpers are public too: malformed arguments fail before an
+    edit scope or model's carried state changes."""
+    import math
+
+    for args in (
+        (None,), (3,), (b"geometry_restraints {}",), ("bad\0phil",),
+    ):
+        try:
+            edits.edits_from_phil(*args)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("edits_from_phil accepted %r" % (args,))
+    try:
+        edits.edits_from_phil("", model=object())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("edits_from_phil accepted a non-model")
+
+    for args in (
+        ("bogus", [(0, 0, 0), (1, 0, 0)]),
+        ("bond", "0 0 0"),
+        ("bond", [(0, 0, 0)]),
+        ("bond", [(0, 0, 0), (math.nan, 0, 0)]),
+        ("angle", [(0, 0, 0), (0, 0, 0), (1, 0, 0)]),
+    ):
+        try:
+            edits.geometry_value(*args)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("geometry_value accepted %r" % (args,))
+
+    if not have("mmtbx.monomer_library.pdb_interpretation"):
+        print("  skipping: pdb_interpretation not available")
+        return
+    from pxviewer.cctbx_io import read_model
+
+    model = read_model(data_path("zn_site.pdb"))
+    original = edits.empty_edits(model)
+    edits.set_edits(model, original)
+    bad = edits.empty_edits(model)
+    bad.bond = [object()]
+    for call in (
+        lambda: edits.entries(bad),
+        lambda: edits.set_edits(model, bad),
+        lambda: edits.add_entry(bad, object(), "bond"),
+    ):
+        try:
+            call()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a malformed edit entry was accepted")
+    assert getattr(model, edits._ATTR) is original
+    for kwargs in (
+        {"kind": "bond", "selections": "name ZN", "ideal": 2.0, "sigma": 0.1},
+        {"kind": "bond", "selections": ["name ZN", ""], "ideal": 2.0, "sigma": 0.1},
+        {"kind": "bond", "selections": ["name ZN", "name O"], "ideal": math.nan,
+         "sigma": 0.1},
+        {"kind": "bond", "selections": ["name ZN", "name O"], "ideal": 0.0,
+         "sigma": 0.1},
+        {"kind": "bond", "selections": ["name ZN", "name O"], "ideal": 2.0,
+         "sigma": True},
+        {"kind": "bond", "selections": ["name ZN", "name O"], "ideal": 2.0,
+         "sigma": 0.1, "periodicity": 2},
+    ):
+        try:
+            edits.new_entry(model, **kwargs)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("new_entry accepted %r" % (kwargs,))
+    for flags in ({"make_restraints": "yes"}, {"force": 1}):
+        try:
+            edits.build_restraints(model, **flags)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("build_restraints accepted %r" % (flags,))
 
 
 def run():

@@ -1395,6 +1395,59 @@ def corpus(data_dir, seed=0):
               "or malformed ids must obey the documented Optional contract "
               "and fail before state changes; valid active-model calls work.",
               expect={"models": 1}),
+
+        _spec("w01-loader-path-boundaries", "Loader and sample path boundaries",
+              "Exercise loader.file_kind, sample_structure_path and "
+              "create_volume_file_view with malformed paths, traversal, "
+              "unsupported suffixes and output directories. Bad inputs must "
+              "fail before Path work, directory creation or file copies; valid "
+              "sample/map paths still classify and stage honestly.",
+              stage=[{"path": "stage.mrc", "kind": "blob",
+                      "shape": (16, 16, 16), "seed": 29}],
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("w02-edit-helper-boundaries", "Direct edit/PHIL helper boundaries",
+              f"Load {p('zn_site.pdb')}. Exercise edits.edits_from_phil, "
+              "entries/remove/new_entry/add_entry/selection_for_atom and "
+              "geometry_value with malformed text, scopes, kinds, indices, "
+              "selections, points and numeric arguments. Bad inputs must fail "
+              "before mutating scope/model restraint state; valid authored "
+              "bonds still round-trip.",
+              expect={"models": 1}),
+
+        _spec("w03-geometry-lookup-boundaries", "Geometry and monomer lookup boundaries",
+              f"Load {p('zn_site.pdb')}. Exercise geometry.monomer_cif_path, "
+              "geostd_monomer_path, GeometryRestraints category/row/origin/"
+              "selection methods and build_geometry with malformed roots, "
+              "resnames, categories, indices and selected sets. Bad inputs "
+              "must fail before path traversal, proxy indexing or restraint "
+              "work; valid lookups and rows stay correct.",
+              expect={"models": 1}),
+
+        _spec("w04-volume-document-boundaries", "Volume document helper boundaries",
+              "Exercise volume.write_volume/read_volume, create_volume_view, "
+              "create_volume_view_from_data, set_volume_color/opacity/style "
+              "with malformed grids, paths, MVSJ documents, refs, colors, "
+              "opacities and styles. Bad inputs must fail before file writes "
+              "or document mutation; valid scenes still edit round-trip.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("w05-probe-analysis-boundaries", "Probe and analysis payload boundaries",
+              f"Load {p('1ubq.pdb')}. Exercise probe.probe_dots, "
+              "probe_dots_split, split_dots, encode_dots and analysis."
+              "ModelAnalysis/for_model with malformed models, flags, "
+              "data managers and dot rows. Bad inputs must fail before "
+              "probe/DataManager work or wire bytes; valid dot payload "
+              "contracts stay exact.",
+              expect={"models": 1}),
+
+        _spec("w06-mcp-server-boundaries", "MCP attach and helper boundaries",
+              "Exercise mcp_server.attach, _session, _normalized_timeout, "
+              "_wait_ready, _blank_frame and _shot_frame with malformed app, "
+              "ports, sessions, timeouts, frames and retry counts. Bad inputs "
+              "must fail before threads, global app binding, viewport waits "
+              "or screenshots; valid app endpoints still attach on loopback.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from .cctbx_io import (_normalized_filesystem_path, _normalized_input_path)
 from .volume import Volume, create_volume_view
 
 __all__ = [
@@ -43,7 +44,15 @@ SAMPLES = [
 def sample_structure_path(filename: str | None = None) -> Path | None:
     """Path to a bundled sample model (package data), or None if it isn't there.
     Defaults to :data:`SAMPLE_STRUCTURE`; pass a filename from :data:`SAMPLES`."""
-    path = Path(__file__).resolve().parent / "data" / (filename or SAMPLE_STRUCTURE[0])
+    if filename is None:
+        filename = SAMPLE_STRUCTURE[0]
+    if (not isinstance(filename, str) or not filename or filename != filename.strip()
+            or "\0" in filename or Path(filename).name != filename):
+        raise ValueError(f"sample filename must be a bundled file name, got {filename!r}")
+    data_dir = (Path(__file__).resolve().parent / "data").resolve()
+    path = (data_dir / filename).resolve()
+    if path.parent != data_dir:
+        raise ValueError(f"sample filename must not leave the package data: {filename!r}")
     return path if path.is_file() else None
 
 
@@ -90,7 +99,8 @@ FILE_DIALOG_FILTER = ";;".join(
 
 def file_kind(path: str | Path) -> str:
     """Classify a path as ``"model"``, ``"volume"`` or ``"reflections"`` by its suffix."""
-    suffix = Path(path).suffix.lower()
+    path = _normalized_filesystem_path(path, "file path")
+    suffix = path.suffix.lower()
     if suffix in MODEL_FORMATS:
         return "model"
     if suffix in VOLUME_FORMATS:
@@ -108,21 +118,26 @@ def create_volume_file_view(path: str | Path, *, out_dir: str | Path) -> Path:
     same directory. Returns the MVSJ path. Models are not handled here — they load
     through cctbx into a live session — so a non-volume path is rejected.
     """
-    src = Path(path)
-    if not src.is_file():
-        raise FileNotFoundError(f"no such file: {src}")
+    src = _normalized_input_path(path, "volume path")
     if file_kind(src) != "volume":
         raise ValueError(f"{src.name} is not a volume; atomic models are loaded via cctbx")
 
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    out = _normalized_filesystem_path(out_dir, "volume output directory")
+    if out.exists() and not out.is_dir():
+        raise ValueError(f"volume output directory is not a directory: {out}")
     copy = out / src.name
-    shutil.copyfile(src, copy)
+    mvsj_path = out / "scene.mvsj"
+    if copy.is_dir():
+        raise ValueError(f"volume output name is a directory: {copy}")
+    if mvsj_path.is_dir():
+        raise ValueError(f"volume scene output is a directory: {mvsj_path}")
+    out.mkdir(parents=True, exist_ok=True)
+    if copy.resolve() != src.resolve():
+        shutil.copyfile(src, copy)
 
     mvsj = create_volume_view(
         volumes=[Volume(url=copy.name, ref="volume-0", isosurface_kind="relative", isosurface_value=2.0)],
         title=src.name,
     )
-    mvsj_path = out / "scene.mvsj"
     mvsj_path.write_text(mvsj)
     return mvsj_path

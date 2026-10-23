@@ -15,8 +15,12 @@ instead of the tables.
 from __future__ import annotations
 
 import math
+import operator
 import os
+from collections.abc import Iterable, Mapping
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
 
 MONOMER_LIBRARY_HELP = (
     "Geometry restraints need the CCP4 / geostd monomer library.\n\n"
@@ -37,6 +41,71 @@ MONOMER_LIBRARY_HELP = (
 #: *different* ``list/mon_lib_list.cif`` indices. Pointing cctbx at one directory makes it
 #: read that directory's index and never consult the other.
 _CHEM_DATA_SUBDIRS = ("geostd", "mon_lib")
+
+
+def _nonempty_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ValueError(f"{label} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _model(model: Any) -> Any:
+    if (model is None
+            or not callable(getattr(model, "get_restraints_manager", None))
+            or not callable(getattr(model, "get_sites_cart", None))):
+        raise ValueError(f"model does not provide cctbx restraint methods, got {model!r}")
+    return model
+
+
+def _category(category: Any) -> str:
+    if not isinstance(category, str) or category not in _ROW_FUNCS:
+        raise ValueError(f"unknown restraint category {category!r}")
+    return category
+
+
+def _integer(value: Any, label: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    return int(number)
+
+
+def _selected_atoms(selected: Any) -> Optional[set]:
+    if selected is None:
+        raise ValueError("selected atoms must be an iterable of atom indices")
+    if isinstance(selected, (str, bytes, Mapping)) or not isinstance(selected, Iterable):
+        raise ValueError("selected atoms must be an iterable of atom indices")
+    out = set()
+    for value in selected:
+        index = _integer(value, "selected atom index")
+        if index < 0:
+            raise ValueError(f"selected atom index must be non-negative, got {value!r}")
+        out.add(index)
+    return out
+
+
+def _library_root(root: Any) -> Optional[str]:
+    if root is None:
+        return None
+    try:
+        root = os.fspath(root)
+    except TypeError as exc:
+        raise ValueError(f"monomer library root must be a path, got {root!r}") from exc
+    if not isinstance(root, str) or not root or "\0" in root:
+        raise ValueError(f"monomer library root must be a path, got {root!r}")
+    return root
+
+
+def _resname(resname: Any) -> str:
+    resname = _nonempty_text(resname, "monomer code")
+    if (resname != resname.strip() or resname in (".", "..")
+            or "/" in resname or "\\" in resname
+            or any(c.isspace() for c in resname)):
+        raise ValueError(f"monomer code must be one file-safe token, got {resname!r}")
+    return resname
 
 
 def _chem_data_subdir(name: str) -> Optional[str]:
@@ -183,7 +252,9 @@ def geostd_monomer_path(root: Optional[str], resname: str) -> Optional[str]:
     differently: geostd uses ``data_<CODE>.cif`` (``a/data_ALA.cif``), mon_lib uses
     ``<CODE>.cif`` (``h/HEM.cif``). Try both, so one root argument works for either.
     """
-    if not root or not resname:
+    resname = _resname(resname)
+    root = _library_root(root)
+    if root is None:
         return None
     bucket = os.path.join(root, resname[0].lower())
     for name in (f"data_{resname}.cif", f"{resname}.cif"):
@@ -199,6 +270,7 @@ def monomer_cif_path(resname: str) -> Optional[str]:
     Searches every root :func:`monomer_library_roots` reports, so a monomer carried
     only by mon_lib (HEM) is found as readily as one carried only by geostd.
     """
+    resname = _resname(resname)
     for root in monomer_library_roots():
         path = geostd_monomer_path(root, resname)
         if path:
@@ -290,6 +362,9 @@ def origin_name(origin_id: int) -> str:
     Falls back to the bare number for an origin this cctbx does not know, rather than
     raising: the id came out of a proxy, so it is real whether or not it is nameable.
     """
+    origin_id = _integer(origin_id, "restraint origin")
+    if origin_id < 0:
+        raise ValueError(f"restraint origin must be non-negative, got {origin_id}")
     gloss = _ORIGIN_GLOSS.get(origin_id)
     if gloss:
         return gloss
@@ -312,17 +387,21 @@ class GeometryRestraints:
     """
 
     def __init__(self, model: Any):
+        model = _model(model)
         restraints = model.get_restraints_manager()
         if restraints is None:
             from . import edits
             edits.build_restraints(model)  # one build path, one lock (see edits._BUILD_LOCK)
             restraints = model.get_restraints_manager()
+        if restraints is None or not hasattr(restraints, "geometry"):
+            raise ValueError("model did not produce geometry restraints")
         self.model = model
         self.geometry = restraints.geometry
         self.sites = model.get_sites_cart()
         self._proxy_cache: Dict[str, Any] = {}
 
     def _proxies(self, category: str):
+        category = _category(category)
         if category not in self._proxy_cache:
             g = self.geometry
             if category == "bond":
@@ -335,7 +414,7 @@ class GeometryRestraints:
                 proxies = g.chirality_proxies
             elif category == "planarity":
                 proxies = g.planarity_proxies
-            else:
+            else:  # pragma: no cover - _category guards this
                 raise ValueError(f"unknown restraint category {category!r}")
             self._proxy_cache[category] = proxies
         return self._proxy_cache[category]
@@ -348,7 +427,13 @@ class GeometryRestraints:
         """``(i_seqs, {column: value})`` for one restraint, computed on demand."""
         import cctbx.geometry_restraints as gr
 
-        proxy = self._proxies(category)[index]
+        category = _category(category)
+        proxies = self._proxies(category)
+        index = _integer(index, "restraint index")
+        size = proxies.size() if proxies is not None else 0
+        if not 0 <= index < size:
+            raise IndexError(f"no {category} restraint at index {index}")
+        proxy = proxies[index]
         return _ROW_FUNCS[category](gr, self.sites, proxy)
 
     def origins(self, category: str) -> List[Tuple[int, str, int]]:
@@ -369,8 +454,12 @@ class GeometryRestraints:
 
     def indices_with_origin(self, category: str, origin_id: Optional[int]) -> Optional[List[int]]:
         """Indices of restraints from one origin, or ``None`` for "no origin filter"."""
+        category = _category(category)
         if origin_id is None:
             return None
+        origin_id = _integer(origin_id, "restraint origin")
+        if origin_id < 0:
+            raise ValueError(f"restraint origin must be non-negative, got {origin_id}")
         proxies = self._proxies(category)
         if proxies is None:
             return []
@@ -384,9 +473,12 @@ class GeometryRestraints:
         cheap O(restraints) scan used to filter a category to the current selection.
         """
         proxies = self._proxies(category)
+        selected = _selected_atoms(selected)
         if proxies is None or not selected:
             return []
-        selected = set(selected)
+        upper = self.sites.size()
+        if max(selected) >= upper:
+            raise ValueError(f"selected atom index must be below {upper}")
         out: List[int] = []
         for i in range(proxies.size()):
             if all(s in selected for s in proxies[i].i_seqs):
@@ -396,6 +488,9 @@ class GeometryRestraints:
 
 def build_geometry(model: Any) -> Optional[GeometryRestraints]:
     """Build restraints for a cctbx model, or None if the monomer library is absent."""
-    if model is None or not monomer_library_available():
+    if model is None:
+        return None
+    model = _model(model)
+    if not monomer_library_available():
         return None
     return GeometryRestraints(model)

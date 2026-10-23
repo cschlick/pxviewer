@@ -31,7 +31,12 @@ picked atoms into an edit).
 
 from __future__ import annotations
 
+import math
+import operator
 import threading
+from collections.abc import Mapping, Sequence
+
+import numpy as np
 
 from typing import Any, List, Optional, Tuple
 
@@ -45,6 +50,100 @@ KIND_ARITY = {"bond": 2, "angle": 3, "dihedral": 4}
 #: applied to a PHIL: a file that leaves sigma out is refused by :func:`validate`, cctbx's
 #: own check, rather than quietly restrained at a tightness nobody chose.
 AUTHORING_SIGMA = {"bond": 0.02, "angle": 3.0, "dihedral": 20.0}
+
+
+def _require_interface(value: Any, methods: Tuple[str, ...], label: str) -> Any:
+    if value is None or any(not callable(getattr(value, method, None))
+                            for method in methods):
+        raise ValueError(f"{label} does not provide {', '.join(methods)}")
+    return value
+
+
+def _model(model: Any, methods: Tuple[str, ...] = ()) -> Any:
+    return _require_interface(
+        model,
+        ("get_default_pdb_interpretation_scope",) + tuple(methods),
+        "model")
+
+
+def _scope(scope: Any) -> Any:
+    if scope is None or any(not hasattr(scope, kind) for kind in EDIT_FIELDS):
+        raise ValueError("edits scope must provide the geometry_restraints.edits fields")
+    return scope
+
+
+def _kind(kind: Any) -> str:
+    if not isinstance(kind, str) or kind not in EDIT_FIELDS:
+        raise ValueError(f"unknown edit kind {kind!r}")
+    return kind
+
+
+def _strict_bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool) or isinstance(value, np.bool_):
+        raise ValueError(f"{label} must be a bool, got {value!r}")
+    return value
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, np.bool_, str, bytes)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return number
+
+
+def _positive_int(value: Any, label: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}") from exc
+    if number <= 0:
+        raise ValueError(f"{label} must be positive, got {value!r}")
+    return int(number)
+
+
+def _index(value: Any, upper: int, label: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        index = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    if not 0 <= index < upper:
+        raise IndexError(f"no edit at position {index}")
+    return int(index)
+
+
+def _sequence(value: Any, label: str) -> list:
+    if isinstance(value, (str, bytes, Mapping)) or not isinstance(value, Sequence):
+        raise ValueError(f"{label} must be a sequence")
+    return list(value)
+
+
+def _text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise ValueError(f"{label} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _point(value: Any) -> Any:
+    if isinstance(value, (str, bytes, Mapping)):
+        raise ValueError(f"geometry point must be a finite 3-vector, got {value!r}")
+    point = np.asarray(value)
+    if (point.shape != (3,) or point.dtype == bool
+            or point.dtype.kind not in "iuf"
+            or any(isinstance(v, (bool, np.bool_)) for v in np.asarray(value, dtype=object).flat)):
+        raise ValueError(f"geometry point must be a finite 3-vector, got {value!r}")
+    point = point.astype(float)
+    if not np.isfinite(point).all():
+        raise ValueError(f"geometry point must be finite, got {value!r}")
+    return point
 
 
 def _master_scope(model: Any) -> Any:
@@ -88,6 +187,10 @@ def edits_from_phil(text: str, model: Any = None) -> Any:
     """
     import iotbx.phil
 
+    if not isinstance(text, str) or "\0" in text:
+        raise ValueError(f"edits PHIL must be text, got {text!r}")
+    if model is not None:
+        model = _model(model)
     master = _master_scope(model) if model is not None else _standalone_master()
     extracted = master.fetch(sources=[iotbx.phil.parse(text)]).extract()
     return extracted.geometry_restraints.edits
@@ -112,7 +215,7 @@ def validate(scope: Any) -> None:
     """
     from mmtbx.monomer_library.pdb_interpretation import validate_geometry_edits_params
 
-    validate_geometry_edits_params(scope)
+    validate_geometry_edits_params(_scope(scope))
 
 
 #: The edit kinds cctbx defines, and the atom-selection fields each one carries. Order is
@@ -138,38 +241,59 @@ def entries(scope: Any):
     entry counts as populated when its selections are filled in; cctbx's extract yields no
     empty templates, but a partially written one should not be listed as a restraint.
     """
+    scope = _scope(scope)
     out = []
     for kind, fields in EDIT_FIELDS.items():
-        for obj in getattr(scope, kind, None) or []:
-            if all(getattr(obj, f, None) for f in fields):
-                out.append((kind, obj))
+        raw = getattr(scope, kind, None)
+        if raw is None:
+            continue
+        if isinstance(raw, (str, bytes, Mapping)) or not isinstance(raw, Sequence):
+            raise ValueError(f"{kind} edits must be a sequence")
+        for obj in raw:
+            selections_of(kind, obj)  # malformed entries are not silently skipped
+            out.append((kind, obj))
     return out
 
 
 def selections_of(kind: str, obj: Any) -> List[str]:
-    return [getattr(obj, f) for f in EDIT_FIELDS[kind]]
+    kind = _kind(kind)
+    fields = EDIT_FIELDS[kind]
+    if any(not hasattr(obj, field) for field in fields):
+        raise ValueError(f"{kind} edit does not provide its atom selections")
+    selections = [getattr(obj, f) for f in fields]
+    if any(not isinstance(s, str) or not s.strip() for s in selections):
+        raise ValueError(f"{kind} edit has an empty atom selection")
+    return selections
 
 
 def summarize(kind: str, obj: Any) -> str:
     """A one-line human label for the edits list in the UI."""
+    kind = _kind(kind)
+    if kind in _IDEAL_FIELD and not hasattr(obj, _IDEAL_FIELD[kind]):
+        raise ValueError(f"{kind} edit does not provide {_IDEAL_FIELD[kind]}")
     tags = [_short(s) for s in selections_of(kind, obj)]
     sigma = getattr(obj, "sigma", None)
+    if sigma is not None:
+        sigma = _finite_number(sigma, f"{kind} sigma")
     suffix = f"  (\u03c3 {sigma:g})" if sigma is not None else ""
     if kind == "bond":
-        value = obj.distance_ideal
+        value = _finite_number(obj.distance_ideal, "bond distance_ideal")
         symop = getattr(obj, "symmetry_operation", None)
         via = f"  [{symop}]" if symop else ""
         return f"bond  {tags[0]} \u2013 {tags[1]}   {value:.2f} \u00c5{via}{suffix}"
     if kind == "angle":
         return (f"angle  {tags[0]} \u2013 {tags[1]} \u2013 {tags[2]}   "
-                f"{obj.angle_ideal:.1f}\u00b0{suffix}")
+                f"{_finite_number(obj.angle_ideal, 'angle ideal'):.1f}\u00b0{suffix}")
     if kind == "dihedral":
         return (f"dihedral  {tags[0]} \u2013 {tags[1]} \u2013 {tags[2]} \u2013 {tags[3]}   "
-                f"{obj.angle_ideal:.1f}\u00b0{suffix}")
+                f"{_finite_number(obj.angle_ideal, 'dihedral ideal'):.1f}\u00b0{suffix}")
     if kind == "planarity":
         return f"planarity  {tags[0]}{suffix}"
+    target = getattr(obj, "target_angle_deg", 0)
+    if target is None:
+        target = 0
     return (f"parallelity  {tags[0]} \u2013 {tags[1]}   "
-            f"{getattr(obj, 'target_angle_deg', 0) or 0:.1f}\u00b0{suffix}")
+            f"{_finite_number(target, 'parallelity target'):.1f}\u00b0{suffix}")
 
 
 def count(scope: Any) -> int:
@@ -178,9 +302,13 @@ def count(scope: Any) -> int:
 
 def merge(scope: Any, other: Any) -> int:
     """Append ``other``'s edits onto ``scope``. Returns how many were added."""
+    scope = _scope(scope)
+    incoming_by_kind = {
+        kind: [obj for k, obj in entries(other) if k == kind]
+        for kind in EDIT_FIELDS
+    }
     added = 0
-    for kind in EDIT_FIELDS:
-        incoming = [obj for k, obj in entries(other) if k == kind]
+    for kind, incoming in incoming_by_kind.items():
         if incoming:
             setattr(scope, kind, list(getattr(scope, kind, None) or []) + incoming)
             added += len(incoming)
@@ -189,9 +317,9 @@ def merge(scope: Any, other: Any) -> int:
 
 def remove(scope: Any, index: int) -> None:
     """Drop the ``index``-th populated edit, numbered as :func:`entries` lists them."""
+    scope = _scope(scope)
     listing = entries(scope)
-    if not 0 <= index < len(listing):
-        raise IndexError("no edit at position %d" % index)
+    index = _index(index, len(listing), "edit index")
     kind, target = listing[index]
     setattr(scope, kind,
             [obj for obj in getattr(scope, kind) if obj is not target])
@@ -206,21 +334,34 @@ def new_entry(model: Any, kind: str, selections: List[str], *, ideal: float,
     object with the same defaults filled in, and there is still no place where pxviewer
     decides what an edit is made of.
     """
-    if kind not in EDIT_FIELDS:
-        raise ValueError("unknown edit kind %r" % kind)
+    model = _model(model)
+    kind = _kind(kind)
     fields = EDIT_FIELDS[kind]
+    selections = _sequence(selections, "atom selections")
     if len(selections) != len(fields):
         raise ValueError("a %s needs %d selections (got %d)"
                          % (kind, len(fields), len(selections)))
+    selections = [_text(selection, "atom selection")
+                  for selection in selections]
+    ideal = _finite_number(ideal, f"{kind} ideal")
+    if ideal <= 0:
+        raise ValueError(f"{kind} ideal must be positive")
+    sigma = _finite_number(sigma, f"{kind} sigma")
+    if sigma <= 0:
+        raise ValueError(f"{kind} sigma must be positive")
+    if kind == "dihedral":
+        periodicity = _positive_int(periodicity, "dihedral periodicity")
+    elif _positive_int(periodicity, "periodicity") != 1:
+        raise ValueError("periodicity only applies to dihedral edits")
 
     lines = ["    action = add"]
     for field, selection in zip(fields, selections):
-        lines.append('    %s = "%s"' % (field, str(selection).replace('"', "'")))
+        lines.append('    %s = "%s"' % (field, selection.replace('"', "'")))
     if kind in _IDEAL_FIELD:
-        lines.append("    %s = %.6f" % (_IDEAL_FIELD[kind], float(ideal)))
-    lines.append("    sigma = %.6f" % float(sigma))
+        lines.append("    %s = %.6f" % (_IDEAL_FIELD[kind], ideal))
+    lines.append("    sigma = %.6f" % sigma)
     if kind == "dihedral":
-        lines.append("    periodicity = %d" % int(periodicity))
+        lines.append("    periodicity = %d" % periodicity)
 
     text = "geometry_restraints.edits {\n  %s {\n%s\n  }\n}" % (
         kind, "\n".join(lines))
@@ -228,7 +369,15 @@ def new_entry(model: Any, kind: str, selections: List[str], *, ideal: float,
 
 
 def add_entry(scope: Any, obj: Any, kind: str) -> None:
-    setattr(scope, kind, list(getattr(scope, kind, None) or []) + [obj])
+    scope = _scope(scope)
+    kind = _kind(kind)
+    selections_of(kind, obj)
+    current = getattr(scope, kind, None)
+    if current is None:
+        current = []
+    elif isinstance(current, (str, bytes, Mapping)) or not isinstance(current, Sequence):
+        raise ValueError(f"{kind} edits must be a sequence")
+    setattr(scope, kind, list(current) + [obj])
 
 
 def edits_as_phil(scope: Any, model: Any = None) -> str:
@@ -244,6 +393,9 @@ def edits_as_phil(scope: Any, model: Any = None) -> str:
     if the user set it, and means the same thing when the file is read back -- by this, by
     phenix, or by a person.
     """
+    scope = _scope(scope)
+    if model is not None:
+        model = _model(model)
     master = _master_scope(model) if model is not None else _standalone_master()
     params = master.fetch(sources=[]).extract()
     params.geometry_restraints.edits = scope
@@ -281,7 +433,17 @@ def _short(selection: str) -> str:
 def selection_for_atom(model: Any, atom_index: int) -> str:
     """A cctbx atom-selection string uniquely naming one atom of ``model`` — chain, residue
     and atom name (plus altloc if any) — for authoring an edit from a picked atom."""
-    atom = model.get_hierarchy().atoms()[atom_index]
+    model = _require_interface(model, ("get_hierarchy",), "model")
+    atoms = model.get_hierarchy().atoms()
+    if isinstance(atom_index, (bool, np.bool_)):
+        raise ValueError(f"atom index must be an integer, got {atom_index!r}")
+    try:
+        atom_index = operator.index(atom_index)
+    except TypeError as exc:
+        raise ValueError(f"atom index must be an integer, got {atom_index!r}") from exc
+    if not 0 <= atom_index < atoms.size():
+        raise IndexError(f"no atom at index {atom_index}")
+    atom = atoms[atom_index]
     ag = atom.parent()             # atom_group: resname, altloc
     rg = ag.parent()               # residue_group: resseq, icode
     chain = rg.parent()            # chain: id
@@ -299,25 +461,42 @@ def selection_for_atom(model: Any, atom_index: int) -> str:
 def geometry_value(kind: str, points: List[Any]) -> float:
     """The current distance (Å) / angle / dihedral (deg) of ``points`` (each an (x,y,z)),
     so an edit authored from picked atoms defaults its target to what is already there."""
-    import numpy as np
-
-    p = [np.asarray(x, dtype=float) for x in points]
+    arities = {"bond": 2, "angle": 3, "dihedral": 4}
+    if not isinstance(kind, str) or kind not in arities:
+        raise ValueError(f"geometry kind must be bond, angle or dihedral, got {kind!r}")
+    points = _sequence(points, "geometry points")
+    if len(points) != arities[kind]:
+        raise ValueError(
+            f"a {kind} needs {arities[kind]} geometry points, got {len(points)}")
+    p = [_point(x) for x in points]
     if kind == "bond":
-        return float(np.linalg.norm(p[0] - p[1]))
-    if kind == "angle":
+        value = float(np.linalg.norm(p[0] - p[1]))
+    elif kind == "angle":
         u, v = p[0] - p[1], p[2] - p[1]
-        c = float(np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v)))
-        return float(np.degrees(np.arccos(max(-1.0, min(1.0, c)))))
-    # dihedral p0-p1-p2-p3
-    b1, b2, b3 = p[1] - p[0], p[2] - p[1], p[3] - p[2]
-    n1, n2 = np.cross(b1, b2), np.cross(b2, b3)
-    m = np.cross(n1, b2 / np.linalg.norm(b2))
-    x, y = float(np.dot(n1, n2)), float(np.dot(m, n2))
-    return float(np.degrees(np.arctan2(y, x)))
+        denominator = float(np.linalg.norm(u) * np.linalg.norm(v))
+        if denominator <= 0:
+            raise ValueError("angle points must not be coincident")
+        c = float(np.dot(u, v) / denominator)
+        value = float(np.degrees(np.arccos(max(-1.0, min(1.0, c)))))
+    else:
+        # dihedral p0-p1-p2-p3
+        b1, b2, b3 = p[1] - p[0], p[2] - p[1], p[3] - p[2]
+        n1, n2 = np.cross(b1, b2), np.cross(b2, b3)
+        b2_norm = float(np.linalg.norm(b2))
+        if (b2_norm <= 0 or np.linalg.norm(n1) <= 0 or np.linalg.norm(n2) <= 0
+                or not np.isfinite([b1, b2, b3, n1, n2]).all()):
+            raise ValueError("dihedral points must not be coincident or collinear")
+        m = np.cross(n1, b2 / b2_norm)
+        x, y = float(np.dot(n1, n2)), float(np.dot(m, n2))
+        value = float(np.degrees(np.arctan2(y, x)))
+    if not math.isfinite(value):
+        raise ValueError(f"{kind} geometry is not finite")
+    return value
 
 
 def get_edits(model: Any) -> Any:
     """The edits scope carried on ``model`` -- cctbx's own object, never a copy of it."""
+    model = _model(model)
     scope = getattr(model, _ATTR, None)
     if scope is None:
         scope = empty_edits(model)
@@ -345,13 +524,16 @@ def set_edits(model: Any, scope: Any) -> None:
     no restraint, and a test that had been checking a custom bond quietly checked nothing.
     An argument of the wrong type is worth a sentence rather than a silence.
     """
+    model = _model(model)
     if scope is None:
         scope = empty_edits(model)
     elif not all(hasattr(scope, kind) for kind in EDIT_FIELDS):
-        raise TypeError(
+        raise ValueError(
             "edits are a cctbx geometry_restraints.edits scope, not %s -- build one with "
             "edits_from_phil() or empty_edits() and add to it with new_entry()"
             % type(scope).__name__)
+    else:
+        entries(scope)  # refuse malformed restraint entries before storing them
     setattr(model, _ATTR, scope)
 
 
@@ -374,6 +556,12 @@ def build_restraints(model: Any, *, make_restraints: bool = True, force: bool = 
     global rather than per-model because a build is rare, seconds long, and CPU-bound —
     letting two run at once would not help even on different models.
     """
+    model = _model(
+        model,
+        ("restraints_manager_available", "get_default_pdb_interpretation_params",
+         "process"))
+    make_restraints = _strict_bool(make_restraints, "make_restraints")
+    force = _strict_bool(force, "force")
     with _BUILD_LOCK:
         if not force and model.restraints_manager_available():
             return

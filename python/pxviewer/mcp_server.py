@@ -40,10 +40,13 @@ from __future__ import annotations
 
 import asyncio
 import math
+import operator
 import os
 import sys
 import threading
 import time
+
+import numpy as np
 
 _app = None          # AppCore (desktop or headless), main thread
 
@@ -145,21 +148,17 @@ kernel thread — prefer app.run_background(fn, name=..., label=...) and
 watch app.job_state() / status rather than exec'ing them directly."""
 
 
-async def _qt(fn):
-    """Run ``fn`` on the Qt thread and await its result."""
-    return await asyncio.wrap_future(_app.invoke_on_gui(fn))
-
-
-def _session():
-    session = _app._control_session()
-    if session is None:
-        raise RuntimeError("viewport not connected yet — try again in a moment")
-    return session
+def _require_app():
+    if _app is None:
+        raise RuntimeError("MCP server is not attached to an app")
+    if not callable(getattr(_app, "_control_session", None)):
+        raise ValueError("attached app must provide _control_session()")
+    return _app
 
 
 def _normalized_timeout(timeout, label: str = "timeout") -> float:
     """A positive finite deadline, checked before any app/kernel work starts."""
-    if isinstance(timeout, (bool, str, bytes)):
+    if isinstance(timeout, (bool, np.bool_, str, bytes)):
         raise ValueError(f"{label} must be a positive finite number, got {timeout!r}")
     try:
         timeout = float(timeout)
@@ -168,6 +167,51 @@ def _normalized_timeout(timeout, label: str = "timeout") -> float:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError(f"{label} must be a positive finite number, got {timeout!r}")
     return timeout
+
+
+def _normalized_retries(retries) -> int:
+    if isinstance(retries, (bool, np.bool_)):
+        raise ValueError(f"screenshot retries must be a positive integer, got {retries!r}")
+    try:
+        retries = operator.index(retries)
+    except TypeError as exc:
+        raise ValueError(
+            f"screenshot retries must be a positive integer, got {retries!r}") from exc
+    if retries < 1:
+        raise ValueError(f"screenshot retries must be a positive integer, got {retries!r}")
+    return retries
+
+
+def _normalized_settle(settle) -> float:
+    if isinstance(settle, (bool, np.bool_, str, bytes)):
+        raise ValueError(f"screenshot settle must be a finite non-negative number, got {settle!r}")
+    try:
+        settle = float(settle)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"screenshot settle must be a finite non-negative number, got {settle!r}") from exc
+    if not math.isfinite(settle) or settle < 0:
+        raise ValueError(f"screenshot settle must be a finite non-negative number, got {settle!r}")
+    return settle
+
+
+async def _qt(fn):
+    """Run ``fn`` on the Qt thread and await its result."""
+    if not callable(fn):
+        raise ValueError("Qt callable must be callable")
+    app = _require_app()
+    if not callable(getattr(app, "invoke_on_gui", None)):
+        raise ValueError("attached app must provide invoke_on_gui()")
+    return await asyncio.wrap_future(app.invoke_on_gui(fn))
+
+
+def _session():
+    session = _require_app()._control_session()
+    if session is None:
+        raise RuntimeError("viewport not connected yet — try again in a moment")
+    if not callable(getattr(session, "screenshot", None)):
+        raise ValueError("viewer session must provide screenshot()")
+    return session
 
 
 def _wait_ready(timeout: float = 60.0) -> None:
@@ -180,10 +224,12 @@ def _wait_ready(timeout: float = 60.0) -> None:
     page, holding every later request. On timeout a chain-bypassing ping says
     whether the page is dead or just stuck behind one slow state-tree update.
     """
+    timeout = _normalized_timeout(timeout)
+    app = _require_app()
     deadline = time.time() + timeout
     session = None
     while time.time() < deadline:
-        session = _app._control_session()
+        session = app._control_session()
         # A session with no client connected yet is a page still navigating —
         # keep polling; screenshotting now would burn the budget pre-connect.
         if session is not None and session.client_count >= 1:
@@ -218,8 +264,13 @@ def _blank_frame(png: bytes) -> bool:
 def _shot_frame(session, *, timeout: float, retries: int = 6,
                 settle: float = 1.5) -> "bytes | None":
     """One screenshot, retried while it comes back a blank canvas."""
+    if session is None or not callable(getattr(session, "screenshot", None)):
+        raise ValueError("screenshot session must provide screenshot()")
+    timeout = _normalized_timeout(timeout)
+    retries = _normalized_retries(retries)
+    settle = _normalized_settle(settle)
     png = None
-    for _ in range(max(1, retries)):
+    for _ in range(retries):
         png = session.screenshot(timeout=timeout)
         if not png or not _blank_frame(png):
             return png
@@ -230,7 +281,7 @@ def _shot_frame(session, *, timeout: float, retries: int = 6,
 def _unready_reason() -> str:
     """Why the viewport is not answering — a stalled apply chain reports its
     blocker; silence means the page itself is gone."""
-    session = _app._control_session()
+    session = _require_app()._control_session()
     if session is not None:
         try:
             pong = session.ping(timeout=2)
@@ -257,12 +308,23 @@ def attach(app, port: int = MCP_PORT) -> "str | None":
     endpoint comes up when the holder exits.
     """
     global _app
+    if app is None or not all(callable(getattr(app, name, None)) for name in (
+            "_control_session", "invoke_on_gui")):
+        raise ValueError("app must provide _control_session() and invoke_on_gui()")
+    if isinstance(port, (bool, np.bool_)):
+        raise ValueError(f"MCP port must be an integer in [1, 65535], got {port!r}")
+    try:
+        port = operator.index(port)
+    except TypeError as exc:
+        raise ValueError(
+            f"MCP port must be an integer in [1, 65535], got {port!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"MCP port must be in [1, 65535], got {port!r}")
     try:
         import mcp  # noqa: F401
     except ImportError:
         return None
 
-    _app = app
     server = _make_server()
     server.settings.host = "127.0.0.1"
     server.settings.port = port
@@ -300,6 +362,7 @@ def attach(app, port: int = MCP_PORT) -> "str | None":
                 print("pxviewer: MCP server stopped: %r" % exc, file=sys.stderr)
                 return
 
+    _app = app
     threading.Thread(target=serve, name="pxviewer-mcp", daemon=True).start()
     url = f"http://127.0.0.1:{port}/mcp"
     print(f"pxviewer: MCP tools at {url}  (PXVIEWER_MCP=0 to disable)", flush=True)
@@ -490,10 +553,13 @@ def _make_server():
         evalue/traceback, or a Timeout entry if ``timeout`` expired (the
         kernel keeps running the code — call again with a longer timeout).
         """
-        if not isinstance(code, str):
-            raise ValueError(f"code must be a string, got {code!r}")
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError(f"code must be a non-empty string, got {code!r}")
         timeout = _normalized_timeout(timeout)
-        kernel = await _qt(_app.ensure_kernel)
+        app = _require_app()
+        if not callable(getattr(app, "ensure_kernel", None)):
+            raise ValueError("attached app must provide ensure_kernel()")
+        kernel = await _qt(app.ensure_kernel)
         if kernel is None:
             raise RuntimeError(
                 "the 'console' extra (ipykernel) is not installed — "
@@ -508,13 +574,14 @@ def _make_server():
         `job_errors` when an exec's effect never appears. `camera`/
         `background` are null until a viewer session exists; the scene lists
         answer regardless."""
+        app = _require_app()
         def _volume_status(e):
             # Entry fields can lag session-level set_volume_* calls — the
             # control session's replay records are the newer store.
             out = {"id": e["id"], "name": e.get("name"), "group": e.get("group"),
                    "iso": e.get("iso"), "opacity": e.get("opacity"),
                    "downsample": int(e.get("localres_downsample") or 1)}
-            session = _app._control_session()
+            session = app._control_session()
             if session is not None:
                 ref = str(e["ref"])
                 iso = session._volume_iso.get(ref)
@@ -540,24 +607,24 @@ def _make_server():
                             "rep": live_rep(e), "color": e.get("color"),
                             "hidden_types": sorted(e.get("hidden_types") or ()),
                             "conformer": e.get("conformer"),
-                            "active": e["id"] == _app._active_model_id}
-                           for e in _app._models],
-                "volumes": [_volume_status(e) for e in _app._volumes],
+                            "active": e["id"] == app._active_model_id}
+                           for e in app._models],
+                "volumes": [_volume_status(e) for e in app._volumes],
                 "selection": {mid: len(ix) for mid, ix in
-                              _app._scene_selection.items()},
+                              app._scene_selection.items()},
                 "markers": [{"id": m["id"], "position": m["position"],
-                             "visible": m["visible"]} for m in _app._markers],
+                             "visible": m["visible"]} for m in app._markers],
                 "reflections": [{"id": r["id"], "name": r.get("name")}
-                                for r in _app._reflections],
+                                for r in app._reflections],
             }
         state = await _qt(work)
-        jobs = _app.job_state()
+        jobs = app.job_state()
         state["busy"] = jobs["busy"]
         state["job_errors"] = jobs["errors"]
-        kernel = _app._kernel
+        kernel = app._kernel
         state["kernel"] = ({"connection_file": kernel.connection_file}
                            if kernel is not None else None)
-        session = _app._control_session()
+        session = app._control_session()
         state["camera"] = session.camera_state() if session else None
         state["background"] = session.background_color() if session else None
         return state
@@ -572,7 +639,7 @@ def _make_server():
         holding the chain, and for how long). A stalled chain makes every
         other call look dead — this tells "dead" from "busy", and names the
         culprit. `lastStall` is the most recent stall report the page sent."""
-        session = _app._control_session()
+        session = _require_app()._control_session()
         if session is None:
             return {"alive": False, "clients": 0, "detail": "no viewer session"}
         if session.client_count < 1:
@@ -593,7 +660,10 @@ def _make_server():
         primitives) survives; the page rebuilds from it on reconnect. Use
         when ping() reports the page is dead, or when calls fail with
         'viewport never came up' and ping does not answer."""
-        await _qt(lambda: _app._reload_viewport())
+        app = _require_app()
+        if not callable(getattr(app, "_reload_viewport", None)):
+            raise ValueError("attached app must provide _reload_viewport()")
+        await _qt(app._reload_viewport)
         try:
             _wait_ready(timeout=60)
         except RuntimeError as exc:
