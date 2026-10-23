@@ -525,6 +525,7 @@ class AppCore:
 
         self._stopped = False
         self._prev_sigint = None
+        self._sigint_requested = False
         # The shared Python kernel (console.AppKernel) — the one namespace the
         # Console tab, the MCP ``python`` tool and any attached Jupyter client
         # all evaluate in. Lazy: a session that never needs a console never
@@ -630,13 +631,16 @@ class AppCore:
 
     def start(self) -> int:
         """Start the webapp + MCP endpoint and run the app event loop."""
-        self._webapp.start()
-        self._start_services()
-        print("Press Ctrl-C to stop.", flush=True)
-        self._install_sigint_handler()
         try:
+            self._sigint_requested = False
+            self._webapp.start()
+            self._start_services()
+            self._install_sigint_handler()
+            print("Press Ctrl-C to stop.", flush=True)
+            if self._sigint_requested:
+                return 0
             return self._app.exec()
-        except KeyboardInterrupt:  # a Ctrl-C that raced the handler being installed
+        except KeyboardInterrupt:
             return 0
         finally:
             self._restore_sigint_handler()
@@ -687,6 +691,11 @@ class AppCore:
 
         def _quit(_signum, _frame):
             print("\nstopping…", flush=True)
+            self._sigint_requested = True
+            # If Ctrl-C lands between handler installation and exec(), a direct
+            # quit() can precede the loop it is meant to stop. A zero-timeout
+            # posts the quit for the event loop to service once it starts.
+            QTimer.singleShot(0, self._app.quit)
             self._app.quit()
 
         try:

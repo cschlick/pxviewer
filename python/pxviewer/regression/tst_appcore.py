@@ -51,6 +51,28 @@ def exercise_core_constructs_on_a_bare_qcoreapplication():
         app.stop()
 
 
+def exercise_ctrl_c_during_startup_is_a_clean_exit():
+    """Ctrl-C is legal before the event loop too: startup work and the signal
+    handoff are inside start()'s clean-exit boundary, not just exec() itself."""
+    from pxviewer.appcore import AppCore
+
+    for mode in ("interrupt", "handled-before-exec"):
+        app = AppCore(port=0)
+        try:
+            app._webapp.start = lambda: None
+            app._start_services = lambda: None
+            if mode == "interrupt":
+                def install():
+                    raise KeyboardInterrupt
+            else:
+                def install():
+                    app._sigint_requested = True
+            app._install_sigint_handler = install
+            assert app.start() == 0, mode
+        finally:
+            app.stop()
+
+
 def exercise_stub_viewports_and_controls_are_honest_noops():
     """The few semantic call sites that notify the GUI must no-op cleanly —
     a headless run has nobody to notify but must not raise."""
