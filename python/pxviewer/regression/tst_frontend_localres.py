@@ -1,4 +1,4 @@
-"""The frontend's localres grid helpers, run under node against independent references.
+"""Frontend helpers, run under node against independent references.
 
 ``cropGrid`` and ``decimateGrid`` (frontend/src/live.ts) are what make a level change on
 a color-by-resolution map cheap: contouring visits only the sub-box holding voxels at or
@@ -6,8 +6,9 @@ above the level (12.7x fewer voxels at EMD-53478's deposited level), and slider 
 preview from a 2x-decimated copy (8x fewer even when the crop cannot help). An indexing
 mistake in either would not fail loudly -- it would draw the surface subtly wrong or in
 the wrong place -- so their arithmetic is asserted in frontend/src/localres-grids.test.ts
-against independently-written traversals, and this script runs it the only way frontend
-code can run: bundled by the vendored esbuild, executed by node.
+against independently-written traversals. ``camera-lock.test.ts`` guards the partial
+props object that locks a restored camera without re-writing its radius. Both run the
+only way frontend code can run here: bundled by the vendored esbuild, executed by node.
 
 Skips cleanly when the frontend toolchain is absent (an installed package, or a checkout
 that never ran `npm ci`), same as the GUI tests skip without Qt.
@@ -33,8 +34,9 @@ _esbuild = next(iter(sorted(glob.glob(os.path.join(_vendored, "bin", "esbuild"))
                             + glob.glob(os.path.join(_vendored, "esbuild.exe")))), "")
 if not os.path.isdir(_frontend):
     skip("no frontend/ in this tree (installed package)")
-if not os.path.isfile(os.path.join(_frontend, "src", "localres-grids.test.ts")):
-    skip("frontend grid test not present")
+for _test in ("localres-grids.test.ts", "camera-lock.test.ts"):
+    if not os.path.isfile(os.path.join(_frontend, "src", _test)):
+        skip(f"frontend test {_test} not present")
 node = shutil.which("node")
 if node is None:
     skip("node not on PATH (environment.yml provides it)")
@@ -45,18 +47,26 @@ if not os.path.isfile(_esbuild):
         skip("no esbuild (run `npm ci` in frontend/)")
 
 
-def exercise_the_grid_helpers_match_their_references():
+def _run_frontend_test(source, marker):
     with tempfile.TemporaryDirectory() as work:
-        bundle = os.path.join(work, "grids.test.js")
+        bundle = os.path.join(work, source.replace(".ts", ".js"))
         subprocess.run(
-            [_esbuild, os.path.join(_frontend, "src", "localres-grids.test.ts"),
+            [_esbuild, os.path.join(_frontend, "src", source),
              "--bundle", "--platform=node", "--outfile=" + bundle],
             check=True, capture_output=True, cwd=_frontend)
         result = subprocess.run([node, bundle], capture_output=True, text=True)
         sys.stdout.write(result.stdout)
         sys.stderr.write(result.stderr)
-        assert result.returncode == 0, "grid helper assertions failed under node"
-        assert "OK (grid helpers)" in result.stdout
+        assert result.returncode == 0, f"{source} assertions failed under node"
+        assert marker in result.stdout
+
+
+def exercise_the_grid_helpers_match_their_references():
+    _run_frontend_test("localres-grids.test.ts", "OK (grid helpers)")
+
+
+def exercise_the_camera_lock_sends_only_the_flag():
+    _run_frontend_test("camera-lock.test.ts", "OK (camera lock)")
 
 
 def run():

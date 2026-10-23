@@ -2429,6 +2429,13 @@ const MEASURE_ARITY: Record<string, number> = { distance: 2, angle: 3, dihedral:
  * set `manualReset`. Gives up after a few seconds rather than polling forever, which leaves
  * the stock (self-fitting) behavior rather than a blank viewport.
  */
+export function manualCameraResetProps(): Canvas3DProps {
+    // setProps(function) starts from getProps(), whose cameraClipping.radius is
+    // rounded to an integer and then written back as camera.radius — enough to
+    // move a restored camera slab. A partial object changes only the flag.
+    return { camera: { manualReset: true } } as Canvas3DProps;
+}
+
 function lockCameraOnceFramed(plugin: PluginContext) {
     const canvas = plugin.canvas3d;
     if (!canvas) return;
@@ -2467,9 +2474,7 @@ function lockCameraOnceFramed(plugin: PluginContext) {
             if (neverFitted || aimedOutside) canvas.requestCameraReset();
         }
         // Past cameraResetDurationMs, so the fit has finished moving before it is frozen.
-        setTimeout(() => canvas.setProps((p: Canvas3DProps) => {
-            (p.camera as any).manualReset = true;
-        }), 400);
+        setTimeout(() => canvas.setProps(manualCameraResetProps()), 400);
     };
     setTimeout(tick, 50);
 }
@@ -4264,6 +4269,13 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                             cz = axis[0] * s.up[1] - axis[1] * s.up[0];
                         return Math.hypot(cx, cy, cz) >= 1e-9 * an * un;
                     })();
+                if (valid) {
+                    // A saved view is a fixed camera, so take it off the
+                    // bounding-sphere leash immediately — including while the
+                    // restore is waiting for geometry below, which is exactly
+                    // when the first-frame auto-fit would otherwise run.
+                    plugin.canvas3d!.setProps(manualCameraResetProps());
+                }
                 if (valid && (plugin.canvas3d?.boundingSphere?.radius ?? 0) <= 0) {
                     // The replay of a stored camera lands before the rebuilt scene has
                     // geometry — and the first-frame auto-fit that follows would stomp
@@ -4278,15 +4290,6 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                     };
                     setTimeout(wait, 50);
                 } else if (valid) {
-                    // A saved view is a fixed camera, so take it off the
-                    // bounding-sphere leash now: Mol* re-fits the camera on every
-                    // scene commit while camera.manualReset is false, and the
-                    // build's own lockCameraOnceFramed only lands ~400 ms after
-                    // the first frame — too late to stop the commits around this
-                    // restore from reframing over it.
-                    plugin.canvas3d!.setProps((p: Canvas3DProps) => {
-                        (p.camera as any).manualReset = true;
-                    });
                     const snapshot: any = {
                         target: Vec3.create(s.target[0], s.target[1], s.target[2]),
                         position: Vec3.create(s.position[0], s.position[1], s.position[2]),
