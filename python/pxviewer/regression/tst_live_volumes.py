@@ -19,6 +19,8 @@ import json
 import sys
 import threading
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import _exercise_selected, have, skip
 
 if not have("websockets", "numpy"):
@@ -77,6 +79,53 @@ def exercise_volume_appearance_commands_reach_the_client():
                     "position": [1.0, 2.0, 3.0]}
 
         run_client(scenario)
+
+
+def exercise_invalid_volume_appearance_values_are_rejected():
+    """The wire cannot describe a nonsense look, so the session must not record one —
+    replay would otherwise turn one bad setter call into a persistent corrupted state."""
+    nan = float("nan")
+    with session() as live:
+        for call in (
+            lambda: live.set_volume_style("vol1", "nonsense"),
+            lambda: live.set_volume_negative_style("vol1", "nonsense"),
+            lambda: live.set_volume_opacity("vol1", 1.2),
+            lambda: live.set_volume_opacity("vol1", nan),
+            lambda: live.set_volume_negative_opacity("vol1", -0.1),
+            lambda: live.set_volume_iso("vol1", nan),
+            lambda: live.set_volume_iso("vol1", 1.0, negative_value=nan),
+            lambda: live.set_volume_negative_iso("vol1", nan),
+            lambda: live.set_volume_negative_iso("vol1", -2.0),
+        ):
+            with raises(ValueError):
+                call()
+        assert live._volume_style == {}
+        assert live._volume_opacity == {}
+        assert live._volume_iso == {}
+        assert live._volume_negative_style == {}
+        assert live._volume_negative_opacity == {}
+        assert live._volume_negative_iso == {}
+
+
+def exercise_forgetting_a_volume_drops_queued_commands_too():
+    """Removal happens while the page is already navigating, so both the replay maps and
+    the not-yet-sent outbox can carry the dead ref."""
+    with session() as live:
+        live.set_volume_style("dead", "mesh")
+        live.set_volume_opacity("dead", 0.5)
+        live.set_volume_scroll_target("dead")
+        live.set_clip(0.2, 0.8, ref="dead")
+        live._outbox.append(json.dumps(
+            {"type": "volume_color", "ref": "dead", "color": "red"}))
+        live._outbox.append(json.dumps(
+            {"type": "volume_color", "ref": "live", "color": "blue"}))
+
+        live.clear_volume_state("dead")
+        assert "dead" not in live._volume_style
+        assert "dead" not in live._volume_opacity
+        assert "dead" not in live._clips
+        assert live._volume_scroll_target is None
+        assert [json.loads(m)["ref"] for m in live._outbox] == ["live"]
 
 
 def exercise_the_scroll_target_is_replayed_to_a_late_client():

@@ -161,6 +161,43 @@ def exercise_volume_appearance_controls():
         assert app._volume_scroll_target is None
 
 
+def exercise_removing_a_volume_drops_its_replay_state():
+    """A deleted map must not come back as late-client commands for a dead ref.
+
+    The map's style/level commands live on the session that sent them. Leaving them
+    behind makes a saved-view restore replay each command against a ref the new scene
+    no longer has — the frontend then spends seconds waiting for missing contour nodes.
+    """
+    with desktop() as app:
+        vid = diff_blob(app)
+        entry = app._volume_entry(vid)
+        ref = entry["ref"]
+        session = app._control_session()
+
+        app.set_volume_style(vid, "surface")
+        app.set_volume_opacity(vid, 0.4)
+        app.set_volume_iso(vid, 2.0)
+        app.set_volume_negative_iso(vid, 2.5)
+        app.set_volume_negative_style(vid, "surface")
+        app.set_volume_negative_opacity(vid, 0.7)
+        app.set_volume_negative_visible(vid, False)
+        app.set_volume_clip(vid, 0.2, 0.8)
+        app.set_volume_scroll_target(vid)
+
+        app.remove_volume(vid)
+        for state in (
+                session._volume_visibility, session._volume_negative_iso,
+                session._volume_negative_hidden, session._volume_iso,
+                session._volume_style, session._volume_color,
+                session._volume_opacity, session._volume_position,
+                session._volume_negative_color, session._volume_negative_opacity,
+                session._volume_negative_style):
+            assert ref not in state
+        assert session._volume_scroll_target != ref
+        assert ref not in session._clips
+        assert app._volume_scroll_target is None
+
+
 def _isovalues(scene):
     """Every contour level in a composed MVSJ scene."""
     import json
@@ -301,6 +338,21 @@ def exercise_each_contour_is_styled_on_its_own():
         # Each reaches the viewer as its own command, addressed to the same map.
         assert ("negative_style", entry["ref"], "surface") in session.volume_commands
         assert ("negative_opacity", entry["ref"], 0.3) in session.volume_commands
+
+        before = dict(entry)
+        nan = float("nan")
+        for call in (
+            lambda: app.set_volume_style(vid, "nonsense"),
+            lambda: app.set_volume_negative_style(vid, "nonsense"),
+            lambda: app.set_volume_opacity(vid, 1.2),
+            lambda: app.set_volume_negative_opacity(vid, -0.1),
+            lambda: app.set_volume_iso(vid, nan),
+            lambda: app.set_volume_negative_iso(vid, nan),
+            lambda: app.set_volume_negative_iso(vid, -2.0),
+        ):
+            with raises(ValueError):
+                call()
+        assert entry == before, "a rejected control still rewrote the map"
 
 
 def exercise_the_negative_rows_eye_is_its_own():
@@ -1262,6 +1314,10 @@ def exercise_model_value_colorings_share_the_scale_machinery():
         assert attribute["domain"] == (5.0, 40.0)
         app.set_model_value_domain(mid, 50.0, 5.0)
         assert attribute["domain"] == (5.0, 40.0), "a crossed range was accepted"
+        for bad in ((float("nan"), 40.0), (5.0, float("inf"))):
+            app.set_model_value_domain(mid, *bad)
+            assert attribute["domain"] == (5.0, 40.0), (
+                "a non-finite range was accepted: %r" % (bad,))
         app.reset_model_value_domain(mid)
         assert attribute["domain"] == attribute["default_domain"]
 

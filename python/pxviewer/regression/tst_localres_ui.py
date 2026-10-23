@@ -373,6 +373,10 @@ def exercise_the_color_range_is_stable_until_the_user_moves_it():
         assert stub.domains[-1] == (4.2, 7.0)
         app.set_localres_domain(fixture.full_vid, 9.0, 3.0)
         assert full["localres_domain"] == (4.2, 7.0), "a crossed range was accepted"
+        for bad in ((float("nan"), 7.0), (4.2, float("inf"))):
+            app.set_localres_domain(fixture.full_vid, *bad)
+            assert full["localres_domain"] == (4.2, 7.0), (
+                "a non-finite range was accepted: %r" % (bad,))
 
         # Fit spans what the current contour shows, matching an independent computation.
         surface = app._display_map_data(full)
@@ -531,8 +535,10 @@ def exercise_the_computed_resolution_map_is_saved_and_reused():
             assert saved, "nothing was saved to the working directory: %r" % os.listdir(work)
 
             # A fresh run must load the saved map, not recompute -- and reproduce it.
-            for v in list(app._volumes):
-                app.remove_volume(v["id"])
+            for vid in [v["id"] for v in app._volumes]:
+                # Removing the parent also removes its pinned resolution map.
+                if app._volume_entry(vid, missing_ok=True) is not None:
+                    app.remove_volume(vid)
             process_events()
             second = run_once()
             assert len(computed) == 1, "a warm re-run recomputed instead of loading the cache"

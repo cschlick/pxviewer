@@ -47,6 +47,11 @@ from .loader import (
     file_kind,
     sample_structure_path,
 )
+from .volume import (
+    _normalized_finite,
+    _normalized_volume_opacity,
+    _normalized_volume_style,
+)
 from .webapp import Webapp
 
 # Color a model by per-atom map-model correlation (cctbx's mmtbx.maps.correlation;
@@ -2049,8 +2054,8 @@ class AppCore:
         if attribute is None or attribute["name"] not in _MODEL_VALUE_COLORS:
             return
         lo, hi = float(lo), float(hi)
-        if not (hi > lo):
-            self._warn("the color range needs max above min")
+        if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+            self._warn("the color range needs finite values and max above min")
             return
         attribute["domain"] = (lo, hi)
         self._apply_model_rep(entry)
@@ -2428,7 +2433,8 @@ class AppCore:
         from . import hotspots
 
         if quality not in hotspots.CLOUD_QUALITY:
-            return
+            choices = ", ".join(sorted(hotspots.CLOUD_QUALITY))
+            raise ValueError(f"cloud quality must be one of: {choices}")
         self._cloud_quality = quality
         entry = self._model_entry(self._active_model_id)
         if entry is not None and entry.get("hotspot_cloud"):
@@ -2602,6 +2608,8 @@ class AppCore:
         entry = self._model_entry(mid or self._active_model_id)
         if entry is None:
             raise ValueError("load a model first")
+        if style not in ("cloud", "contour"):
+            raise ValueError("hotspot field style must be 'cloud' or 'contour'")
         self._clear_hotspot_field(entry)
         if not on:
             return
@@ -2701,10 +2709,13 @@ class AppCore:
         from . import concern, hotspots
 
         imported = entry.get("concern")
+        level = float(level)
+        if not math.isfinite(level):
+            raise ValueError("hotspot threshold must be finite")
         if imported is not None:
-            level = min(1.0, max(0.0, float(level)))
+            level = min(1.0, max(0.0, level))
         else:
-            level = min(hotspots.SEVERITY_CAP, max(0.0, float(level)))
+            level = min(hotspots.SEVERITY_CAP, max(0.0, level))
         self._hotspot_knee = level
         if entry.get("hotspot_cloud"):
             entry["session"].set_hotspot_opacity(
@@ -4664,7 +4675,7 @@ class AppCore:
 
     def set_volume_style(self, vid: str, style: str) -> None:
         """Change a volume's isosurface style (surface or mesh) live."""
-        self._volume_command(vid, "style", style,
+        self._volume_command(vid, "style", _normalized_volume_style(style),
                              lambda c, ref, v: c.set_volume_style(ref, v))
 
 
@@ -4685,7 +4696,7 @@ class AppCore:
         looks like from the outside.
         """
         entry = self._volume_entry(vid)
-        value = float(value)
+        value = _normalized_finite(value, "contour level")
         if entry is None or entry.get("iso") == value:
             return
         entry["iso"] = value
@@ -4761,8 +4772,9 @@ class AppCore:
 
     def set_volume_opacity(self, vid: str, value: float) -> None:
         """Set a volume's opacity (0-1) live."""
+        value = _normalized_volume_opacity(value)
         self._guard_transparent_map_size(vid, value)
-        self._volume_command(vid, "opacity", float(value),
+        self._volume_command(vid, "opacity", value,
                              lambda c, ref, v: c.set_volume_opacity(ref, v))
 
 
@@ -4861,13 +4873,15 @@ class AppCore:
 
     def set_volume_negative_style(self, vid: str, style: str) -> None:
         """Set a difference map's negative-contour style (surface or mesh) live."""
-        self._negative_command(vid, "negative_style", str(style),
+        self._negative_command(vid, "negative_style",
+                               _normalized_volume_style(style),
                                lambda c, ref, v: c.set_volume_negative_style(ref, v))
 
 
     def set_volume_negative_opacity(self, vid: str, value: float) -> None:
         """Set a difference map's negative-contour opacity (0-1) live."""
-        self._negative_command(vid, "negative_opacity", float(value),
+        self._negative_command(vid, "negative_opacity",
+                               _normalized_volume_opacity(value),
                                lambda c, ref, v: c.set_volume_negative_opacity(ref, v))
 
 
@@ -4908,7 +4922,11 @@ class AppCore:
         # contour the map never had (a dead row under every plain 2Fo-Fc map).
         if entry is None or not entry.get("negative_color"):
             return
-        value = None if value is None else float(value)
+        if value is not None:
+            value = _normalized_finite(value, "negative contour level")
+            if value < 0.0:
+                raise ValueError("negative contour level magnitude must be "
+                                 f"non-negative, got {value!r}")
         if entry.get("negative_iso") == value:
             return
         entry["negative_iso"] = value
@@ -5824,6 +5842,21 @@ class AppCore:
         self._emit_loaded_changed()
 
 
+    def _clear_volume_replay(self, ref: str) -> None:
+        """Drop a removed map's live-command replay from every connected session.
+
+        Volume commands ride whichever session was active when they were sent, so a
+        stale ref can live on more than the current control session. Clearing all of
+        them keeps a reconnecting viewport from spending its apply chain on commands
+        for a map the composed scene no longer contains.
+        """
+        sessions = [m.get("session") for m in self._models]
+        sessions.append(self._dummy)
+        for session in sessions:
+            if session is not None:
+                session.clear_volume_state(ref)
+
+
     def remove_volume(self, vid: str) -> None:
         entry = self._volume_entry(vid)
         if entry is None:
@@ -5839,7 +5872,10 @@ class AppCore:
                 if parent.get("color_by_resolution"):
                     self.set_color_by_resolution(parent["id"], False)
                 parent.pop("resolution_map", None)
+        self._clear_volume_replay(entry["ref"])
         self._volumes.remove(entry)
+        if self._volume_scroll_target == vid:
+            self._volume_scroll_target = None
         self._prune_group(entry["group"])
         self._reload_viewport()
         self._emit_loaded_changed()
@@ -6128,6 +6164,7 @@ class AppCore:
         entry = self._volume_entry(res_vid, missing_ok=True)
         if entry is None:
             return
+        self._clear_volume_replay(entry["ref"])
         self._volumes.remove(entry)
         self._prune_group(entry.get("group"))
 
@@ -6409,8 +6446,8 @@ class AppCore:
         if entry is None:
             return
         lo, hi = float(lo), float(hi)
-        if not (hi > lo):
-            self._warn("the color range needs max above min")
+        if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+            self._warn("the color range needs finite values and max above min")
             return
         entry["localres_domain"] = (lo, hi)
         session = self._control_session()

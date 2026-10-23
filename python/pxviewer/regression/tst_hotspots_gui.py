@@ -11,7 +11,7 @@ import struct
 import sys
 import time
 
-from libtbx.test_utils import approx_equal
+from libtbx.test_utils import approx_equal, raises
 
 from pxviewer.regression.tst_concern import write_manifest
 from pxviewer.regression.tst_utils import (data_path, dispose,
@@ -283,6 +283,40 @@ def exercise_the_knee_is_given_in_severity_and_sent_normalized():
         app.set_hotspot_opacity(mid, 1.5)
         assert approx_equal(entry["session"]._hotspot_knee,
                             1.5 / hotspots.SEVERITY_CAP)
+    finally:
+        dispose(app)
+
+
+def exercise_invalid_hotspot_controls_are_rejected():
+    """Field controls are part of the scripting surface: a bad preset or style must say so,
+    and a NaN knee must not poison either the app's threshold or the replay state."""
+    app, mid = _app_with_model()
+    try:
+        entry = app._model_entry(mid)
+        session = entry["session"]
+        entry["hotspot_cloud"] = True
+        session._last_hotspot_volume = b"cloud"
+        session._hotspot_knee = 0.4
+        app._hotspot_knee = 0.4
+
+        with raises(ValueError):
+            app.set_cloud_quality("extreme")
+        assert getattr(app, "_cloud_quality", hotspots.CLOUD_QUALITY_DEFAULT) == \
+            hotspots.CLOUD_QUALITY_DEFAULT
+
+        with raises(ValueError):
+            app.show_hotspot_field(mid, on=True, style="nonsense")
+        assert entry.get("hotspot_cloud") is True
+        assert session._last_hotspot_volume == b"cloud"
+
+        with raises(ValueError):
+            app.set_hotspot_threshold(mid, float("nan"))
+        assert approx_equal(app._hotspot_knee, 0.4)
+        assert approx_equal(session._hotspot_knee, 0.4)
+
+        with raises(ValueError):
+            session.set_hotspot_opacity(1.2)
+        assert approx_equal(session._hotspot_knee, 0.4)
     finally:
         dispose(app)
 

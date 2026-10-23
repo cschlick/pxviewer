@@ -145,7 +145,7 @@ def _stage_files(rundir, stage, anchor=None):
             (rundir / item["path"]).write_text("\n".join(lines) + "\n")
             continue
         shape = item["shape"]
-        rng = np.random.default_rng(7)
+        rng = np.random.default_rng(item.get("seed", 7))
         grid = np.indices(shape, dtype=np.float32)
         center = np.array(shape, dtype=np.float32)[:, None, None, None] / 2
         r2 = ((grid - center) ** 2).sum(axis=0)

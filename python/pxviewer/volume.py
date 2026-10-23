@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import math
 import os
 from typing import Any, List, Literal
 
@@ -76,6 +77,40 @@ class Volume:
 #: Ref suffix for a volume's negative isosurface. The live commands address the pair by
 #: it: a difference map's two contours are one object and move together.
 NEGATIVE_REF_SUFFIX = "-repr-neg"
+
+
+_VOLUME_STYLES = ("surface", "mesh", "wireframe")
+
+
+def _normalized_volume_style(style) -> str:
+    """Return a supported live volume style, lower-cased, or fail loudly."""
+    text = str(style).lower()
+    if text not in _VOLUME_STYLES:
+        raise ValueError("volume style must be 'surface' or 'mesh', "
+                         f"got {style!r}")
+    return text
+
+
+def _normalized_volume_opacity(value) -> float:
+    """Return a drawable alpha value, or fail before state records a lie."""
+    try:
+        opacity = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"volume opacity must be a number in [0, 1], got {value!r}") from exc
+    if not math.isfinite(opacity) or not 0.0 <= opacity <= 1.0:
+        raise ValueError(f"volume opacity must be in [0, 1], got {value!r}")
+    return opacity
+
+
+def _normalized_finite(value, label: str) -> float:
+    """Return a finite float for a numeric wire field, or raise ValueError."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be finite, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return number
 
 
 def _normalize_volume_data(data: np.ndarray) -> np.ndarray:
@@ -469,11 +504,10 @@ def set_volume_opacity(mvsj: str, ref: str, opacity: float) -> str:
 def _style_to_show_flags(style: VolumeStyle) -> tuple[bool, bool]:
     """Return (show_wireframe, show_faces) for a given volume style. 'wireframe' is a
     legacy alias for 'mesh' (edges only)."""
+    style = _normalized_volume_style(style)
     if style == "surface":
         return False, True
-    if style in ("mesh", "wireframe"):
-        return True, False
-    raise ValueError(f"style must be 'surface' or 'mesh', got {style!r}")
+    return True, False
 
 
 def set_volume_style(mvsj: str, ref: str, style: VolumeStyle) -> str:

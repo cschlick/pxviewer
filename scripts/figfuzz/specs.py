@@ -12,7 +12,8 @@ Each spec is a dict:
     title    one line for the report
     task     the paragraph the maker agent is given
     stage    files the runner materializes into the run dir first:
-             {"path": "map.mrc", "kind": "blob"|"big"|"diff", "shape": (n,n,n)}
+             {"path": "map.mrc", "kind": "blob"|"big"|"diff", "shape": (n,n,n),
+              optional "seed": n for distinct half-maps}
     expect   declarative checks for the programmatic critic (see critic.py):
              models / volumes      -- minimum counts
              models_exact          -- exact counts (removal specs)
@@ -839,6 +840,106 @@ def corpus(data_dir, seed=0):
               "checkout at /Users/user/software/pxviewer, env python at "
               "/opt/homebrew/Caskroom/miniforge/base/envs/pxviewer/bin/python.",
               expect={}),
+
+        _spec("o01-value-domain", "Attribute scale persistence",
+              f"Load {p('3nir.pdb')}. Color the model by B-factor through "
+              "the attribute/coloring path, then find the domain verbs "
+              "(api.find('domain')). Set a deliberately narrow model value "
+              "domain, change representation, and reload the viewport: the "
+              "chosen domain must survive both. fit_model_value_domain then "
+              "reset_model_value_domain must move and restore the recorded "
+              "range. Save a view with a custom domain and reload it — the "
+              "saved attribute/domain must come back rather than the "
+              "default. Repeat once for occupancy and confirm B-factor's "
+              "stored range is not reused. Malformed domains (hi <= lo or "
+              "NaN) must be refused or warned, not silently accepted.",
+              expect={"models": 1}),
+
+        _spec("o02-localres-halves", "Local resolution from staged half-maps",
+              "Load the staged full.mrc only — half1.mrc and half2.mrc are "
+              "inputs to the calculation, not scene objects. Find the "
+              "local-resolution verbs and run compute_resolution_map on the "
+              "full map; poll job_state until it finishes. Verify "
+              "colorable_volumes still names only the drawable map, "
+              "resolution_map_for returns a pinned hidden map, and "
+              "is_colored_by_resolution is true. Toggle "
+              "set_color_by_resolution off/on, set a custom localres domain, "
+              "fit and reset it, and set a deliberate downsample. Reload "
+              "the viewport and verify the colored surface state survives. "
+              "Remove the pinned resolution map directly: the parent must "
+              "unpin and uncolor honestly. Compute it again so the final "
+              "frame is colored; a missing half-map path must fail loudly.",
+              stage=[{"path": "full.mrc", "kind": "blob",
+                      "shape": (64, 64, 64), "seed": 7},
+                     {"path": "half1.mrc", "kind": "blob",
+                      "shape": (64, 64, 64), "seed": 8},
+                     {"path": "half2.mrc", "kind": "blob",
+                      "shape": (64, 64, 64), "seed": 9}],
+              expect={"volumes": 1, "grid_deliberate": True}),
+
+        _spec("o03-negative-state", "Difference-map control persistence",
+              "Load staged signmap.mrc. Give the difference map a "
+              "deliberate pair of contours: positive surface and negative "
+              "mesh with distinct colors and opacities. Toggle "
+              "negative_visible off and back on; set and clear the volume "
+              "scroll target. Save a view, mutate every contour field, then "
+              "load it back and diff volume_appearance: positive and "
+              "negative iso/style/color/opacity/visibility must all return. "
+              "Reload the viewport once more and confirm the negative side "
+              "is still drawn. Invalid styles, NaN levels and out-of-range "
+              "opacity must fail honestly, not leave a half-applied state.",
+              stage=[{"path": "signmap.mrc", "kind": "diff",
+                      "shape": (64, 64, 64)}],
+              expect={"volumes": 1, "negative_visible": True}),
+
+        _spec("o04-marker-ligand", "Marker-driven ligand placement",
+              f"Load {p('1ubq.pdb')} and staged fitmap.mrc as a group. Place "
+              "a marker at the model centroid, then use "
+              "fit_ligand_at_marker with monomer GOL and a small trial "
+              "count; poll job_state until the build finishes. Verify the "
+              "marker is consumed, a second model appears with coordinates "
+              "near the marker/density, the new session works, and "
+              "unknown_ligands reports clean. Export the ligand's "
+              "coordinates/restraints and confirm both files land. A bogus "
+              "monomer code and malformed SMILES input must fail honestly "
+              "without adding an object. End with the placed ligand and "
+              "its map context framed.",
+              stage=[{"path": "fitmap.mrc", "kind": "blob",
+                      "shape": (64, 64, 64)}],
+              anchor=p("1ubq.pdb"),
+              expect={"models": 2, "volumes": 1}),
+
+        _spec("o05-hotspot-field", "Hotspot field lifecycle",
+              f"Load {p('zn_site.pdb')}. Run compute_hotspots and wait for "
+              "job_state to settle. Set the threshold/opacity low enough "
+              "for this clean test model's field to draw, then turn on the "
+              "3-D field as a cloud, switch cloud quality and "
+              "threshold/opacity; switch to the contour style and back so "
+              "only one field representation is ever live. Use "
+              "set_hotspot_field_metric('combined') and "
+              "confirm an unavailable metric fails honestly. Reload the "
+              "viewport while the cloud is up — the field must be replayed "
+              "without a recompute. Turn the field off and verify no stray "
+              "volume or session overlay remains. Leave the model colored "
+              "by hotspots for the final frame.",
+              expect={"models": 1}),
+
+        _spec("o06-group-removal", "Whole-group unload semantics",
+              f"Load {p('1ubq.pdb')} and staged groupmap.mrc together with "
+              "load_files so they form a manager-backed group. Verify "
+              "pairable() excludes them, pair_model_with_map refuses a "
+              "second pairing, and alignable() and group_mmm() agree. "
+              "Then remove_group "
+              "the whole group: every member, the group's manager and any "
+              "active-session reference must go together. Check "
+              "pairable(), alignable(), status(), and session_for() on the "
+              "removed ids for stale ghosts. remove_group on the stale id "
+              "must not crash. Finally load "
+              f"{p('zn_site.pdb')} alone and end on a clean figure of it.",
+              stage=[{"path": "groupmap.mrc", "kind": "blob",
+                      "shape": (64, 64, 64)}],
+              anchor=p("1ubq.pdb"),
+              expect={"models": 1, "volumes_exact": 0}),
     ]
     return specs
 

@@ -78,6 +78,11 @@ import numpy as np
 from molviewspec.nodes import ColorNamesT, ComponentExpression, RepresentationTypeT
 
 from .data import AtomArrays, encode_bcif_arrays
+from .volume import (
+    _normalized_finite,
+    _normalized_volume_opacity,
+    _normalized_volume_style,
+)
 from .cctbx_io import ModelData
 
 __all__ = ["LiveSession", "Selection", "Primitive", "ComponentExpression", "ATOM_IDENTITY_CONTRACT"]
@@ -1052,12 +1057,15 @@ class LiveSession:
         value is remembered and re-sent to late viewers so a reload keeps the chosen knee.
         Thread-safe.
         """
-        self._hotspot_knee = float(knee)
+        knee = float(knee)
+        if not math.isfinite(knee) or not 0.0 <= knee <= 1.0:
+            raise ValueError("hotspot opacity knee must be finite and within [0, 1]")
+        self._hotspot_knee = knee
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(
                 self._broadcast_text,
-                json.dumps({"type": "hotspot_opacity", "knee": float(knee)}))
+                json.dumps({"type": "hotspot_opacity", "knee": knee}))
 
     def set_hotspot_anchors(self, anchors: Optional[dict],
                             colors: Optional[list] = None) -> None:
@@ -1274,9 +1282,10 @@ class LiveSession:
         """Change a difference map's negative-contour style (surface or mesh). The
         contour is its own row in the object panel, so this is its own setting rather
         than the map's. Recorded and replayed to late clients. Thread-safe."""
-        self._volume_negative_style[str(ref)] = str(style)
+        style = _normalized_volume_style(style)
+        self._volume_negative_style[str(ref)] = style
         message = json.dumps(
-            {"type": "volume_negative_style", "ref": str(ref), "style": str(style)})
+            {"type": "volume_negative_style", "ref": str(ref), "style": style})
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
@@ -1284,9 +1293,10 @@ class LiveSession:
     def set_volume_negative_opacity(self, ref: str, opacity: float) -> None:
         """Change a difference map's negative-contour opacity. Recorded and
         replayed to late clients. Thread-safe."""
-        self._volume_negative_opacity[str(ref)] = float(opacity)
+        opacity = _normalized_volume_opacity(opacity)
+        self._volume_negative_opacity[str(ref)] = opacity
         message = json.dumps({"type": "volume_negative_opacity", "ref": str(ref),
-                              "opacity": float(opacity)})
+                              "opacity": opacity})
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
@@ -1301,11 +1311,21 @@ class LiveSession:
         negated positive one.
 
         Recorded and replayed to late clients. Thread-safe."""
-        msg: dict = {"type": "volume_negative_iso", "ref": str(ref),
-                     "value": None if value is None else float(value)}
-        if kind != "relative":
-            msg["kind"] = str(kind)
+        kind = str(kind)
+        if kind not in ("relative", "absolute"):
+            raise ValueError("negative contour level kind must be 'relative' or "
+                             f"'absolute', got {kind!r}")
         if value is None:
+            level = None
+        else:
+            level = _normalized_finite(value, "negative contour level")
+            if kind == "relative" and level < 0.0:
+                raise ValueError("negative contour level magnitude must be "
+                                 f"non-negative, got {value!r}")
+        msg: dict = {"type": "volume_negative_iso", "ref": str(ref), "value": level}
+        if kind != "relative":
+            msg["kind"] = kind
+        if level is None:
             self._volume_negative_iso.pop(str(ref), None)
         else:
             self._volume_negative_iso[str(ref)] = msg
@@ -1320,8 +1340,9 @@ class LiveSession:
         Recorded and replayed to late clients. Thread-safe: may be called from
         any thread.
         """
-        self._volume_opacity[str(ref)] = float(opacity)
-        message = json.dumps({"type": "volume_opacity", "ref": str(ref), "opacity": float(opacity)})
+        opacity = _normalized_volume_opacity(opacity)
+        self._volume_opacity[str(ref)] = opacity
+        message = json.dumps({"type": "volume_opacity", "ref": str(ref), "opacity": opacity})
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
@@ -1332,8 +1353,9 @@ class LiveSession:
         ``style`` is ``'surface'`` or ``'mesh'`` (``'wireframe'`` is a legacy alias for
         ``'mesh'``). Thread-safe: may be called from any thread.
         """
-        self._volume_style[str(ref)] = str(style)
-        message = json.dumps({"type": "volume_style", "ref": str(ref), "style": str(style)})
+        style = _normalized_volume_style(style)
+        self._volume_style[str(ref)] = style
+        message = json.dumps({"type": "volume_style", "ref": str(ref), "style": style})
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
@@ -1350,11 +1372,17 @@ class LiveSession:
         level explicitly, because ``-absolute`` is not ``mean - n*sigma``.
         Thread-safe: may be called from any thread.
         """
-        msg: dict = {"type": "volume_iso", "ref": str(ref), "value": float(value)}
+        kind = str(kind)
+        if kind not in ("relative", "absolute"):
+            raise ValueError("contour level kind must be 'relative' or 'absolute', "
+                             f"got {kind!r}")
+        value = _normalized_finite(value, "contour level")
+        msg: dict = {"type": "volume_iso", "ref": str(ref), "value": value}
         if kind != "relative":
-            msg["kind"] = str(kind)
+            msg["kind"] = kind
         if negative_value is not None:
-            msg["negative_value"] = float(negative_value)
+            msg["negative_value"] = _normalized_finite(
+                negative_value, "negative contour level")
         self._volume_iso[str(ref)] = msg
         message = json.dumps(msg)
         loop = self._send_loop()
@@ -1653,6 +1681,36 @@ class LiveSession:
         the controls hear about it, so the slider keeps telling the truth.
         """
         self._volume_iso_handlers.append(handler)
+
+    def clear_volume_state(self, ref: str) -> None:
+        """Forget every replayed live command that names ``ref``.
+
+        A removed map must not survive as replay state on its control session: the next
+        client would otherwise spend seconds trying to apply commands to a ref the new
+        scene does not contain. This clears stored state and any queued command for it;
+        the caller composes the replacement scene separately.
+        """
+        ref = str(ref)
+        for state in (
+                self._volume_visibility, self._volume_negative_iso,
+                self._volume_negative_hidden, self._volume_iso,
+                self._volume_style, self._volume_color,
+                self._volume_opacity, self._volume_position,
+                self._volume_negative_color, self._volume_negative_opacity,
+                self._volume_negative_style):
+            state.pop(ref, None)
+        if self._volume_scroll_target == ref:
+            self._volume_scroll_target = None
+        self._clips.pop(ref, None)
+        kept = collections.deque(maxlen=self._outbox.maxlen)
+        for message in self._outbox:
+            try:
+                decoded = json.loads(message)
+            except (TypeError, ValueError):
+                decoded = None
+            if not isinstance(decoded, dict) or decoded.get("ref") != ref:
+                kept.append(message)
+        self._outbox = kept
 
     def on_localres_shown(self, handler: Callable[[], None]) -> None:
         """Register a callback for the viewport having *drawn* a localres coloring.
