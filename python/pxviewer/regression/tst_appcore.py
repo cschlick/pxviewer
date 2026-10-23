@@ -1243,6 +1243,145 @@ def exercise_stopped_session_fails_loudly():
         app.stop()
 
 
+def exercise_export_and_edit_paths_validate_before_io():
+    """A path API cannot turn ``None`` or ``3`` into a filename, and it must
+    reject directories, missing parents and NULs before opening or changing
+    the model's edit state."""
+    import tempfile
+    from pathlib import Path
+
+    import numpy as np
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(data_path("zn_site.pdb")))
+        mid = app._models[0]["id"]
+        atoms = app._models[0]["session"].model.get_hierarchy().atoms()
+        zn = next(i for i, a in enumerate(atoms) if a.element.strip() == "ZN")
+        zz = np.asarray(atoms[zn].xyz)
+        donor = min(
+            (i for i, a in enumerate(atoms)
+             if a.element.strip() in ("N", "O", "S") and i != zn),
+            key=lambda i: float(np.linalg.norm(np.asarray(atoms[i].xyz) - zz)))
+        edit = app.add_edit_from_selection(mid, "bond", atoms=[zn, donor])
+        assert edit["kind"] == "bond"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            edits_path = root / "edits.phil"
+            app.save_edits(mid, edits_path)
+            assert edits_path.is_file() and edits_path.stat().st_size > 0
+            model_path = root / "model.pdb"
+            app.write_object("model", mid, model_path)
+            assert model_path.is_file() and model_path.stat().st_size > 0
+
+            app.clear_edits(mid)
+            assert app.load_edits(mid, edits_path) > 0
+
+            bad_paths = [
+                None, 3, "", str(root), str(root / "missing" / "x.phil"),
+                str(root / "has\0nul.phil"), object(),
+            ]
+            before = app._model_entry(mid).get("edits")
+            for path in bad_paths:
+                with raises(ValueError):
+                    app.save_edits(mid, path)
+                with raises(ValueError):
+                    app.load_edits(mid, path)
+                with raises(ValueError):
+                    app.write_object("model", mid, path)
+                with raises(ValueError):
+                    app.save_screenshot(path)
+            assert app._model_entry(mid).get("edits") == before
+            assert app.job_state()["busy"] == []
+    finally:
+        app.stop()
+
+
+def exercise_pairing_and_volume_controls_validate_before_mutation():
+    """Registry and volume controls are transactional too: a malformed group id,
+    truthy boolean, half-box, bad sphere radius or downsample factor cannot
+    become stored state."""
+    import numpy as np
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+    from pxviewer.volume_io import VolumeData
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        mid = app._models[0]["id"]
+        vid = app._add_volume(
+            VolumeData.from_numpy(np.ones((8, 8, 8), dtype=np.float32)), "map")
+
+        for call in (
+            lambda: app.group_mmm({}),
+            lambda: app.group_mmm(True),
+            lambda: app.remove_group(None),
+            lambda: app.remove_group({}),
+            lambda: app.remove_group("group-99"),
+            lambda: app.pair_model_with_map(mid, vid, detect_shift="yes"),
+            lambda: app.align_paired_model_with_map(mid, vid, detect_shift="yes"),
+        ):
+            with raises((TypeError, ValueError)):
+                call()
+
+        entry = app._volume_entry(vid)
+        before = (dict(entry), app._volume_scroll_target,
+                  len(app._volumes), app.job_state())
+        for call in (
+            lambda: app.set_volume_box(vid, [0, 0, 0], None),
+            lambda: app.set_volume_box(vid, None, 2.0),
+            lambda: app.set_volume_box(vid, [0, 0, float("nan")], 2.0),
+            lambda: app.set_volume_box(vid, [0, 0, 0], True),
+            lambda: app.set_volume_downsample(vid, 0),
+            lambda: app.set_volume_downsample(vid, True),
+            lambda: app.set_volume_downsample(vid, 1.5),
+            lambda: app.set_volume_downsample(vid, 1, _source="bogus"),
+            lambda: app.set_volume_mask(vid, True),
+            lambda: app.set_volume_mask(vid, float("nan")),
+            lambda: app.set_volume_sphere(vid, "point", radius=True),
+            lambda: app.set_volume_sphere(vid, "point", center=[0, 0, "0"]),
+            lambda: app.add_map_file(None),
+            lambda: app.add_map_file(3),
+            lambda: app.add_map_file(""),
+            lambda: app.compute_resolution_map(
+                vid, "missing-half-1.map", "missing-half-2.map"),
+            lambda: app.compute_resolution_map(
+                vid, data_path("zn_site.pdb"), data_path("zn_site.pdb"),
+                color="no"),
+            lambda: app.fetch_and_compute_resolution(color="no"),
+            lambda: app.fetch_and_compute_resolution(reuse_existing="yes"),
+            lambda: app.fetch_and_compute_resolution(with_model="yes"),
+            lambda: app.fetch_and_compute_resolution(pdb_id=3),
+            lambda: app.fetch_and_compute_resolution(emdb_number=True),
+            lambda: app.fetch_and_compute_resolution(),
+            lambda: app.fetch_and_compute_resolution(
+                emdb_number="1234", work_dir=data_path("zn_site.pdb")),
+            lambda: app.load_volume_demo(None),
+            lambda: app.load_volume_demo("nonsense"),
+            lambda: app.load_map_model_demo(d_min=0),
+            lambda: app.load_map_model_demo(d_min="3"),
+            lambda: app.load_xray_demo(d_min=float("nan")),
+        ):
+            with raises(ValueError):
+                call()
+        after = dict(entry)
+        assert after == before[0]
+        assert app._volume_scroll_target == before[1]
+        assert len(app._volumes) == before[2]
+        assert app.job_state() == before[3]
+    finally:
+        app.stop()
+
+
 def exercise_picks_on_a_hidden_model_are_refused():
     """A pick on an invisible model is impossible — the page only reports
     clicks on drawn atoms. Before n01, select_picked_atom on a hidden mid

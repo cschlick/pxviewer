@@ -158,6 +158,40 @@ _MODEL_VALUE_COLORS = {
 }
 
 
+def _normalized_filesystem_path(path: Any, label: str) -> Path:
+    """A caller-supplied path, validated before ``open`` turns it into a string."""
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a filesystem path, got {path!r}") from exc
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a text filesystem path, got {path!r}")
+    if not raw:
+        raise ValueError(f"{label} must not be empty")
+    if "\0" in raw:
+        raise ValueError(f"{label} contains an embedded NUL byte")
+    return Path(raw).expanduser()
+
+
+def _normalized_input_path(path: Any, label: str) -> Path:
+    """A file that must already exist before any parse or mutation starts."""
+    target = _normalized_filesystem_path(path, label)
+    if not target.is_file():
+        raise ValueError(f"{label} is not an existing file: {target}")
+    return target
+
+
+def _normalized_output_path(path: Any, label: str) -> Path:
+    """A file that can be opened for writing without a late ``open`` surprise."""
+    target = _normalized_filesystem_path(path, label)
+    if not target.name:
+        raise ValueError(f"{label} needs a file name")
+    if target.is_dir():
+        raise ValueError(f"{label} is a directory: {target}")
+    if not target.parent.is_dir():
+        raise ValueError(f"{label} directory does not exist: {target.parent}")
+    return target
+
 
 class _NullViewport:
     """Stand-in for the Mol* page host when no browser/view is attached."""
@@ -1091,7 +1125,11 @@ class AppCore:
 
     def group_mmm(self, gid: Optional[str]) -> Any:
         """The ``map_model_manager`` a group came from, or None if it did not come from one."""
-        group = self._groups.get(gid) if gid else None
+        if gid is None:
+            return None
+        if not isinstance(gid, str) or not gid:
+            raise ValueError(f"group id must be a non-empty string or None, got {gid!r}")
+        group = self._groups.get(gid)
         return group["mmm"] if group else None
 
 
@@ -1227,6 +1265,7 @@ class AppCore:
         offset — the Cartesian move that seats a model in its density is
         ``detect_shift=True`` here or :meth:`align_paired_model_with_map` after.
         """
+        detect_shift = self._boolean(detect_shift, "pairing shift detection")
         from iotbx.map_model_manager import map_model_manager
 
         mentry = self._model_entry(mid)
@@ -1314,6 +1353,7 @@ class AppCore:
         once as the initial hypothesis; subsequent runs start from the current conformation
         and search only for a residual, so pressing Align twice cannot blindly accumulate it.
         """
+        detect_shift = self._boolean(detect_shift, "alignment shift detection")
         mentry = self._model_entry(mid)
         ventry = self._volume_entry(vid)
         if mentry is None or ventry is None:
@@ -4487,7 +4527,7 @@ class AppCore:
         ``.map``/``.ccp4``/``.mrc`` for a CCP4 map. Anything else is refused
         rather than writing one format under another's name (figfuzz k07).
         """
-        p = str(path)
+        p = str(_normalized_output_path(path, "output path"))
         if kind == "model":
             entry = self._model_entry(ident, missing_ok=True)
             model = entry["session"].model if entry else None
@@ -4617,8 +4657,8 @@ class AppCore:
         cif = entry.get("restraints_cif") if entry else None
         if not cif:
             raise ValueError("this object has no restraints to save")
-        with open(str(path), "w") as fh:
-            fh.write(cif)
+        target = _normalized_output_path(path, "restraints output path")
+        target.write_text(cif)
 
 
     def export_ligand(self, mid: str, coord_path: str) -> tuple:
@@ -4630,7 +4670,7 @@ class AppCore:
         entry = self._model_entry(mid)
         if not (entry and entry.get("restraints_cif")):
             raise ValueError("this object has no restraints to export")
-        p = Path(coord_path)
+        p = _normalized_output_path(coord_path, "ligand coordinate output path")
         restraints_path = str(p.with_name(p.stem + "_restraints.cif"))
         self.write_object("model", mid, str(coord_path))  # fitted coordinates
         self.save_restraints_cif(mid, restraints_path)     # restraints dictionary
@@ -4789,7 +4829,8 @@ class AppCore:
 
         entry = self._model_entry(mid)
         model = entry["session"].model
-        with open(str(path)) as fh:
+        source = _normalized_input_path(path, "edits path")
+        with open(source) as fh:
             incoming = edits_mod.edits_from_phil(fh.read(), model)
         if not edits_mod.count(incoming):
             raise ValueError("no restraint edits found in that file")
@@ -4807,8 +4848,9 @@ class AppCore:
         scope = entry.get("edits")
         if scope is None or not edits_mod.count(scope):
             raise ValueError("this object has no edits to save")
-        with open(str(path), "w") as fh:
-            fh.write(edits_mod.edits_as_phil(scope, entry["session"].model))
+        target = _normalized_output_path(path, "edits output path")
+        target.write_text(
+            edits_mod.edits_as_phil(scope, entry["session"].model))
 
 
     def _volume_command(self, vid: str, key: str, value, send) -> None:
@@ -5140,22 +5182,7 @@ class AppCore:
         on a round trip and runs on a background thread. Any connected session can take
         it — the scene is the page's, not one model's.
         """
-        try:
-            raw_path = os.fspath(path)
-            if not isinstance(raw_path, str):
-                raise TypeError
-            if "\0" in raw_path:
-                raise ValueError
-            target = Path(raw_path)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"screenshot path must be a filesystem path, got {path!r}") from exc
-        if not target.name:
-            raise ValueError("screenshot path needs a file name")
-        if target.exists() and target.is_dir():
-            raise ValueError(f"screenshot path is a directory: {target}")
-        if not target.parent.is_dir():
-            raise ValueError(f"screenshot directory does not exist: {target.parent}")
+        target = _normalized_output_path(path, "screenshot path")
         session = self._control_session()
         if session is None:
             raise ValueError("nothing is loaded to photograph")
@@ -5954,7 +5981,7 @@ class AppCore:
         entry = self._volume_entry(vid)
         if entry is None:
             return
-        radius = None if radius is None else float(radius)
+        radius = self._check_sphere_radius(radius)
         if radius is not None:
             mmm = self.group_mmm(entry.get("group"))
             if mmm is None or mmm.model() is None:
@@ -6126,7 +6153,8 @@ class AppCore:
         which may point at a full map that is not loaded yet."""
         from .volume_io import VolumeData
 
-        return self._add_volume(VolumeData.from_map_file(str(path)), Path(path).name)
+        source = _normalized_input_path(path, "map path")
+        return self._add_volume(VolumeData.from_map_file(str(source)), source.name)
 
 
     def compute_resolution_map(self, full_vid: str, half1_path, half2_path,
@@ -6141,10 +6169,9 @@ class AppCore:
         full = self._volume_entry(full_vid)
         if full is None:
             raise ValueError("pick a map to color")
-        half1_path, half2_path = str(half1_path), str(half2_path)
-        for p in (half1_path, half2_path):
-            if not Path(p).is_file():
-                raise ValueError(f"half-map not found: {p}")
+        color = self._boolean(color, "resolution coloring")
+        half1_path = str(_normalized_input_path(half1_path, "first half-map"))
+        half2_path = str(_normalized_input_path(half2_path, "second half-map"))
 
         def work():
             from .volume_io import VolumeData, local_resolution_from_half_maps
@@ -6262,7 +6289,24 @@ class AppCore:
         """
         from . import fetch as fetchmod
 
-        target = Path(work_dir) if work_dir else self._work_dir
+        color = self._boolean(color, "resolution coloring")
+        reuse_existing = self._boolean(reuse_existing, "resolution cache reuse")
+        with_model = self._boolean(with_model, "resolution model fetch")
+        if pdb_id is not None:
+            if not isinstance(pdb_id, str) or not pdb_id.strip():
+                raise ValueError(f"pdb_id must be a PDB accession, got {pdb_id!r}")
+            pdb_id = pdb_id.strip().lower()
+        if emdb_number is not None:
+            if isinstance(emdb_number, bool):
+                raise ValueError(
+                    f"emdb_number must be an EMDB accession, got {emdb_number!r}")
+            emdb_number = str(emdb_number).strip()
+            if not emdb_number:
+                raise ValueError("emdb_number must be an EMDB accession")
+        if not (pdb_id or emdb_number):
+            raise ValueError("a PDB id or EMDB number is needed for local resolution")
+        target = (self._normalized_work_dir(work_dir, "resolution work directory")
+                  if work_dir is not None else self._work_dir)
 
         def work():
             from .volume_io import VolumeData, local_resolution_from_half_maps
@@ -6542,13 +6586,17 @@ class AppCore:
         entry = self._volume_entry(vid)
         if entry is None:
             return
-        if center is None or radius is None:
+        if center is None and radius is None:
             if not entry.pop("box", None):
                 return
             entry.pop("box_url", None)
+        elif center is None or radius is None:
+            raise ValueError(
+                "volume box needs both a center and a radius, or neither to clear")
         else:
-            entry["box"] = {"center": [float(c) for c in center],
-                            "radius": float(radius)}
+            center = self._check_sphere_center(center)
+            radius = self._check_sphere_radius(radius)
+            entry["box"] = {"center": center, "radius": radius}
             self._write_boxed_display_map(entry)
             if entry.get("box") is None:
                 return   # unwritable box already reported
@@ -6590,7 +6638,12 @@ class AppCore:
         entry = self._volume_entry(vid)
         if entry is None:
             return
-        factor = max(1, int(factor))
+        factor = self._integer(factor, "volume downsample factor")
+        if factor < 1:
+            raise ValueError(
+                f"volume downsample factor must be an integer >= 1, got {factor!r}")
+        if _source not in ("user", "auto"):
+            raise ValueError(f"downsample source must be 'user' or 'auto', got {_source!r}")
         entry["localres_downsample"] = factor
         entry["downsample_source"] = _source
         session = self._control_session()
@@ -6889,6 +6942,8 @@ class AppCore:
         the way through (see :meth:`_prune_group`), which clears the survivors' group and
         would leave anything enumerated afterwards unowned and un-removed.
         """
+        if not isinstance(gid, str) or not gid or gid not in self._groups:
+            raise ValueError(f"no such group: {gid!r}")
         models = [m["id"] for m in self._models if m["group"] == gid]
         volumes = [v["id"] for v in self._volumes if v["group"] == gid]
         reflections = [r["id"] for r in self._reflections if r["group"] == gid]
@@ -7683,11 +7738,16 @@ class AppCore:
 
     def load_volume_demo(self, name: str) -> None:
         """Generate a demo map (through cctbx) and add it as a volume."""
+        from .volume_demos import VOLUME_DEMOS, make_demo_grids
+        from .volume_io import VolumeData
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"volume demo name must be a non-empty string, got {name!r}")
+        if name not in VOLUME_DEMOS:
+            raise ValueError(
+                f"unknown volume demo {name!r}; available: {', '.join(VOLUME_DEMOS)}")
         self.stop_demo()
         self._reset_interactions()
-
-        from .volume_demos import make_demo_grids
-        from .volume_io import VolumeData
 
         grids = make_demo_grids(name, shape=(32, 32, 32))
         if len(grids) == 1:
@@ -7706,6 +7766,10 @@ class AppCore:
         model itself, noise-free, near-perfect CC everywhere), and 1UBQ is an X-ray
         structure. Tutorials fetch real deposited pairs (fetch_map_model_pair).
         """
+        d_min = _normalized_finite(d_min, "demo resolution limit")
+        if d_min <= 0:
+            raise ValueError(
+                f"demo resolution limit must be positive, got {d_min!r}")
         self.stop_demo()
         self._reset_interactions()
 
@@ -7747,6 +7811,10 @@ class AppCore:
         sigma scale — see _synthetic_demo_mtz). Model and reflections load unpaired:
         pairing them with "Make maps" is the demo.
         """
+        d_min = _normalized_finite(d_min, "demo resolution limit")
+        if d_min <= 0:
+            raise ValueError(
+                f"demo resolution limit must be positive, got {d_min!r}")
         self.stop_demo()
         self._reset_interactions()
 

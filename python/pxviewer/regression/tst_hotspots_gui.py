@@ -44,6 +44,12 @@ def _wait_for(signal_box, seconds=300):
     assert signal_box, "hotspots never landed"
 
 
+def _severity_payload(value=0.6):
+    """The smallest valid wire cloud: one encoded voxel in the declared header."""
+    return hotspots.encode_severity_box(
+        np.array([[[value]]], dtype=np.float64), 1.0, (0, 0, 0))
+
+
 def _app_with_model():
     from pxviewer.desktop import DesktopApp
     from pxviewer.live import LiveSession
@@ -63,10 +69,11 @@ def exercise_streaming_a_cloud_sets_the_replay_payload():
     from pxviewer.live import LiveSession, _TAG_HOTSPOT_VOLUME
 
     session = LiveSession.from_model_file(MODEL)
+    payload = _severity_payload()
     assert session._last_hotspot_volume is None
-    session.show_hotspot_volume(b"\x00\x01\x02\x03")
+    session.show_hotspot_volume(payload)
     assert session._last_hotspot_volume[:4] == _TAG_HOTSPOT_VOLUME.to_bytes(4, "little")
-    assert session._last_hotspot_volume[4:] == b"\x00\x01\x02\x03"
+    assert session._last_hotspot_volume[4:] == payload
     session.clear_hotspot_volume()
     assert session._last_hotspot_volume is None
 
@@ -77,11 +84,11 @@ def exercise_the_opacity_knee_is_remembered_for_late_viewers():
     from pxviewer.live import LiveSession
 
     session = LiveSession.from_model_file(MODEL)
-    session.show_hotspot_volume(b"\x00")
+    session.show_hotspot_volume(_severity_payload())
     assert session._hotspot_knee is None          # a fresh cloud is at its default knee
     session.set_hotspot_opacity(0.6)
     assert approx_equal(session._hotspot_knee, 0.6)
-    session.show_hotspot_volume(b"\x01")          # a new cloud resets it
+    session.show_hotspot_volume(_severity_payload(0.8))   # a new cloud resets it
     assert session._hotspot_knee is None
     session.set_hotspot_opacity(0.4)
     session.clear_hotspot_volume()                # clearing drops it

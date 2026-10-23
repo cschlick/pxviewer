@@ -192,10 +192,19 @@ def exercise_invalid_probe_dots_and_channels_are_rejected():
     """A malformed dot is binary garbage the page cannot name; a new channel would be
     an overlay nothing knows how to clear."""
     with session() as live:
-        with raises(ValueError):
-            live.show_probe_dots([((float("nan"), 0, 0), (0, 0, 0), (0, 255, 0))])
-        with raises(ValueError):
-            live.show_probe_dots([((0, 0, 0), (0, 0, 0), (300, 0, 0))])
+        for dots in (
+            None,
+            "dots",
+            [{"loc": (0, 0, 0)}],
+            [((float("nan"), 0, 0), (0, 0, 0), (0, 255, 0))],
+            [(("0", 0, 0), (0, 0, 0), (0, 255, 0))],
+            [((0, 0, 0), "123", (0, 255, 0))],
+            [((0, 0, 0), (0, 0, 0), (True, 0, 0))],
+            [((0, 0, 0), (0, 0, 0), (0.5, 0, 0))],
+            [((0, 0, 0), (0, 0, 0), (300, 0, 0))],
+        ):
+            with raises(ValueError):
+                live.show_probe_dots(dots)
         for channel in (7, "1", 0.9, True):
             with raises(ValueError):
                 live.show_probe_dots(

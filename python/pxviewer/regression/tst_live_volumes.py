@@ -30,7 +30,57 @@ from pxviewer.regression.live_harness import (       # noqa: E402
     client, eventually, next_binary, next_text, run_client, session, url_for)
 
 
+def _localres_payload(iso=1.5, lo=4.0, hi=14.0):
+    """The smallest well-formed localres wire payload: a header plus two 1-voxel grids."""
+    import struct
+
+    grid = struct.pack("<iii", 1, 1, 1)
+    grid += struct.pack("<fff", 0.0, 0.0, 0.0)
+    grid += struct.pack("<fff", 1.0, 0.0, 0.0)
+    grid += struct.pack("<fff", 0.0, 1.0, 0.0)
+    grid += struct.pack("<fff", 0.0, 0.0, 1.0)
+    grid += struct.pack("<f", 1.0)
+    return struct.pack("<fffI", iso, lo, hi, 0) + grid + grid
+
+
 # -- appearance commands ------------------------------------------------------
+
+
+def exercise_binary_payloads_are_validated_before_replay():
+    """Hotspot and local-resolution grids are opaque to the caller but not to
+    the wire: malformed headers, truncated grids and trailing bytes must fail
+    before either becomes replay state."""
+    import struct
+
+    import numpy as np
+    from pxviewer import hotspots
+
+    hotspot = hotspots.encode_severity_box(
+        np.array([[[0.6]]], dtype=np.float64), 1.0, (0, 0, 0))
+    localres = _localres_payload()
+    bad_hotspot = bytearray(hotspot)
+    struct.pack_into("<f", bad_hotspot, 0, float("nan"))
+
+    with session() as live:
+        for payload in (
+            None, "cloud", b"", hotspot[:12], bytes(bad_hotspot),
+            hotspot + b"x",
+        ):
+            with raises(ValueError):
+                live.show_hotspot_volume(payload)
+        for payload in (
+            None, "grid", b"", localres[:20], _localres_payload(lo=14.0, hi=4.0),
+            localres[:-1], localres + b"x",
+        ):
+            with raises(ValueError):
+                live.show_localres_grid(payload)
+        assert live._last_hotspot_volume is None
+        assert live._last_localres is None
+
+        live.show_hotspot_volume(hotspot)
+        live.show_localres_grid(localres)
+        assert live._last_hotspot_volume[4:] == hotspot
+        assert live._last_localres[4:] == localres
 
 
 def exercise_volume_appearance_commands_reach_the_client():
@@ -360,8 +410,7 @@ def exercise_a_level_change_is_one_float_not_a_regrid():
     import struct
 
     with session() as live:
-        # A payload shaped like encode_localres output: f32 iso, f32 lo, f32 hi, "grids".
-        payload = struct.pack("<fff", 1.5, 4.0, 14.0) + b"GRIDDATA" * 4
+        payload = _localres_payload()
         live.show_localres_grid(payload)
         live.set_localres_iso(0.62)
 
@@ -372,7 +421,7 @@ def exercise_a_level_change_is_one_float_not_a_regrid():
                 iso, lo, hi = struct.unpack_from("<fff", message, 4)
                 assert abs(iso - 0.62) < 1e-6, "replay still carries the stale level: %r" % iso
                 assert (lo, hi) == (4.0, 14.0), "patching the level disturbed its neighbors"
-                assert message[16:] == b"GRIDDATA" * 4, "patching the level disturbed the grids"
+                assert message[20:] == payload[16:], "patching the level disturbed the grids"
 
                 # ...and a live change reaches a connected client as one small message.
                 # (The pre-connect 0.62 flushes from the outbox first — narrow on 0.7.)
@@ -388,7 +437,8 @@ def exercise_a_domain_change_patches_the_replay_and_broadcasts():
     import struct
 
     with session() as live:
-        live.show_localres_grid(struct.pack("<fff", 1.5, 4.0, 14.0) + b"G" * 8)
+        payload = _localres_payload()
+        live.show_localres_grid(payload)
         live.set_localres_domain(4.2, 7.0)
 
         async def scenario():
@@ -397,7 +447,7 @@ def exercise_a_domain_change_patches_the_replay_and_broadcasts():
                 iso, lo, hi = struct.unpack_from("<fff", message, 4)
                 assert abs(iso - 1.5) < 1e-6, "the domain patch disturbed the level"
                 assert (round(lo, 2), round(hi, 2)) == (4.2, 7.0), (lo, hi)
-                assert message[16:] == b"G" * 8, "the domain patch disturbed the grids"
+                assert message[20:] == payload[16:], "the domain patch disturbed the grids"
 
                 # The pre-connect domain command rides the outbox flush — the
                 # reconnect gap queues rather than drops. Narrow on the new
@@ -418,10 +468,9 @@ def exercise_the_downsample_factor_arrives_before_the_grids():
     and correct itself a beat later. So the replay sends the factor ahead of the payload,
     and the client stores it even before any grids exist.
     """
-    import struct
-
     with session() as live:
-        live.show_localres_grid(struct.pack("<fff", 1.5, 4.0, 14.0) + b"G" * 8)
+        payload = _localres_payload()
+        live.show_localres_grid(payload)
         live.set_localres_downsample(4)
 
         async def scenario():
@@ -430,7 +479,7 @@ def exercise_the_downsample_factor_arrives_before_the_grids():
                 assert first == {"type": "localres", "action": "downsample", "value": 4}, (
                     "the factor did not precede the payload: %r" % (first,))
                 message = await next_binary(ws, tag=7)   # the payload follows
-                assert message[16:] == b"G" * 8
+                assert message[20:] == payload[16:]
 
                 live.set_localres_downsample(2)          # a live change broadcasts too
                 # Narrow on the new value: the pre-connect downsample(4) also

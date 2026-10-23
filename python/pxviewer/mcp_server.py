@@ -39,11 +39,11 @@ one built by ``app.select_by_expression`` / ``select_picked_atom`` /
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import sys
 import threading
 import time
-from pathlib import Path
 
 _app = None          # AppCore (desktop or headless), main thread
 
@@ -155,6 +155,19 @@ def _session():
     if session is None:
         raise RuntimeError("viewport not connected yet — try again in a moment")
     return session
+
+
+def _normalized_timeout(timeout, label: str = "timeout") -> float:
+    """A positive finite deadline, checked before any app/kernel work starts."""
+    if isinstance(timeout, (bool, str, bytes)):
+        raise ValueError(f"{label} must be a positive finite number, got {timeout!r}")
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a positive finite number, got {timeout!r}") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"{label} must be a positive finite number, got {timeout!r}")
+    return timeout
 
 
 def _wait_ready(timeout: float = 60.0) -> None:
@@ -449,7 +462,7 @@ def _make_server():
         + SELECTION_LANGUAGE + "\n\n" + CCTBX_IDIOMS))
 
     @mcp.tool()
-    async def python(code: str, timeout: float = 120.0) -> dict:
+    async def python(code: object, timeout: object = 120.0) -> dict:
         """Execute ``code`` in the app's own IPython kernel — the same
         namespace the Console tab shows. The objects are the API:
 
@@ -477,17 +490,15 @@ def _make_server():
         evalue/traceback, or a Timeout entry if ``timeout`` expired (the
         kernel keeps running the code — call again with a longer timeout).
         """
+        if not isinstance(code, str):
+            raise ValueError(f"code must be a string, got {code!r}")
+        timeout = _normalized_timeout(timeout)
         kernel = await _qt(_app.ensure_kernel)
         if kernel is None:
             raise RuntimeError(
                 "the 'console' extra (ipykernel) is not installed — "
                 "pip install 'pxviewer[console]'")
-        if not float(timeout) > 0:
-            raise ValueError(
-                f"timeout must be positive, got {timeout} — a deadline that "
-                "already elapsed would report a 'still busy' kernel it "
-                "never waited on")
-        return await asyncio.to_thread(kernel.execute, code, float(timeout))
+        return await asyncio.to_thread(kernel.execute, code, timeout)
 
     @mcp.tool()
     async def status() -> dict:
@@ -599,19 +610,21 @@ def _make_server():
         return {"reloaded": True, "ready": True}
 
     @mcp.tool()
-    async def save_screenshot(path: str) -> dict:
+    async def save_screenshot(path: object) -> dict:
         """Write the current viewport frame to a PNG file. Returns only after
         the bytes are on disk: the page's screenshot answer is queued behind
         its scene work, so the image shows the state the earlier calls
         requested — never a pre-update frame, and 'saved' is never claimed
         for a write that did not happen."""
+        from .appcore import _normalized_output_path
+
+        out = _normalized_output_path(path, "screenshot path")
         session = _session()
         png = _shot_frame(session, timeout=60)
         if not png:
             raise RuntimeError(
                 "the viewport did not answer — check ping() for a stuck "
                 "apply chain, or reload_viewport()")
-        out = Path(path).expanduser()
         out.write_bytes(png)
         result = {"saved": str(out), "bytes": out.stat().st_size}
         try:

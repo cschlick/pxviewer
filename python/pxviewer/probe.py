@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import math
+import operator
 import struct
+from collections.abc import Mapping
 from typing import Any, List, Tuple
 
 # MolProbity gap -> RGB (mirrors probe2._color_for_gap); H-bonds get green-tint.
@@ -143,22 +145,68 @@ def probe_dots_split(model: Any, *, data_manager: Any = None):
 
 def encode_dots(dots) -> bytes:
     """Pack dots for the wire: ``[u32 n][per dot: f32 loc xyz, f32 spike xyz, u32 rgb]``."""
+    if isinstance(dots, (str, bytes, Mapping)):
+        raise ValueError("probe dots must be a sequence of (loc, spike, rgb)")
+    try:
+        dots = list(dots)
+    except TypeError as exc:
+        raise ValueError("probe dots must be a sequence of (loc, spike, rgb)") from exc
+
+    def vec(value: Any, label: str) -> list:
+        if isinstance(value, (str, bytes, Mapping)):
+            raise ValueError(f"{label} must be a 3-vector, got {value!r}")
+        try:
+            out = list(value)
+        except TypeError as exc:
+            raise ValueError(f"{label} must be a 3-vector, got {value!r}") from exc
+        if len(out) != 3:
+            raise ValueError(f"{label} must be a 3-vector, got {value!r}")
+        numbers = []
+        for coordinate in out:
+            if isinstance(coordinate, (bool, str, bytes)):
+                raise ValueError(f"{label} must be numeric, got {value!r}")
+            try:
+                coordinate = float(coordinate)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{label} must be numeric, got {value!r}") from exc
+            if not math.isfinite(coordinate):
+                raise ValueError(f"{label} must be finite, got {value!r}")
+            numbers.append(coordinate)
+        return numbers
+
+    def rgb_vec(value: Any, label: str) -> list:
+        if isinstance(value, (str, bytes, Mapping)):
+            raise ValueError(f"{label} must be an RGB triple, got {value!r}")
+        try:
+            raw = list(value)
+        except TypeError as exc:
+            raise ValueError(f"{label} must be an RGB triple, got {value!r}") from exc
+        if len(raw) != 3:
+            raise ValueError(f"{label} must be an RGB triple, got {value!r}")
+        channels = []
+        for channel in raw:
+            if isinstance(channel, bool):
+                raise ValueError(f"{label} must contain integer channels, got {value!r}")
+            try:
+                channel = operator.index(channel)
+            except TypeError as exc:
+                raise ValueError(
+                    f"{label} must contain integer channels, got {value!r}") from exc
+            if not 0 <= channel <= 255:
+                raise ValueError(f"{label} has an out-of-range channel: {value!r}")
+            channels.append(channel)
+        return channels
+
     parts = [struct.pack("<I", len(dots))]
     for i, dot in enumerate(dots):
         try:
             loc, spike, rgb = dot
-            numbers = [float(c) for c in tuple(loc) + tuple(spike)]
-            channels = [int(c) for c in rgb]
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 f"probe dot {i} must be (loc xyz, spike xyz, rgb), got {dot!r}") from exc
-        if len(numbers) != 6 or len(channels) != 3:
-            raise ValueError(
-                f"probe dot {i} must be (loc xyz, spike xyz, rgb), got {dot!r}")
-        if not all(math.isfinite(v) for v in numbers):
-            raise ValueError(f"probe dot {i} has a non-finite coordinate: {dot!r}")
-        if not all(0 <= c <= 255 for c in channels):
-            raise ValueError(f"probe dot {i} has an out-of-range RGB channel: {dot!r}")
+        numbers = vec(loc, f"probe dot {i} location") + vec(
+            spike, f"probe dot {i} spike")
+        channels = rgb_vec(rgb, f"probe dot {i} color")
         lx, ly, lz, sx, sy, sz = numbers
         r, g, b = channels
         packed_rgb = (r << 16) | (g << 8) | b

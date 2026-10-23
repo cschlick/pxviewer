@@ -159,8 +159,19 @@ def exercise_nonfinite_view_controls_do_not_reach_replay_state():
             live.set_clip(0.8, 0.2)
         with raises(ValueError):
             live.set_clip(0.0, 1.0, radius=float("nan"))
-        with raises(ValueError):
-            live.set_markers([{"id": "m", "position": [0, 0, float("nan")]}], 1.0)
+        for markers in (
+            None,
+            "m",
+            [{"id": "m"}],
+            [{"id": None, "position": [0, 0, 0]}],
+            [{"id": 1, "position": [0, 0, 0]}],
+            [{"id": "m", "position": "123"}],
+            [{"id": "m", "position": [0, 0, float("nan")]}],
+            [{"id": "m", "position": [0, 0, 0]},
+             {"id": "m", "position": [1, 0, 0]}],
+        ):
+            with raises(ValueError):
+                live.set_markers(markers, 1.0)
         with raises(ValueError):
             live.set_volume_position("volume-9", [0, 0, float("nan")])
         with raises(ValueError):
@@ -202,6 +213,66 @@ def exercise_nonfinite_view_controls_do_not_reach_replay_state():
         assert live._clips == clips
         assert live._volume_position == positions
         assert live._last_localres is localres
+
+
+def exercise_coordinate_frames_reject_nonnumeric_values_before_replay():
+    """A frame is replayed verbatim to every future client, so bool/string/NaN
+    coordinates must fail before ``_last_frame`` or the current conformation moves."""
+    with session() as live:
+        original = live._data.coords.copy()
+        before = (live._frame_index, live._last_frame)
+        for coords in (
+            [[[True, 0, 0]] * live._n_atoms],
+            [[["0", 0, 0]] * live._n_atoms],
+            [[[float("nan"), 0, 0]] * live._n_atoms],
+            [[[complex(1, 2), 0, 0]] * live._n_atoms],
+            "not a coordinate frame",
+        ):
+            with raises(ValueError):
+                live.push(coords)
+        assert (live._frame_index, live._last_frame) == before
+        assert np.array_equal(live._data.coords, original)
+
+
+def exercise_handler_registration_and_start_validate_their_arguments():
+    """A bad callback or endpoint must fail before joining a callback list or
+    leaving a half-started session behind."""
+    from pxviewer import LiveSession
+
+    live = LiveSession.from_sites([[0.0, 0.0, 0.0]])
+    try:
+        for register in (
+            live.on_pick, live.on_chain_stall, live.on_tug, live.on_marker,
+            live.on_marker_move, live.on_volume_iso, live.on_localres_shown,
+            live.on_selection, live.on_measurement,
+        ):
+            with raises(ValueError):
+                register("not callable")
+        for call in (
+            lambda: live.start(host=None, port=0),
+            lambda: live.start(host="", port=0),
+            lambda: live.start(host=" ", port=0),
+            lambda: live.start(port=None),
+            lambda: live.start(port=True),
+            lambda: live.start(port=1.5),
+            lambda: live.start(port="9753"),
+            lambda: live.start(port=-1),
+            lambda: live.start(port=65536),
+        ):
+            with raises(ValueError):
+                call()
+        assert live._thread is None and not live._ready.is_set()
+
+        live.start(port=0)
+        assert live.port != 0
+        with raises(RuntimeError):
+            live.start(port=0)
+        live.stop()
+        with raises(RuntimeError):
+            live.push([[0.0, 0.0, 0.0]])
+        live.stop()                       # idempotent teardown
+    finally:
+        live.stop()
 
 
 def exercise_malformed_marker_events_do_not_reach_handlers():

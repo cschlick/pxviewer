@@ -1217,6 +1217,67 @@ def corpus(data_dir, seed=0):
               "directory screenshot path must fail before starting a job; a "
               "valid PNG path must save bytes and report success honestly.",
               expect={"models": 1}),
+
+        _spec("t01-export-path-boundaries", "Export and edits paths",
+              f"Load {p('zn_site.pdb')}. Exercise write_object, "
+              "save_restraints_cif, export_ligand, load_edits and save_edits "
+              "with valid files and malformed output/input paths. Missing "
+              "parents, directories, unsupported suffixes, nonexistent "
+              "inputs, empty paths and non-path values must fail honestly "
+              "before opening a file or mutating edits; valid writes must "
+              "round-trip.",
+              expect={"models": 1}),
+
+        _spec("t02-live-payload-boundaries", "Live payload schemas",
+              f"Load {p('zn_site.pdb')}. Exercise session.push coordinate "
+              "frames and changed lists, show_probe_dots, show_map_box, "
+              "show_hotspot_volume, set_hotspot_anchors, show_localres_grid "
+              "and set_markers with valid and malformed payloads. Non-finite "
+              "coordinates, malformed grids, non-bytes payloads, bad marker "
+              "schemas and malformed anchors must fail before replay or wire "
+              "state changes; valid calls must still draw/replay.",
+              expect={"models": 1}),
+
+        _spec("t03-handler-lifecycle", "Callbacks and session lifecycle",
+              f"Load {p('3nir.pdb')}. Exercise every LiveSession on_* "
+              "registration plus wait_for_client/wait_for_selection and "
+              "start/stop semantics. Non-callable handlers, malformed "
+              "timeouts, invalid host/port values, double starts and sends "
+              "after stop must fail honestly; valid handlers still receive "
+              "well-formed client events and removal/stop does not fire "
+              "them again.",
+              expect={"models": 1}),
+
+        _spec("t04-pairing-registry", "Pairing and group registry",
+              f"Load {p('zn_site.pdb')} and staged pairmap.mrc. Exercise "
+              "pair_model_with_map, align_paired_model_with_map, group_mmm, "
+              "pairable, status, remove_group and stale ids. Malformed ids, "
+              "kind names, booleans, duplicate pairings and non-finite "
+              "alignment inputs must fail before registry/manager mutation; "
+              "valid pairing, unpairing and grouped removal must keep "
+              "status() truthful.",
+              stage=[{"path": "pairmap.mrc", "kind": "blob",
+                      "shape": (32, 32, 32), "seed": 17}],
+              expect={"models": 1, "volumes": 1}),
+
+        _spec("t05-reflection-map-boundaries", "Reflection and map calls",
+              f"Load {p('1ubq.pdb')} and its reflections if available. "
+              "Exercise make_maps, map_for_model, reflections_for_model, "
+              "volume appearance/readback, box/downsample/mask controls and "
+              "demo map calls. Unknown object ids, malformed paths, bad "
+              "limits/resolution values and stale pairings must fail before "
+              "jobs or scene mutation; valid map computation must pair "
+              "honestly and report its grids.",
+              expect={"models": 1}),
+
+        _spec("t06-mcp-tool-boundaries", "MCP tool argument boundaries",
+              f"Load {p('zn_site.pdb')}. Through the MCP tools, exercise "
+              "python(timeout=...), save_screenshot(path), ping, status and "
+              "reload_viewport. Non-string code, bool/string/zero/negative/"
+              "NaN timeouts, malformed screenshot paths and wrong argument "
+              "types must fail before kernel work, jobs, or filesystem "
+              "writes; valid calls must report honest scene state.",
+              expect={"models": 1}),
     ]
     return specs
 

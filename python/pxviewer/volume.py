@@ -93,6 +93,8 @@ def _normalized_volume_style(style) -> str:
 
 def _normalized_volume_opacity(value) -> float:
     """Return a drawable alpha value, or fail before state records a lie."""
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError(f"volume opacity must be a number in [0, 1], got {value!r}")
     try:
         opacity = float(value)
     except (TypeError, ValueError) as exc:
@@ -103,7 +105,9 @@ def _normalized_volume_opacity(value) -> float:
 
 
 def _normalized_finite(value, label: str) -> float:
-    """Return a finite float for a numeric wire field, or raise ValueError."""
+    """Return a finite float for a numeric field, or raise ValueError."""
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError(f"{label} must be finite, got {value!r}")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:

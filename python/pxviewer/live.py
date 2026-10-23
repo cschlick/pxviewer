@@ -397,6 +397,70 @@ def _normalized_request_timeout(timeout: Any, label: str) -> float:
     return timeout
 
 
+def _validated_callback(handler: Any, label: str) -> Callable:
+    """Event registration must fail before a bad callback reaches the list."""
+    if not callable(handler):
+        raise ValueError(f"{label} handler must be callable, got {handler!r}")
+    return handler
+
+
+def _affine_payload_end(payload: bytes, offset: int, label: str) -> int:
+    """Validate one encoded affine grid and return where its bytes end."""
+    if len(payload) < offset + 60:
+        raise ValueError(f"{label} is too short for an affine grid header")
+    nx, ny, nz = struct.unpack_from("<iii", payload, offset)
+    if nx <= 0 or ny <= 0 or nz <= 0:
+        raise ValueError(f"{label} has invalid grid dimensions {(nx, ny, nz)!r}")
+    geometry = struct.unpack_from("<12f", payload, offset + 12)
+    if not all(math.isfinite(v) for v in geometry):
+        raise ValueError(f"{label} has a non-finite affine geometry")
+    end = offset + 60 + (nx * ny * nz * 4)
+    if len(payload) < end:
+        raise ValueError(f"{label} is truncated for grid dimensions {(nx, ny, nz)!r}")
+    return end
+
+
+def _validated_hotspot_payload(payload: Any) -> bytes:
+    """The severity payload is an opaque wire object, not arbitrary bytes."""
+    if not isinstance(payload, bytes):
+        raise ValueError(f"hotspot volume payload must be bytes, got {payload!r}")
+    if len(payload) < 8:
+        raise ValueError("hotspot volume payload is too short")
+    cut, steps = struct.unpack_from("<ff", payload, 0)
+    if not all(math.isfinite(v) for v in (cut, steps)):
+        raise ValueError("hotspot volume payload has a non-finite header")
+    if not 0.0 <= cut <= 1.0 or steps <= 0:
+        raise ValueError("hotspot volume payload has an invalid header")
+    end = _affine_payload_end(payload, 8, "hotspot volume payload")
+    if end != len(payload):
+        raise ValueError("hotspot volume payload has trailing bytes")
+    return payload
+
+
+def _validated_localres_payload(payload: Any) -> bytes:
+    """The local-resolution payload is two complete affine grids plus a header."""
+    if not isinstance(payload, bytes):
+        raise ValueError(f"local-resolution payload must be bytes, got {payload!r}")
+    if len(payload) < 16:
+        raise ValueError("local-resolution payload is too short")
+    iso, lo, hi = struct.unpack_from("<fff", payload, 0)
+    if not all(math.isfinite(v) for v in (iso, lo, hi)):
+        raise ValueError("local-resolution payload has a non-finite header")
+    if not lo < hi:
+        raise ValueError("local-resolution payload has an invalid color domain")
+    ncolors = struct.unpack_from("<I", payload, 12)[0]
+    offset = 16 + ncolors * 4
+    if len(payload) < offset:
+        raise ValueError("local-resolution payload has a truncated palette")
+    offset = _affine_payload_end(
+        payload, offset, "local-resolution surface grid")
+    offset = _affine_payload_end(
+        payload, offset, "local-resolution color grid")
+    if offset != len(payload):
+        raise ValueError("local-resolution payload has trailing bytes")
+    return payload
+
+
 ATOM_IDENTITY_CONTRACT = """\
 pxviewer atom-identity contract
 -------------------------------
@@ -643,15 +707,42 @@ def _dihedral_deg(p0: np.ndarray, p1: np.ndarray, p2: np.ndarray, p3: np.ndarray
 
 def _coords_to_f32(coords: Any, n_atoms: int) -> np.ndarray:
     """Normalize an (N,3) coordinate input to a contiguous little-endian f32 array."""
-    arr = np.ascontiguousarray(np.asarray(coords, dtype="<f4"))
-    if arr.ndim == 2 and arr.shape == (n_atoms, 3):
-        return arr
+    try:
+        # dtype=object preserves source values that a numeric cast would hide
+        # (``np.asarray([True, 0])`` is an int64 array before validation sees it).
+        objects = np.asarray(coords, dtype=object)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            "coordinate frames must contain finite numeric values") from exc
+    for value in objects.reshape(-1):
+        if isinstance(value, (bool, np.bool_, str, bytes, complex,
+                              np.complexfloating)):
+            raise ValueError(
+                "coordinate frames must contain finite numeric values")
+    try:
+        raw = np.asarray(coords)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            "coordinate frames must contain finite numeric values") from exc
+    if raw.dtype == np.dtype(bool) or np.issubdtype(raw.dtype, np.str_) \
+            or np.issubdtype(raw.dtype, np.bytes_) \
+            or np.issubdtype(raw.dtype, np.complexfloating):
+        raise ValueError("coordinate frames must contain finite numeric values")
+    try:
+        arr = np.ascontiguousarray(raw.astype("<f4"))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            "coordinate frames must contain finite numeric values") from exc
     flat = arr.reshape(-1)
     if flat.size != n_atoms * 3:
         raise ValueError(
             f"frame has {flat.size} values but topology has {n_atoms} atoms "
             f"({n_atoms * 3} values expected); see ATOM_IDENTITY_CONTRACT"
         )
+    if not np.isfinite(flat).all():
+        raise ValueError("coordinate frames must contain finite values")
+    if arr.ndim == 2 and arr.shape == (n_atoms, 3):
+        return arr
     return flat.reshape(n_atoms, 3)
 
 
@@ -976,11 +1067,11 @@ class LiveSession:
 
     def on_pick(self, handler: Callable[[Optional[dict]], None]) -> None:
         """Register a callback invoked (on the server's loop thread) for each pick."""
-        self._pick_handlers.append(handler)
+        self._pick_handlers.append(_validated_callback(handler, "pick"))
 
     def on_chain_stall(self, handler: Callable[[dict], None]) -> None:
         """Register a callback (server loop thread) for apply-chain stall reports."""
-        self._stall_handlers.append(handler)
+        self._stall_handlers.append(_validated_callback(handler, "chain stall"))
 
     def wait_for_client(self, timeout: Optional[float] = None) -> bool:
         """Block until a client has connected and reported it parsed the topology.
@@ -1005,20 +1096,39 @@ class LiveSession:
         """
         if self._thread is not None:
             raise RuntimeError("LiveSession already started")
+        if not isinstance(host, str) or not host.strip():
+            raise ValueError(f"host must be a non-empty string, got {host!r}")
+        if isinstance(port, bool):
+            raise ValueError(f"port must be an integer in [0, 65535], got {port!r}")
+        try:
+            port = operator.index(port)
+        except TypeError as exc:
+            raise ValueError(
+                f"port must be an integer in [0, 65535], got {port!r}") from exc
+        if not 0 <= port <= 65535:
+            raise ValueError(f"port must be an integer in [0, 65535], got {port!r}")
         self._stopped = False
+        self._ready.clear()
+        self._started_or_error.clear()
+        self._start_error = None
         self.host = host
         self.port = port
         self._thread = threading.Thread(target=self._run, name="pxviewer-live", daemon=True)
-        self._thread.start()
-        self._started_or_error.wait(timeout=10)
-        if self._start_error is not None:
-            raise RuntimeError(
-                f"LiveSession server failed to start on {host}:{port}"
-            ) from self._start_error
-        if not self._ready.is_set():
-            raise RuntimeError(
-                f"LiveSession server failed to start on {host}:{port} (timeout)"
-            )
+        try:
+            self._thread.start()
+            self._started_or_error.wait(timeout=10)
+            if self._start_error is not None:
+                raise RuntimeError(
+                    f"LiveSession server failed to start on {host}:{port}"
+                ) from self._start_error
+            if not self._ready.is_set():
+                raise RuntimeError(
+                    f"LiveSession server failed to start on {host}:{port} (timeout)"
+                )
+        except Exception:
+            self.stop()
+            self._stopped = False
+            raise
         return self
 
     def stop(self) -> None:
@@ -1323,7 +1433,13 @@ class LiveSession:
         from .probe import encode_dots
 
         channel = _normalized_probe_channel(channel)
-        dots = list(dots)
+        if isinstance(dots, (str, bytes, Mapping)):
+            raise ValueError("probe dots must be a sequence of (loc, spike, rgb)")
+        try:
+            dots = list(dots)
+        except TypeError as exc:
+            raise ValueError(
+                "probe dots must be a sequence of (loc, spike, rgb)") from exc
         if not dots:
             self.clear_probe_dots(channel=channel)
             return 0
@@ -1364,6 +1480,9 @@ class LiveSession:
             raise ValueError(f"map box contour level must be positive, got {level!r}")
         normalized_colors = None
         if colors is not None:
+            if isinstance(colors, (str, bytes, Mapping)):
+                raise ValueError(
+                    "map box colors must be a (positive, negative) pair")
             try:
                 positive, negative = colors
             except (TypeError, ValueError) as exc:
@@ -1376,6 +1495,9 @@ class LiveSession:
                             if style is not None else None)
 
         is_difference = _strict_bool(is_difference, "map-box difference flag")
+        if map_manager is None or not callable(getattr(map_manager, "map_data", None)):
+            raise ValueError(
+                f"map box needs a cctbx map manager, got {map_manager!r}")
         payload = struct.pack("<I", _TAG_MAP) + encode_map_box(
             map_manager, level=level, is_difference=is_difference)
         style_message = None
@@ -1418,6 +1540,7 @@ class LiveSession:
         difference map at the same time, and the two must not evict each other. Thread-safe;
         replayed to late viewers. Call :meth:`clear_hotspot_volume` to remove it.
         """
+        payload = _validated_hotspot_payload(payload)
         message = struct.pack("<I", _TAG_HOTSPOT_VOLUME) + payload
         self._last_hotspot_volume = message
         self._hotspot_knee = None  # a fresh cloud starts at its header's default knee (the cut)
@@ -1434,9 +1557,9 @@ class LiveSession:
         value is remembered and re-sent to late viewers so a reload keeps the chosen knee.
         Thread-safe.
         """
-        knee = float(knee)
-        if not math.isfinite(knee) or not 0.0 <= knee <= 1.0:
-            raise ValueError("hotspot opacity knee must be finite and within [0, 1]")
+        knee = _normalized_finite(knee, "hotspot opacity knee")
+        if not 0.0 <= knee <= 1.0:
+            raise ValueError("hotspot opacity knee must be within [0, 1]")
         self._hotspot_knee = knee
         loop = self._send_loop()
         if loop is not None:
@@ -1462,30 +1585,49 @@ class LiveSession:
         Thread-safe.
         """
         normalized_anchors = None
-        if anchors:
+        if anchors is not None:
+            if not isinstance(anchors, Mapping):
+                raise ValueError(
+                    f"hotspot anchors must be a mapping or None, got {anchors!r}")
             normalized_anchors = {}
-            for key, value in dict(anchors).items():
-                name = str(key)
-                if name not in ("yellow", "orange", "red"):
+            for key, value in anchors.items():
+                if key not in ("yellow", "orange", "red"):
                     raise ValueError(
                         "hotspot anchors must be named yellow/orange/red, "
                         f"got {key!r}")
-                stop = _normalized_finite(value, f"hotspot anchor {name}")
+                stop = _normalized_finite(value, f"hotspot anchor {key}")
                 if not 0.0 <= stop <= 1.0:
                     raise ValueError(
-                        f"hotspot anchor {name} must be in [0, 1], got {value!r}")
-                normalized_anchors[name] = stop
+                        f"hotspot anchor {key} must be in [0, 1], got {value!r}")
+                normalized_anchors[key] = stop
         normalized_colors = None
-        if colors:
+        if colors is not None:
+            if isinstance(colors, (str, bytes, Mapping)):
+                raise ValueError(
+                    f"hotspot colors must be (RGB, stop) pairs, got {colors!r}")
             normalized_colors = []
-            for color, stop in colors:
+            try:
+                color_items = list(colors)
+            except TypeError as exc:
+                raise ValueError(
+                    f"hotspot colors must be (RGB, stop) pairs, got {colors!r}") from exc
+            for i, item in enumerate(color_items):
+                try:
+                    color, stop = item
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"hotspot color {i} must be an (RGB, stop) pair, "
+                        f"got {item!r}") from exc
                 value = _normalized_finite(stop, "hotspot color stop")
                 if not 0.0 <= value <= 1.0:
                     raise ValueError(
                         f"hotspot color stop must be in [0, 1], got {stop!r}")
+                if isinstance(color, bool):
+                    raise ValueError(
+                        f"hotspot color must be an RGB integer, got {color!r}")
                 try:
-                    color = int(color)
-                except (TypeError, ValueError) as exc:
+                    color = operator.index(color)
+                except TypeError as exc:
                     raise ValueError(
                         f"hotspot color must be an RGB integer, got {color!r}") from exc
                 if not 0 <= color <= 0xFFFFFF:
@@ -1522,6 +1664,7 @@ class LiveSession:
         own channel, independent of the density box and the severity cloud. Thread-safe;
         replayed to late viewers. Call :meth:`clear_localres_grid` to remove it.
         """
+        payload = _validated_localres_payload(payload)
         message = struct.pack("<I", _TAG_LOCALRES) + payload
         self._last_localres = message
         loop = self._send_loop()
@@ -2076,7 +2219,7 @@ class LiveSession:
         'move' and None otherwise. Dragging must first be explicitly armed with
         :meth:`set_tug_mode`.
         """
-        self._tug_handlers.append(handler)
+        self._tug_handlers.append(_validated_callback(handler, "tug"))
 
     def set_tug_mode(self, enabled: bool) -> None:
         """Enable or disable coordinate-changing atom drags in the viewport."""
@@ -2095,13 +2238,14 @@ class LiveSession:
         picked atom index if the click landed on one, else ``None``. Armed one-shot with
         :meth:`set_marker_mode`; the click reports a point rather than rotating.
         """
-        self._marker_handlers.append(handler)
+        self._marker_handlers.append(_validated_callback(handler, "marker"))
 
     def on_marker_move(self, handler: Callable[[str, list, bool], None]) -> None:
         """Register a callback for a marker dragged in the viewport: ``handler(id, position,
         final)``. A Shift-drag that grabs a marker sphere moves it in the view plane and
         reports each new position; ``final`` is True on the last one (mouse-up)."""
-        self._marker_move_handlers.append(handler)
+        self._marker_move_handlers.append(
+            _validated_callback(handler, "marker move"))
 
     def set_markers(self, markers: Any, radius: float) -> None:
         """Tell the viewer where the (visible) markers are, so a Shift-drag can grab one.
@@ -2112,9 +2256,29 @@ class LiveSession:
         radius = _normalized_finite(radius, "marker radius")
         if radius <= 0:
             raise ValueError(f"marker radius must be positive, got {radius!r}")
-        payload = [{"id": str(m["id"]),
-                    "position": _finite_vec3(m["position"], "marker position")}
-                   for m in markers]
+        if isinstance(markers, (str, bytes, Mapping)):
+            raise ValueError("markers must be a sequence of marker mappings")
+        try:
+            raw_markers = list(markers)
+        except TypeError as exc:
+            raise ValueError("markers must be a sequence of marker mappings") from exc
+        payload = []
+        seen = set()
+        for i, marker in enumerate(raw_markers):
+            if not isinstance(marker, Mapping):
+                raise ValueError(f"marker {i} must be a mapping, got {marker!r}")
+            marker_id = marker.get("id")
+            if not isinstance(marker_id, str) or not marker_id:
+                raise ValueError(
+                    f"marker {i} id must be a non-empty string, got {marker_id!r}")
+            if marker_id in seen:
+                raise ValueError(f"duplicate marker id {marker_id!r}")
+            seen.add(marker_id)
+            payload.append({
+                "id": marker_id,
+                "position": _finite_vec3(
+                    marker.get("position"), f"marker {marker_id!r} position"),
+            })
         message = json.dumps({"type": "markers", "markers": payload, "radius": radius})
         loop = self._send_loop()
         if loop is not None:
@@ -2152,7 +2316,8 @@ class LiveSession:
         Called with ``(ref, value)``. The viewer applies the change itself; this is how
         the controls hear about it, so the slider keeps telling the truth.
         """
-        self._volume_iso_handlers.append(handler)
+        self._volume_iso_handlers.append(
+            _validated_callback(handler, "volume iso"))
 
     def clear_volume_state(self, ref: str) -> None:
         """Forget every replayed live command that names ``ref``.
@@ -2192,7 +2357,8 @@ class LiveSession:
         before that (it is ~128 MB and the client's marching cubes over it is seconds),
         so this is what "ready" means, not the send.
         """
-        self._localres_shown_handlers.append(handler)
+        self._localres_shown_handlers.append(
+            _validated_callback(handler, "localres shown"))
 
     def set_volume_position(self, ref: str, position: Any) -> None:
         """Broadcast a command to translate a volume by reference.
@@ -2802,11 +2968,13 @@ class LiveSession:
 
     def on_selection(self, handler: Callable[[Selection], None]) -> None:
         """Register a callback invoked with a :class:`Selection` when the mouse selection changes."""
-        self._selection_handlers.append(handler)
+        self._selection_handlers.append(
+            _validated_callback(handler, "selection"))
 
     def on_measurement(self, handler: Callable[["Primitive"], None]) -> None:
         """Register a callback invoked with a :class:`Primitive` when the user draws a measurement."""
-        self._measure_handlers.append(handler)
+        self._measure_handlers.append(
+            _validated_callback(handler, "measurement"))
 
     @property
     def mouse_selection(self) -> Selection:

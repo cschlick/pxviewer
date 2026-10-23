@@ -284,6 +284,35 @@ def exercise_python_exec_drives_a_real_app():
             client.stop_channels()
 
 
+def exercise_tool_arguments_validate_before_kernel_or_filesystem_work():
+    """MCP tool arguments are part of the API: a non-string cell, a coercible
+    timeout, or a malformed screenshot path fails before kernel startup, a
+    viewport request, or a filesystem write."""
+    import math
+
+    with shipped_defaults(), _mcp_app() as (app, server):
+        for arguments in (
+            {"code": None},
+            {"code": 3},
+            {"code": "1", "timeout": True},
+            {"code": "1", "timeout": "5"},
+            {"code": "1", "timeout": 0},
+            {"code": "1", "timeout": -1},
+            {"code": "1", "timeout": math.nan},
+            {"code": "1", "timeout": math.inf},
+        ):
+            assert _expect_error(server, "python", **arguments)
+        assert app._kernel is None, "an invalid python call started the kernel"
+
+        with tmp_dir() as directory:
+            missing_parent = os.path.join(directory, "missing", "view.png")
+            for path in (
+                None, 3, "", directory, missing_parent,
+                os.path.join(directory, "has\0nul.png"),
+            ):
+                assert _expect_error(server, "save_screenshot", path=path)
+
+
 def exercise_a_failed_background_job_is_reported():
     """run_background feeds status.busy/job_errors — the reporting that made
     a failed fetch visible to agents."""
