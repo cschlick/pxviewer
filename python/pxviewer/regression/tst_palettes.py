@@ -5,6 +5,8 @@ from __future__ import absolute_import, division, print_function
 import colorsys
 import sys
 
+from libtbx.test_utils import raises
+
 from pxviewer.palettes import PaletteCycler, load_palettes, suggested_colors
 from pxviewer.regression.tst_utils import _exercise_selected
 
@@ -76,6 +78,20 @@ def exercise_suggested_colors_come_from_the_inventory_and_spread_by_hue():
 def exercise_asking_for_more_suggestions_than_exist_returns_them_all():
     inventory = set(c for group in load_palettes() for c in group)
     assert len(suggested_colors(10000)) == len(inventory)
+
+
+def exercise_suggestion_counts_and_cycler_seeds_are_checked():
+    """A suggestion count is an integer, never a bool, float, string or
+    negative; a cycler seed, when given, is likewise an integer."""
+    for call in (
+        lambda: suggested_colors(True), lambda: suggested_colors(0),
+        lambda: suggested_colors(1.5), lambda: suggested_colors(-1),
+        lambda: suggested_colors("4"), lambda: PaletteCycler(seed=True),
+        lambda: PaletteCycler(seed=1.5), lambda: PaletteCycler(seed="3"),
+    ):
+        with raises(ValueError):
+            call()
+    assert PaletteCycler(seed=None) is not None
 
 
 def exercise_different_sessions_get_different_colors():

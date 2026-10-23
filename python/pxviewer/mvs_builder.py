@@ -1,8 +1,11 @@
 import molviewspec as mvs
 
+from .api import _nonempty_text
+
 
 def create_example_view(url: str) -> str:
     """Build an example MVS scene from a structure URL."""
+    url = _nonempty_text(url, "url")
     builder = mvs.create_builder()
     structure = builder.download(url=url).parse(format="bcif").model_structure()
     structure.component(selector="polymer").representation(type="cartoon").color(color="green")

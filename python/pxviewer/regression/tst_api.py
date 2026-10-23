@@ -13,7 +13,7 @@ import json
 import os
 import sys
 
-from libtbx.test_utils import approx_equal
+from libtbx.test_utils import approx_equal, raises
 
 from pxviewer.regression.tst_utils import (_exercise_selected, have, skip,
     tmp_dir)
@@ -87,6 +87,38 @@ def exercise_the_example_view_has_polymer_and_ligand():
     selectors = [c["params"]["selector"] for c in structure["children"]]
     assert "polymer" in selectors
     assert "ligand" in selectors
+
+
+def exercise_create_view_validates_every_component_before_building():
+    """A misspelled or malformed component cannot be silently ignored or leak
+    invalid MVSJ because validation happens before the builder exists."""
+    valid = [{"selector": "polymer", "representation": "cartoon",
+              "color": "#88ccee"},
+             {"selector": "ligand", "representation": "ball_and_stick",
+              "color": "orange"}]
+    assert create_view("https://x/1.pdb", components=valid)
+
+    for kwargs in (
+        {"structure_url": 3},
+        {"structure_url": " "},
+        {"title": 3},
+        {"format": "bogus-format"},
+        {"format": True},
+        {"components": "polymer"},
+        {"components": {"polymer": True}},
+        {"components": [{"selector": "polymer", "extra": 1}]},
+        {"components": [{"selector": "bogus"}]},
+        {"components": [{"selector": 3}]},
+        {"components": [{"selector": "polymer", "representation": "bogus"}]},
+        {"components": [{"selector": "polymer", "representation": True}]},
+        {"components": [{"selector": "polymer", "color": "bogus"}]},
+        {"components": [{"selector": "polymer", "color": 3}]},
+        {"components": [{"selector": "polymer", "params": "all"}]},
+        {"components": [{"selector": "polymer", "params": {"label_comp_id": 3}}]},
+    ):
+        with raises(ValueError):
+            call = dict({"structure_url": "https://x/1.pdb"}, **kwargs)
+            create_view(**call)
 
 
 # -- volumes from a URL -------------------------------------------------------

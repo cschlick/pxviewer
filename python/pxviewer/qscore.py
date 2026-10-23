@@ -14,6 +14,10 @@ cctbx does the real work (``cctbx.maptbx.qscore``); this wraps it for the viewer
 
 from __future__ import annotations
 
+import math
+import numbers
+import operator
+from collections.abc import Mapping
 from typing import Any, List, Optional
 
 import numpy as np
@@ -49,12 +53,57 @@ def per_atom_qscore(mmm: Any, *, n_probes: int = N_PROBES, rtol: float = RTOL,
     """
     from cctbx.maptbx.qscore import calc_qscore
 
-    elements = [e.strip().upper() for e in mmm.model().get_hierarchy().atoms().extract_element()]
+    if not callable(getattr(mmm, "model", None)) or not callable(
+            getattr(mmm, "deep_copy", None)):
+        raise ValueError("mmm must provide model() and deep_copy()")
+    if isinstance(n_probes, bool):
+        raise ValueError("n_probes must be a positive integer, got a bool")
+    try:
+        n_probes = operator.index(n_probes)
+    except TypeError as exc:
+        raise ValueError(f"n_probes must be a positive integer, got {n_probes!r}") from exc
+    if n_probes <= 0:
+        raise ValueError(f"n_probes must be a positive integer, got {n_probes!r}")
+    if isinstance(rtol, bool) or not isinstance(rtol, numbers.Real):
+        raise ValueError(f"rtol must be a finite number in (0, 1), got {rtol!r}")
+    rtol = float(rtol)
+    if not math.isfinite(rtol) or not (0.0 < rtol < 1.0):
+        raise ValueError(f"rtol must be a finite number in (0, 1), got {rtol!r}")
+    if shells is None:
+        shell_values = list(SHELL_RADII)
+    else:
+        if isinstance(shells, (str, bytes, bytearray, Mapping)):
+            raise ValueError(f"shells must be a sequence of radii, got {shells!r}")
+        try:
+            shell_values = list(shells)
+        except TypeError as exc:
+            raise ValueError(f"shells must be a sequence of radii, got {shells!r}") from exc
+        if not shell_values:
+            raise ValueError("shells must not be empty")
+        try:
+            shell_values = [float(r) for r in shell_values]
+        except (TypeError, ValueError) as exc:
+            raise ValueError("shells must contain only numbers") from exc
+        if (not all(math.isfinite(r) and r > 0 for r in shell_values)
+                or any(b <= a for a, b in zip(shell_values, shell_values[1:]))):
+            raise ValueError("shells must be finite positive radii in increasing order")
+
+    model = mmm.model()
+    try:
+        elements = [e.strip().upper()
+                    for e in model.get_hierarchy().atoms().extract_element()]
+    except Exception as exc:
+        raise ValueError("mmm.model() must provide a cctbx hierarchy") from exc
     scored_atoms = np.array([e not in _HYDROGEN for e in elements], dtype=bool)
 
-    result = calc_qscore(mmm.deep_copy(), shells=list(shells or SHELL_RADII),
+    result = calc_qscore(mmm.deep_copy(), shells=shell_values,
                          n_probes=n_probes, rtol=rtol, nproc=1)
-    scored = np.asarray(result["qscore_per_atom"], dtype=float).reshape(-1)
+    if not isinstance(result, Mapping) or "qscore_per_atom" not in result:
+        raise ValueError("q-score did not return qscore_per_atom")
+    try:
+        scored = np.asarray(result["qscore_per_atom"], dtype=float).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("q-score returned malformed per-atom values") from exc
 
     expected = int(scored_atoms.sum())
     if scored.size != expected:

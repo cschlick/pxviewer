@@ -4,6 +4,8 @@ from __future__ import absolute_import, division, print_function
 
 import sys
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import (data_path, _exercise_selected,
     have, skip)
 
@@ -32,6 +34,30 @@ def exercise_add_hydrogens_on_ubiquitin():
     n_h = sum(1 for e in after if e.strip().upper() == "H")
     assert n_h > 500                # ubiquitin gains hundreds of hydrogens
     assert len(after) > len(before)
+
+
+def exercise_add_hydrogens_validates_before_creating_tempfiles():
+    """reduce2 input is staged on disk, so the model, flip flag and supplied
+    DataManager all have to be honest before that directory exists."""
+    from pxviewer.hydrogens import add_hydrogens
+
+    class Model(object):
+        def model_as_pdb(self):
+            return "ATOM\n"
+
+    class BadTextModel(object):
+        def model_as_pdb(self):
+            return 3
+
+    for call in (
+        lambda: add_hydrogens(None),
+        lambda: add_hydrogens(object()),
+        lambda: add_hydrogens(Model(), flip="yes"),
+        lambda: add_hydrogens(Model(), data_manager=3),
+        lambda: add_hydrogens(BadTextModel()),
+    ):
+        with raises(ValueError):
+            call()
 
 
 def run():

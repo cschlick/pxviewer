@@ -25,9 +25,14 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
+import numbers
+import os
+import re
 import shutil
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Optional
 
@@ -64,6 +69,8 @@ ProgressFn = Callable[[str, str, int, Optional[int]], None]
 
 def describe(entity: str) -> str:
     """A human name for an entity key, for progress and error messages."""
+    if not isinstance(entity, str):
+        raise ValueError(f"entity must be a string, got {entity!r}")
     return _LABELS.get(entity, entity)
 
 
@@ -71,13 +78,63 @@ def format_bytes(n: Optional[int]) -> str:
     """``52035724`` -> ``"49.6 MB"``; None -> ``"?"``."""
     if n is None:
         return "?"
-    step = 1024.0
+    if isinstance(n, bool) or not isinstance(n, numbers.Real):
+        raise ValueError(f"byte count must be a finite number, got {n!r}")
     value = float(n)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"byte count must be finite and nonnegative, got {n!r}")
+    step = 1024.0
     for unit in ("B", "KB", "MB", "GB"):
         if value < step or unit == "GB":
             return "%.0f %s" % (value, unit) if unit == "B" else "%.1f %s" % (value, unit)
         value /= step
     return "%.1f GB" % value
+
+
+_PDB_ID = re.compile(r"[1-9][0-9a-zA-Z]{3}\Z")
+_EMDB_ID = re.compile(r"(?:EMD-)?[0-9]+\Z", re.IGNORECASE)
+
+
+def _normalized_pdb_id(pdb_id: Optional[str]) -> Optional[str]:
+    if pdb_id is None:
+        return None
+    if not isinstance(pdb_id, str) or not _PDB_ID.fullmatch(pdb_id.strip()):
+        raise ValueError(f"pdb_id must be a PDB accession, got {pdb_id!r}")
+    return pdb_id.strip().lower()
+
+
+def _normalized_emdb_number(emdb_number: Optional[str]) -> Optional[str]:
+    if emdb_number is None:
+        return None
+    if not isinstance(emdb_number, str) or not _EMDB_ID.fullmatch(emdb_number.strip()):
+        raise ValueError(f"emdb_number must be an EMDB accession, got {emdb_number!r}")
+    return emdb_number.strip().upper().removeprefix("EMD-")
+
+
+def _normalized_timeout(timeout: float) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, numbers.Real):
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+    return timeout
+
+
+def _normalized_work_dir(work_dir) -> Path:
+    try:
+        raw = os.fspath(work_dir)
+    except TypeError as exc:
+        raise ValueError(f"work_dir must be a filesystem path, got {work_dir!r}") from exc
+    if not isinstance(raw, str):
+        raise ValueError(f"work_dir must be a text filesystem path, got {work_dir!r}")
+    if not raw:
+        raise ValueError("work_dir must not be empty")
+    if "\0" in raw:
+        raise ValueError("work_dir contains an embedded NUL byte")
+    path = Path(raw).expanduser()
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"work_dir is not a directory: {path}")
+    return path
 
 
 def _content_length(response) -> Optional[int]:
@@ -140,7 +197,11 @@ def emdb_for_pdb(pdb_id: str, *, timeout: float = 30.0) -> Optional[str]:
     entries carry none. Returns the first, stripped to its digits. Any network or schema
     problem is swallowed into ``None`` — the caller can then ask the user for the number.
     """
-    url = f"https://data.rcsb.org/rest/v1/core/entry/{pdb_id.strip().lower()}"
+    pdb_id = _normalized_pdb_id(pdb_id)
+    if pdb_id is None:
+        raise ValueError("pdb_id must be a PDB accession, got None")
+    timeout = _normalized_timeout(timeout)
+    url = f"https://data.rcsb.org/rest/v1/core/entry/{pdb_id}"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             meta = json.load(response)
@@ -161,7 +222,11 @@ def experiment_methods(pdb_id: str, *, timeout: float = 30.0) -> Optional[list]:
     network or schema problem is swallowed into ``None`` — the mismatch checks are then
     skipped and the download's own failure message stands, the old behavior.
     """
-    url = f"https://data.rcsb.org/rest/v1/core/entry/{pdb_id.strip().lower()}"
+    pdb_id = _normalized_pdb_id(pdb_id)
+    if pdb_id is None:
+        raise ValueError("pdb_id must be a PDB accession, got None")
+    timeout = _normalized_timeout(timeout)
+    url = f"https://data.rcsb.org/rest/v1/core/entry/{pdb_id}"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             meta = json.load(response)
@@ -183,7 +248,11 @@ def reported_resolution(pdb_id: str, *, timeout: float = 30.0) -> Optional[float
     Any network or schema problem is swallowed into ``None`` -- the caller falls back to
     cctbx's estimate, which is the old behavior rather than a failure.
     """
-    url = f"https://data.rcsb.org/rest/v1/core/entry/{pdb_id.strip().lower()}"
+    pdb_id = _normalized_pdb_id(pdb_id)
+    if pdb_id is None:
+        raise ValueError("pdb_id must be a PDB accession, got None")
+    timeout = _normalized_timeout(timeout)
+    url = f"https://data.rcsb.org/rest/v1/core/entry/{pdb_id}"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             meta = json.load(response)
@@ -205,7 +274,10 @@ def recommended_contour(emdb_number: str, *, timeout: float = 30.0) -> Optional[
     Returns the primary contour where the entry marks one, else the first. Any network or
     schema problem is swallowed into ``None``, leaving the caller with its own default.
     """
-    number = str(emdb_number).strip().lstrip("EMDemd-") or str(emdb_number).strip()
+    number = _normalized_emdb_number(emdb_number)
+    if number is None:
+        raise ValueError("emdb_number must be an EMDB accession, got None")
+    timeout = _normalized_timeout(timeout)
     url = f"https://www.ebi.ac.uk/emdb/api/entry/EMD-{number}"
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
@@ -252,17 +324,30 @@ def fetch_entry(
     """
     import iotbx.pdb.fetch as F
 
-    if isinstance(entities, (str, bytes)):
+    if isinstance(entities, (str, bytes, Mapping)):
         raise ValueError("entities must be a sequence of entity names")
     try:
         entities = list(entities)
     except TypeError as exc:
         raise ValueError("entities must be a sequence of entity names") from exc
-    unknown = [e for e in entities if e not in _ENTITIES]
+    unknown = [e for e in entities if not isinstance(e, str) or e not in _ENTITIES]
     if unknown:
         raise ValueError(f"unknown fetch entities: {unknown}")
     if not entities:
         raise ValueError("nothing selected to fetch")
+    if not isinstance(reuse_existing, bool):
+        raise ValueError(f"reuse_existing must be a bool, got {reuse_existing!r}")
+    if progress is not None and not callable(progress):
+        raise ValueError(f"progress must be callable, got {progress!r}")
+    if log is not None and not callable(getattr(log, "write", None)):
+        raise ValueError(f"log must provide a write method, got {log!r}")
+    if not isinstance(mirror, str) or not mirror.strip() or any(
+            c.isspace() or c == "\0" for c in mirror):
+        raise ValueError(f"mirror must be a non-empty mirror name, got {mirror!r}")
+    mirror = mirror.strip()
+    pdb_id = _normalized_pdb_id(pdb_id)
+    emdb_number = _normalized_emdb_number(emdb_number)
+    work_dir = _normalized_work_dir(work_dir)
 
     wants_pdb = any(e not in _EM_ENTITIES for e in entities)
     wants_em = any(e in _EM_ENTITIES for e in entities)
@@ -305,9 +390,6 @@ def fetch_entry(
                 "an EMDB number is needed for the map or half-maps "
                 "(none is associated with this PDB id — enter it directly)")
 
-    pdb_id = (pdb_id or "").strip().lower()
-    emdb_number = (str(emdb_number).strip() if emdb_number else None)
-    work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     out: Dict[str, Path] = {}

@@ -144,6 +144,41 @@ def exercise_a_single_chain_is_still_labeled_a():
     assert set(site["auth_asym_id"]) == set(["A"])
 
 
+def exercise_malformed_atom_columns_and_options_are_rejected():
+    """Every wire column must be one-dimensional, finite, the same length and
+    honestly typed before BinaryCIF construction starts."""
+    base = dict(
+        element=["C", "C"], name=["CA", "CA"], resname=["ALA", "ALA"],
+        chain=["A", "A"], resseq=[1, 2], x=[0.0, 1.0], y=[0.0, 0.0],
+        z=[0.0, 0.0])
+    for updates in (
+        {"element": "CC"}, {"element": ["C", 3]}, {"element": {"C": 1}},
+        {"resseq": [[1], [2]]}, {"resseq": [1, 1.5]},
+        {"x": [[0.0], [1.0]]}, {"x": [0.0, float("nan")]},
+        {"y": [0.0, "bad"]}, {"id": [1]}, {"id": [1, True]},
+        {"altloc": ["A"]}, {"b": [1.0]}, {"occ": [1.0]},
+        {"occ": [1.0, float("inf")]},
+    ):
+        with raises(ValueError):
+            AtomArrays(**dict(base, **updates))
+
+    arrays = protein_arrays(2)
+    for call in (
+        lambda: encode_bcif_arrays(object()),
+        lambda: encode_bcif_arrays(arrays, block_header=3),
+        lambda: encode_bcif_arrays(arrays, block_header=""),
+        lambda: encode_bcif_arrays(arrays, polymer="yes"),
+        lambda: encode_bcif_arrays(arrays, secondary_structure="helix"),
+        lambda: encode_bcif_arrays(arrays, secondary_structure={"A": 1}),
+        lambda: encode_bcif_arrays(arrays, secondary_structure=[("A", 1, 3)]),
+        lambda: encode_bcif_arrays(arrays, secondary_structure=[("A", True, 3, "helix")]),
+        lambda: encode_bcif_arrays(arrays, secondary_structure=[("A", 3, 1, "helix")]),
+        lambda: encode_bcif_arrays(arrays, secondary_structure=[("A", 1, 3, 3)]),
+    ):
+        with raises(ValueError):
+            call()
+
+
 def run():
     for name, fn in sorted(globals().items()):
         if name.startswith("exercise") and _exercise_selected(name):

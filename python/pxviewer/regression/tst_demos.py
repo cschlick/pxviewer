@@ -14,6 +14,8 @@ import sys
 import threading
 import time
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import _exercise_selected, have, skip
 
 if not have("iotbx.data_manager", "numpy"):
@@ -192,6 +194,46 @@ def exercise_the_measure_demo_enables_measure_modes():
         wait_until(lambda: session.frames, "the measure demo streamed no frames")
 
     assert set(modes()) <= {"distance", "angle", "dihedral", "label", "off"}, modes()
+
+
+def exercise_player_timing_and_base_arrays_are_checked_before_playback():
+    """A bad base array, rate or callback is rejected before Player starts its
+    thread or sends the first frame."""
+    base = np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+
+    class Sink(object):
+        def __init__(self):
+            self.pushed = []
+
+        def push(self, coords):
+            self.pushed.append(coords)
+
+    sink = Sink()
+    player = Player(sink, base)
+    for call in (
+        lambda: Player(object(), base),
+        lambda: Player(sink, "x"),
+        lambda: Player(sink, [[0.0, 0.0]]),
+        lambda: Player(sink, [[0.0, 0.0, float("nan")]]),
+        lambda: Player(sink, base, fps=True),
+        lambda: Player(sink, base, fps=0),
+        lambda: Player(sink, base, fps=float("nan")),
+        lambda: player.set_fps("fast"),
+        lambda: player.set_fps(-1),
+        lambda: player.hold("long"),
+        lambda: player.hold(0),
+        lambda: player.play(3, seconds=1.0),
+        lambda: player.play(lambda t: base, seconds=0),
+        lambda: player.play(lambda t: base, seconds=float("nan")),
+        lambda: player.play(lambda t: base, seconds=1.0, fps="fast"),
+    ):
+        with raises(ValueError):
+            call()
+
+    for bad_name in (3, {}, None):
+        with raises(ValueError):
+            from pxviewer.demos import run_demo
+            run_demo(bad_name)
 
 
 def run():

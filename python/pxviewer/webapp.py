@@ -56,7 +56,7 @@ class _WebappHandler(http.server.SimpleHTTPRequestHandler):
             return
         if path.startswith("/api/volume-demo/"):
             parts = path.split("/")
-            if len(parts) >= 4:
+            if len(parts) == 4:
                 name = urllib.parse.unquote(parts[3])
                 self._load_volume_demo(name)
                 return
@@ -78,6 +78,10 @@ class _WebappHandler(http.server.SimpleHTTPRequestHandler):
 
     def _load_volume_demo(self, name: str) -> None:
         try:
+            available = [n for n, _ in list_volume_demos()]
+            if name not in available:
+                raise ValueError(
+                    f"unknown volume demo {name!r}. Available: {', '.join(available)}")
             demo_dir = self.volume_dir / name
             demo_dir.mkdir(parents=True, exist_ok=True)
             mrc_path = demo_dir / "volume.mrc"
@@ -102,8 +106,13 @@ class _WebappHandler(http.server.SimpleHTTPRequestHandler):
         self._serve_file(app_html, "text/html")
 
     def _serve_frontfile(self, relative: str) -> None:
-        target = self.frontend_dir / relative
-        if not target.exists() or not target.is_file():
+        root = self.frontend_dir.resolve()
+        try:
+            target = (root / relative).resolve()
+        except (OSError, RuntimeError, TypeError):
+            self.send_error(404)
+            return
+        if not target.is_relative_to(root) or not target.is_file():
             self.send_error(404)
             return
         ctype = self.guess_type(str(target))

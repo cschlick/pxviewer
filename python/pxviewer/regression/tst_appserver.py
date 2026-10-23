@@ -3,7 +3,9 @@
 from __future__ import absolute_import, division, print_function
 
 import sys
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from libtbx.test_utils import Exception_expected
@@ -49,7 +51,7 @@ def exercise_root_redirects_to_a_wired_index():
         except urllib.error.HTTPError as exc:
             assert exc.code == 302
             location = exc.headers.get("Location")
-        assert location == "/index.html?ws=%s" % ws_url
+        assert location == "/index.html?ws=%s" % urllib.parse.quote(ws_url, safe="")
 
         page = get("http://127.0.0.1:%d/index.html?ws=%s" % (port, ws_url)).decode()
         assert "<!DOCTYPE html>" in page
@@ -76,6 +78,32 @@ def exercise_stop_all_survives_a_repeated_interrupt():
 
     # Cleanup still completed despite the interrupt during the second step.
     assert "shutdown" in events
+
+
+def exercise_server_arguments_validate_before_a_thread_starts():
+    """Malformed serving state must not leave a bound socket or daemon thread."""
+    from libtbx.test_utils import raises
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as td:
+        frontend = Path(td) / "frontend"
+        frontend.mkdir()
+        for call in (
+            lambda: appserver.serve_frontend(3, "ws://127.0.0.1:9"),
+            lambda: appserver.serve_frontend(frontend / "missing", "ws://127.0.0.1:9"),
+            lambda: appserver.serve_frontend(frontend, 3),
+            lambda: appserver.serve_frontend(frontend, "http://127.0.0.1/"),
+            lambda: appserver.serve_frontend(frontend, "ws://127.0.0.1:9", host=3),
+            lambda: appserver.serve_frontend(frontend, "ws://127.0.0.1:9", host="has space"),
+            lambda: appserver.serve_frontend(frontend, "ws://127.0.0.1:9", port=True),
+            lambda: appserver.serve_frontend(frontend, "ws://127.0.0.1:9", port="5173"),
+            lambda: appserver.serve_frontend(frontend, "ws://127.0.0.1:9", port=65536),
+            lambda: appserver.announce_viewer("127.0.0.1", "ws://127.0.0.1:9", serve="yes"),
+            lambda: appserver.announce_viewer("127.0.0.1", 3, serve=False),
+            lambda: appserver.stop_all(lambda: None, "not callable"),
+        ):
+            with raises(ValueError):
+                call()
 
 
 def exercise_the_ws_port_answers_plain_http_without_crashing():

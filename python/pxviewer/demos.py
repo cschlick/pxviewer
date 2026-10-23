@@ -15,13 +15,14 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import numbers
 import threading
 import time
 from typing import Any, Callable, List, Optional, Tuple
 
 import numpy as np
 
-from .appserver import announce_viewer, stop_all, stop_frontend
+from .appserver import _validated_endpoint, announce_viewer, stop_all, stop_frontend
 from .cctbx_io import model_from_sites
 from .live import LiveSession, describe_atom
 
@@ -75,19 +76,41 @@ def _plain(sites: np.ndarray) -> "Tuple[np.ndarray, dict]":
 
 # -- playback ------------------------------------------------------------
 
+def _finite_number(value: Any, label: str, *, positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    value = float(value)
+    if not math.isfinite(value) or (positive and value <= 0) or (
+            not positive and value < 0):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return value
+
+
+def _validated_base(base: Any) -> np.ndarray:
+    try:
+        array = np.asarray(base, dtype="<f4")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("demo coordinates must be an (N, 3) numeric array") from exc
+    if array.ndim != 2 or array.shape[1] != 3 or not np.isfinite(array).all():
+        raise ValueError("demo coordinates must be a finite (N, 3) array")
+    return array
+
+
 class Player:
     """Slow, narrated driver around a `LiveSession` (or any object with `push`)."""
 
     def __init__(self, session: Any, base: np.ndarray, fps: float = 30.0):
+        if not callable(getattr(session, "push", None)):
+            raise ValueError("demo session must provide push()")
         self.session = session
-        self.base = np.asarray(base, dtype="<f4")
-        self.fps = fps
+        self.base = _validated_base(base)
+        self.fps = _finite_number(fps, "fps", positive=True)
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._picks: List[Optional[dict]] = []
 
     def set_fps(self, fps: float) -> None:
-        self.fps = fps
+        self.fps = _finite_number(fps, "fps", positive=True)
 
     @property
     def stopped(self) -> bool:
@@ -101,14 +124,17 @@ class Player:
 
     def hold(self, seconds: float) -> None:
         """Pause, but wake immediately on stop."""
-        self._stop.wait(seconds)
+        self._stop.wait(_finite_number(seconds, "hold seconds", positive=True))
 
     def push(self, coords: np.ndarray) -> None:
         self.session.push(coords)
 
     def play(self, frame_fn: Callable[[float], np.ndarray], *, seconds: float, fps: Optional[float] = None) -> None:
         """Stream frames of ``frame_fn(t)`` for ``t`` in [0, 1] over ``seconds``."""
-        fps = fps or self.fps
+        if not callable(frame_fn):
+            raise ValueError(f"frame function must be callable, got {frame_fn!r}")
+        seconds = _finite_number(seconds, "play seconds", positive=True)
+        fps = self.fps if fps is None else _finite_number(fps, "fps", positive=True)
         n = max(1, int(round(seconds * fps)))
         dt = 1.0 / fps
         for i in range(n + 1):
@@ -510,13 +536,20 @@ def run_demo(
     http_port: int = 5173,
     serve_frontend: bool = True,
 ) -> None:
+    if not isinstance(name, str):
+        raise ValueError(f"demo name must be a string, got {name!r}")
     demo = DEMOS.get(name)
     if demo is None:
         available = ", ".join(DEMOS)
         raise SystemExit(f"unknown demo '{name}'. Available: {available}")
+    host, port = _validated_endpoint(host, port)
+    _, http_port = _validated_endpoint(host, http_port)
+    if not isinstance(serve_frontend, bool):
+        raise ValueError(f"serve_frontend must be a bool, got {serve_frontend!r}")
+    fps = _finite_number(fps, "fps", positive=True)
 
     sites, labels = demo.make_sites()
-    base = np.asarray(sites, dtype="<f4")
+    base = _validated_base(sites)
     session = LiveSession.from_cctbx_model(model_from_sites(sites, **labels))
     player = Player(session, base, fps=fps)
     session.on_pick(player._on_pick)

@@ -11,6 +11,8 @@ from __future__ import absolute_import, division, print_function
 import sys
 import time
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import (dispose, _exercise_selected, have,
     process_events, qt_application, shipped_defaults, skip)
 
@@ -51,6 +53,37 @@ def wait_for_attribute(app, entry):
 
 
 # -- the values themselves ----------------------------------------------------
+
+
+def exercise_qscore_arguments_validate_before_cctbx_work():
+    """The manager, shell geometry and numeric controls are checked before the
+    expensive cctbx q-score call gets a model copy."""
+    from pxviewer.qscore import per_atom_qscore
+
+    class MMM(object):
+        def model(self):
+            raise AssertionError("model reached before validation")
+
+        def deep_copy(self):
+            raise AssertionError("deep_copy reached before validation")
+
+    for call in (
+        lambda: per_atom_qscore(None),
+        lambda: per_atom_qscore(object()),
+        lambda: per_atom_qscore(MMM(), n_probes=True),
+        lambda: per_atom_qscore(MMM(), n_probes=0),
+        lambda: per_atom_qscore(MMM(), n_probes=1.5),
+        lambda: per_atom_qscore(MMM(), rtol=True),
+        lambda: per_atom_qscore(MMM(), rtol=0),
+        lambda: per_atom_qscore(MMM(), rtol=1),
+        lambda: per_atom_qscore(MMM(), rtol=float("nan")),
+        lambda: per_atom_qscore(MMM(), shells="0.1"),
+        lambda: per_atom_qscore(MMM(), shells=[]),
+        lambda: per_atom_qscore(MMM(), shells=[0.2, 0.1]),
+        lambda: per_atom_qscore(MMM(), shells=[0.1, float("nan")]),
+    ):
+        with raises(ValueError):
+            call()
 
 
 def exercise_qscore_is_one_value_per_atom_of_the_original_model():

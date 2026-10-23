@@ -9,6 +9,8 @@ from __future__ import absolute_import, division, print_function
 
 import sys
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import (data_path, _exercise_selected,
     have, skip)
 
@@ -205,6 +207,33 @@ def exercise_minimize_dispatches_on_whether_a_map_is_given():
     assert minimize(shaken_model())["weight"] is None    # restraints only
     model, map_data = shaken_model_and_map()
     assert minimize(model, map_data=map_data)["weight"] > 0     # map target
+
+
+def exercise_minimize_arguments_validate_before_cctbx_work():
+    """Callbacks and run controls must be honest before restraints are built,
+    and a map target must really be a cctbx flex map."""
+    from pxviewer.minimize import _StateStream, minimize_geometry, minimize_to_map
+
+    for call in (
+        lambda: _StateStream(on_state=3),
+        lambda: _StateStream(should_stop=3),
+        lambda: _StateStream(stride=True),
+        lambda: _StateStream(stride=0),
+        lambda: _StateStream(stride=1.5),
+        lambda: _StateStream(halt_by_raising="yes"),
+        lambda: minimize_geometry(None),
+        lambda: minimize_geometry(object()),
+        lambda: minimize_geometry(object(), on_state=3),
+        lambda: minimize_geometry(object(), should_stop=3),
+        lambda: minimize_geometry(object(), max_iterations=True),
+        lambda: minimize_geometry(object(), max_iterations=-1),
+        lambda: minimize_geometry(object(), stride=0),
+        lambda: minimize_to_map(object(), "map"),
+        lambda: minimize_to_map(object(), None),
+        lambda: minimize_to_map(object(), object(), max_iterations=1.5),
+    ):
+        with raises(ValueError):
+            call()
 
 
 def run():

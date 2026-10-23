@@ -1448,6 +1448,54 @@ def corpus(data_dir, seed=0):
               "must fail before threads, global app binding, viewport waits "
               "or screenshots; valid app endpoints still attach on loopback.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("x01-web-serving-boundaries", "Web/app serving boundaries",
+              "Exercise webapp request routing and appserver helpers with "
+              "encoded traversal, malformed demo names, frontend paths, host, "
+              "port, websocket URL and teardown callables. Bad inputs must "
+              "fail before directories are created, files are served outside "
+              "their roots, or server threads start; valid requests stay safe.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("x02-fetch-download-boundaries", "Fetch and download boundaries",
+              "Exercise fetch.describe/format_bytes/emdb metadata/fetch_entry "
+              "with malformed entities, accessions, mirrors, work directories, "
+              "flags, progress callbacks and timeouts. Bad inputs must fail "
+              "before metadata requests, directory creation, file writes or "
+              "network work; cached/valid calls keep their contracts.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("x03-binary-cif-boundaries", "BinaryCIF and atom-array boundaries",
+              "Exercise bcif number/string/category/encode/decode and "
+              "data.AtomArrays/encode_bcif_arrays with malformed names, "
+              "arrays, lengths, booleans, non-finite values and documents. "
+              "Bad inputs must fail before bytes or misleading columns; valid "
+              "payloads still round-trip exactly.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("x04-analysis-collaborator-boundaries", "Analysis collaborator boundaries",
+              "Exercise hydrogens.add_hydrogens, qscore.per_atom_qscore and "
+              "minimize helpers with malformed models, managers, map data, "
+              "callbacks, iteration counts, strides, tolerances and shell "
+              "lists. Bad inputs must fail before tempdirs, cctbx work or "
+              "coordinate mutation; valid objects still run.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("x05-scene-builder-boundaries", "Scene and palette builder boundaries",
+              "Exercise api.create_view/create_example_view, mvs_builder and "
+              "palettes with malformed URLs, formats, component mappings, "
+              "selectors, representations, colors and counts. Bad inputs must "
+              "fail before composing state or returning misleading output; "
+              "valid scenes and swatches stay exact.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("x06-demo-console-boundaries", "Demo, player and console boundaries",
+              "Exercise demos.run_demo/Player and console.AppKernel/"
+              "EmbeddedConsole with malformed names, endpoints, frame rates, "
+              "durations, namespaces, code and timeouts. Bad inputs must fail "
+              "before sessions, servers, kernel clients or execution; valid "
+              "helpers still behave truthfully.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

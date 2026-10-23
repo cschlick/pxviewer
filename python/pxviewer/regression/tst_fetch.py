@@ -17,6 +17,8 @@ import gzip
 import os
 import sys
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import _exercise_selected, skip, tmp_dir
 
 try:
@@ -282,6 +284,55 @@ def exercise_missing_prerequisites_are_refused_before_any_download():
                 else:
                     raise AssertionError("accepted %r" % (kwargs,))
     assert not calls, "started downloading before checking its inputs"
+
+
+def exercise_fetch_arguments_validate_before_work_or_files():
+    """Accessions, flags, callbacks, mirror and work_dir are checked before a
+    metadata request, directory creation, or download can start."""
+    calls = []
+    with patched_fetch(lambda *a, **k: calls.append((a, k)) or FakeResponse(b"MODEL")):
+        with tmp_dir() as work:
+            file_path = os.path.join(work, "not-a-dir")
+            with open(file_path, "w") as fh:
+                fh.write("x")
+            for kwargs in (
+                {"entities": {"map": 1}, "emdb_number": "1234"},
+                {"entities": ["model"], "pdb_id": 3},
+                {"entities": ["model"], "pdb_id": " "},
+                {"entities": ["model"], "pdb_id": "abcd"},
+                {"entities": ["map"], "emdb_number": 1234},
+                {"entities": ["map"], "emdb_number": " "},
+                {"entities": ["map"], "emdb_number": "EMD_1234"},
+                {"entities": ["model"], "pdb_id": "9r04", "reuse_existing": "yes"},
+                {"entities": ["model"], "pdb_id": "9r04", "progress": 3},
+                {"entities": ["model"], "pdb_id": "9r04", "log": 3},
+                {"entities": ["model"], "pdb_id": "9r04", "mirror": 3},
+                {"entities": ["model"], "pdb_id": "9r04", "work_dir": 3},
+                {"entities": ["model"], "pdb_id": "9r04", "work_dir": file_path},
+            ):
+                kwargs.setdefault("work_dir", work)
+                with raises(ValueError):
+                    F.fetch_entry(**kwargs)
+            assert not calls, "started downloading before validating inputs"
+            assert os.listdir(work) == ["not-a-dir"]
+
+            out = F.fetch_entry(entities=["model"], work_dir=work, pdb_id="9r04")
+            assert out["model"].read_bytes() == b"MODEL"
+            assert calls
+
+    for call in (
+        lambda: F.describe(3),
+        lambda: F.format_bytes(True), lambda: F.format_bytes("3"),
+        lambda: F.format_bytes(float("nan")), lambda: F.format_bytes(-1),
+        lambda: F.emdb_for_pdb(None), lambda: F.emdb_for_pdb(" "),
+        lambda: F.experiment_methods(3), lambda: F.reported_resolution(" "),
+        lambda: F.recommended_contour(None), lambda: F.recommended_contour(3),
+        lambda: F.recommended_contour("EMD_1234"),
+        lambda: F.emdb_for_pdb("9r04", timeout=0),
+        lambda: F.emdb_for_pdb("9r04", timeout="1"),
+    ):
+        with raises(ValueError):
+            call()
 
 
 def exercise_byte_sizes_read_the_way_a_person_would():

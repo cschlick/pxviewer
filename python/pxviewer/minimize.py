@@ -19,9 +19,49 @@ rotamer fitting, ADPs and its own macro-cycles) and is not what this is.
 
 from __future__ import annotations
 
+import operator
+from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
 import numpy as np
+
+
+def _positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got a bool")
+    try:
+        value = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{label} must be positive, got {value}")
+    return value
+
+
+def _nonnegative_int(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got a bool")
+    try:
+        value = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    if value < 0:
+        raise ValueError(f"{label} must be nonnegative, got {value}")
+    return value
+
+
+def _validated_model(model: Any) -> Any:
+    if isinstance(model, (str, bytes, bytearray, Mapping)) or not all(
+            callable(getattr(model, name, None))
+            for name in ("get_restraints_manager", "get_sites_cart", "set_sites_cart")):
+        raise ValueError("model must provide cctbx model methods")
+    return model
+
+
+def _validated_callback(callback: Any, label: str) -> Any:
+    if callback is not None and not callable(callback):
+        raise ValueError(f"{label} must be callable, got {callback!r}")
+    return callback
 
 
 class _Halt(Exception):
@@ -49,9 +89,12 @@ class _StateStream:
         stride: int = 1,
         halt_by_raising: bool = False,
     ):
-        self._on_state = on_state
-        self._should_stop = should_stop
-        self._stride = max(1, stride)
+        self._on_state = _validated_callback(on_state, "on_state")
+        self._should_stop = _validated_callback(should_stop, "should_stop")
+        self._stride = _positive_int(stride, "stride")
+        if not isinstance(halt_by_raising, bool):
+            raise ValueError(
+                f"halt_by_raising must be a bool, got {halt_by_raising!r}")
         self._halt_by_raising = halt_by_raising
         self.last: Optional[np.ndarray] = None
         self.n_states = 0  # distinct conformations cctbx produced
@@ -97,6 +140,12 @@ def minimize_geometry(
     builds restraints. Returns the bond/angle RMSDs either side of the run, the state
     counts, and whether it was stopped.
     """
+    model = _validated_model(model)
+    on_state = _validated_callback(on_state, "on_state")
+    should_stop = _validated_callback(should_stop, "should_stop")
+    max_iterations = _nonnegative_int(max_iterations, "max_iterations")
+    stride = _positive_int(stride, "stride")
+
     import scitbx.lbfgs
     from cctbx import geometry_restraints
     from mmtbx.refinement import geometry_minimization
@@ -174,8 +223,17 @@ def minimize_to_map(
     cctbx derives it (``mmtbx.refinement.real_space.weight``); the value used comes
     back as ``weight``. Otherwise this behaves like :func:`minimize_geometry`.
     """
+    model = _validated_model(model)
+    on_state = _validated_callback(on_state, "on_state")
+    should_stop = _validated_callback(should_stop, "should_stop")
+    max_iterations = _nonnegative_int(max_iterations, "max_iterations")
+    stride = _positive_int(stride, "stride")
+
     from scitbx.array_family import flex
     from mmtbx.refinement.real_space import individual_sites
+
+    if not isinstance(map_data, flex.double):
+        raise ValueError("map_data must be a cctbx flex.double map")
 
     from . import edits
     edits.build_restraints(model)  # honors any user restraint edits carried on the model

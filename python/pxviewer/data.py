@@ -10,11 +10,64 @@ module is only the schema — which categories and columns a topology has.
 """
 
 import dataclasses
+import operator
+from collections.abc import Mapping
 from typing import List, Sequence
 
 import numpy as np
 
 from . import bcif
+
+
+def _text_column(value, label: str) -> List[str]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence of strings, got {value!r}")
+    try:
+        items = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of strings, got {value!r}") from exc
+    if not all(isinstance(item, str) and "\0" not in item for item in items):
+        raise ValueError(f"{label} must contain only strings")
+    return items
+
+
+def _numeric_column(value, label: str, dtype, *, integer: bool = False) -> np.ndarray:
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a numeric sequence, got {value!r}")
+    try:
+        items = list(value)
+        array = np.asarray(items)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a one-dimensional numeric array") from exc
+    if array.ndim != 1:
+        raise ValueError(f"{label} must be one-dimensional")
+    if any(isinstance(item, (bool, np.bool_)) for item in items):
+        raise ValueError(f"{label} must not contain booleans")
+    if array.dtype.kind == "b" or array.dtype.kind not in "iuf":
+        raise ValueError(f"{label} must contain real numbers")
+    if not np.isfinite(array).all():
+        raise ValueError(f"{label} must contain only finite values")
+    if integer and array.size and not np.equal(array, np.floor(array)).all():
+        raise ValueError(f"{label} must contain integer values")
+    return np.asarray(array, dtype=dtype)
+
+
+def _sequence(value, label: str) -> list:
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence, got {value!r}")
+    try:
+        return list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence, got {value!r}") from exc
+
+
+def _integer(value, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got a bool")
+    try:
+        return operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
 
 
 @dataclasses.dataclass
@@ -42,10 +95,14 @@ class AtomArrays:
     occ: "np.ndarray | None" = None
 
     def __post_init__(self) -> None:
-        self.resseq = np.asarray(self.resseq, dtype=np.int32)
-        self.x = np.asarray(self.x, dtype=np.float32)
-        self.y = np.asarray(self.y, dtype=np.float32)
-        self.z = np.asarray(self.z, dtype=np.float32)
+        self.element = _text_column(self.element, "element")
+        self.name = _text_column(self.name, "atom name")
+        self.resname = _text_column(self.resname, "residue name")
+        self.chain = _text_column(self.chain, "chain")
+        self.resseq = _numeric_column(self.resseq, "resseq", np.int32, integer=True)
+        self.x = _numeric_column(self.x, "x", np.float32)
+        self.y = _numeric_column(self.y, "y", np.float32)
+        self.z = _numeric_column(self.z, "z", np.float32)
         n = len(self.element)
         if not (len(self.name) == len(self.resname) == len(self.chain) == n
                 == self.resseq.shape[0] == self.x.shape[0] == self.y.shape[0] == self.z.shape[0]):
@@ -53,11 +110,21 @@ class AtomArrays:
         if self.id is None:
             self.id = np.arange(1, n + 1, dtype=np.int32)
         else:
-            self.id = np.asarray(self.id, dtype=np.int32)
+            self.id = _numeric_column(self.id, "atom id", np.int32, integer=True)
+            if self.id.shape[0] != n:
+                raise ValueError("AtomArrays columns must all have the same length")
+        if self.altloc is not None:
+            self.altloc = _text_column(self.altloc, "altloc")
+            if len(self.altloc) != n:
+                raise ValueError("AtomArrays columns must all have the same length")
         if self.b is not None:
-            self.b = np.asarray(self.b, dtype=np.float32)
+            self.b = _numeric_column(self.b, "B factor", np.float32)
+            if self.b.shape[0] != n:
+                raise ValueError("AtomArrays columns must all have the same length")
         if self.occ is not None:
-            self.occ = np.asarray(self.occ, dtype=np.float32)
+            self.occ = _numeric_column(self.occ, "occupancy", np.float32)
+            if self.occ.shape[0] != n:
+                raise ValueError("AtomArrays columns must all have the same length")
 
     def __len__(self) -> int:
         return len(self.element)
@@ -75,14 +142,27 @@ _SHEET_KINDS = {"sheet", "strand", "e", "s", "beta"}
 def _normalize_ss(secondary_structure) -> tuple:
     """Split [(chain, beg, end, kind)] into _struct_conf and _struct_sheet_range rows."""
     helices, sheets = [], []
-    for entry in secondary_structure:
-        chain, beg, end, kind = entry
-        k = str(kind).lower()
+    for entry in _sequence(secondary_structure, "secondary_structure"):
+        row = _sequence(entry, "secondary_structure row")
+        if len(row) != 4:
+            raise ValueError(
+                "secondary_structure rows must be (chain, beg, end, kind)")
+        chain, beg, end, kind = row
+        if not isinstance(chain, str) or "\0" in chain:
+            raise ValueError(f"secondary-structure chain must be a string, got {chain!r}")
+        if not isinstance(kind, str):
+            raise ValueError(
+                f"secondary-structure kind must be 'helix' or 'sheet', got {kind!r}")
+        beg = _integer(beg, "secondary-structure start")
+        end = _integer(end, "secondary-structure end")
+        if beg > end:
+            raise ValueError("secondary-structure start must not exceed its end")
+        k = kind.lower()
         if k in _HELIX_KINDS:
-            helices.append((f"H{len(helices) + 1}", str(chain), int(beg), int(end)))
+            helices.append((f"H{len(helices) + 1}", chain, beg, end))
         elif k in _SHEET_KINDS:
             n = len(sheets) + 1
-            sheets.append((str(n), str(n), str(chain), int(beg), int(end)))
+            sheets.append((str(n), str(n), chain, beg, end))
         else:
             raise ValueError(f"unknown secondary-structure kind {kind!r}; use 'helix' or 'sheet'")
     return helices, sheets
@@ -238,6 +318,14 @@ def encode_bcif_arrays(
     a list of ``(chain, beg_resseq, end_resseq, kind)`` with ``kind`` ``"helix"`` or
     ``"sheet"``.
     """
+    if not isinstance(arrays, AtomArrays):
+        raise ValueError(f"arrays must be an AtomArrays, got {arrays!r}")
+    if not isinstance(block_header, str) or not block_header or "\0" in block_header:
+        raise ValueError(f"block_header must be a non-empty string, got {block_header!r}")
+    if not isinstance(polymer, bool):
+        raise ValueError(f"polymer must be a bool, got {polymer!r}")
+    if secondary_structure is not None:
+        secondary_structure = _sequence(secondary_structure, "secondary_structure")
     if secondary_structure:
         polymer = True
     label_asym = _label_asym_ids(arrays.chain)

@@ -213,8 +213,38 @@ def exercise_kernel_and_proxy_arguments_validate_before_starting():
         lambda: AppKernel({None: 1}), lambda: AppKernel({"": 1}),
         lambda: AppKernel({"has\0nul": 1}),
         lambda: GuiThreadProxy(None, lambda fn: fn()),
-        lambda: GuiThreadProxy(object(), None),
+        lambda: GuiThreadProxy(object(), None), lambda: GuiThreadProxy(object(), 3),
         lambda: EmbeddedConsole(None), lambda: EmbeddedConsole(3),
+        lambda: EmbeddedConsole(object()),
+    ):
+        with raises(ValueError):
+            call()
+
+    # These entry points validate before reaching `_app`, `_exec_lock` or the
+    # Jupyter client, so a bare object can exercise the boundary safely.
+    kernel = AppKernel.__new__(AppKernel)
+    for call in (
+        lambda: kernel.push(None), lambda: kernel.push(3),
+        lambda: kernel.push("session"), lambda: kernel.push({"": 1}),
+        lambda: kernel.wait_ready(True), lambda: kernel.wait_ready(-1),
+        lambda: kernel.wait_ready(float("nan")),
+        lambda: kernel.execute(3), lambda: kernel.execute(True),
+        lambda: kernel.execute("1 + 1", timeout=True),
+        lambda: kernel.execute("1 + 1", timeout=-1),
+        lambda: kernel.execute("1 + 1", timeout=float("inf")),
+    ):
+        with raises(ValueError):
+            call()
+
+    class KernelLike(object):
+        connection_file = "kernel.json"
+
+        def push(self, mapping):
+            return None
+
+    for call in (
+        lambda: EmbeddedConsole(KernelLike(), banner=3),
+        lambda: EmbeddedConsole(KernelLike(), banner="has\0nul"),
     ):
         with raises(ValueError):
             call()

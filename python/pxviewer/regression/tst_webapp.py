@@ -3,16 +3,19 @@
 from __future__ import absolute_import, division, print_function
 
 import contextlib
+import io
 import json
 import sys
+import tempfile
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from libtbx.test_utils import Exception_expected
 
 from pxviewer import appserver
 from pxviewer.regression.tst_utils import _exercise_selected, skip
-from pxviewer.webapp import Webapp
+from pxviewer.webapp import Webapp, _WebappHandler
 
 
 def get(url, timeout=5):
@@ -104,6 +107,56 @@ def exercise_an_unknown_demo_is_rejected():
             raise Exception_expected
         except urllib.error.HTTPError as e:
             assert e.code == 400
+
+
+def exercise_demo_and_frontend_paths_cannot_escape_their_roots():
+    """An encoded demo name must be rejected before mkdir, and /build must stay
+    under the frontend root even when the intermediate directory exists."""
+    with webapp() as app:
+        escaped = app.volume_dir.parent / "escape"
+        try:
+            get("%sapi/volume-demo/..%%2Fescape" % app.url)
+            raise Exception_expected
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        assert not escaped.exists(), "rejected demo created a directory outside volume_dir"
+
+        try:
+            get("%sapi/volume-demo/gaussian/extra" % app.url)
+            raise Exception_expected
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
+
+    class Probe(_WebappHandler):
+        def __init__(self):
+            pass
+
+        def send_error(self, code, message=None, explain=None):
+            self.status = code
+
+        def send_response(self, code):
+            self.status = code
+
+        def send_header(self, *args):
+            pass
+
+        def end_headers(self):
+            pass
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        frontend = root / "frontend"
+        (frontend / "build").mkdir(parents=True)
+        secret = root / "secret.txt"
+        secret.write_text("SECRET")
+        handler = Probe()
+        handler.frontend_dir = frontend
+        handler.wfile = io.BytesIO()
+        handler.rfile = io.BytesIO()
+        handler.headers = {}
+        handler._serve_frontfile("build/../../secret.txt")
+        assert handler.status == 404
+        assert handler.wfile.getvalue() == b""
 
 
 def exercise_endpoint_arguments_validate_before_creating_work():

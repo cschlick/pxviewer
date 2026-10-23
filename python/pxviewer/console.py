@@ -22,6 +22,8 @@ install hint and the MCP ``python`` tool reports the missing extra.
 
 from __future__ import annotations
 
+import math
+import numbers
 import os
 import re
 import sys
@@ -128,6 +130,15 @@ def _validated_namespace(mapping: Optional[Mapping[str, Any]], label: str) -> di
         if not isinstance(name, str) or not name or "\0" in name:
             raise ValueError(f"{label} names must be non-empty strings, got {name!r}")
     return out
+
+
+def _normalized_timeout(timeout: float, label: str = "timeout") -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, numbers.Real):
+        raise ValueError(f"{label} must be a finite nonnegative number, got {timeout!r}")
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError(f"{label} must be a finite nonnegative number, got {timeout!r}")
+    return timeout
 
 
 class AppKernel:
@@ -255,6 +266,7 @@ class AppKernel:
 
     def wait_ready(self, timeout: float = 30.0) -> bool:
         """True once the kernel answers a kernel_info request."""
+        timeout = _normalized_timeout(timeout, "wait timeout")
         client = self._exec()
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -277,6 +289,9 @@ class AppKernel:
         ``image/png``). Errors come back structured, not raised — an exec
         tool's caller needs the traceback, not the exception's loss.
         """
+        if not isinstance(code, str):
+            raise ValueError(f"code must be a string, got {code!r}")
+        timeout = _normalized_timeout(timeout, "execution timeout")
         with self._exec_lock:
             client = self._exec()
             if not self._served:

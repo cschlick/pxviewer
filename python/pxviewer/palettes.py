@@ -16,11 +16,18 @@ from __future__ import annotations
 
 import colorsys
 import json
+import operator
 import random
+import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import List, Optional
 
 _PALETTES_PATH = Path(__file__).resolve().parent / "data" / "palettes.json"
+
+
+_FALLBACK = [["#4C78A8", "#F58518", "#54A24B", "#B279A2"]]
+_HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}\Z")
 
 
 def load_palettes() -> List[List[str]]:
@@ -32,8 +39,19 @@ def load_palettes() -> List[List[str]]:
     try:
         data = json.loads(_PALETTES_PATH.read_text())
     except Exception:  # pragma: no cover - the file ships with the package
-        return [["#4C78A8", "#F58518", "#54A24B", "#B279A2"]]
-    return [list(colors) for colors in data.values() if len(colors) >= 4]
+        return [list(_FALLBACK[0])]
+    if not isinstance(data, Mapping):
+        return [list(_FALLBACK[0])]
+    palettes = []
+    for colors in data.values():
+        try:
+            row = list(colors)
+        except TypeError:
+            continue
+        if len(row) >= 4 and all(
+                isinstance(c, str) and _HEX_COLOR.fullmatch(c) for c in row[:4]):
+            palettes.append(row[:4])
+    return palettes or [list(_FALLBACK[0])]
 
 
 #: How many objects share one random group before a new one is rolled.
@@ -57,6 +75,15 @@ def suggested_colors(count: int = 8) -> List[str]:
     imported from somewhere else. Spread around the hue circle and de-duplicated, so
     neighboring swatches read apart instead of being three versions of the same pink.
     """
+    if isinstance(count, bool):
+        raise ValueError("palette color count must be a positive integer, got a bool")
+    try:
+        count = operator.index(count)
+    except TypeError as exc:
+        raise ValueError(
+            f"palette color count must be a positive integer, got {count!r}") from exc
+    if count <= 0:
+        raise ValueError("palette color count must be a positive integer")
     seen: List[str] = []
     for palette in load_palettes():
         for color in palette:
@@ -81,6 +108,14 @@ class PaletteCycler:
     """
 
     def __init__(self, *, seed: Optional[int] = None) -> None:
+        if seed is not None:
+            if isinstance(seed, bool):
+                raise ValueError("palette seed must be an integer or None, got a bool")
+            try:
+                seed = operator.index(seed)
+            except TypeError as exc:
+                raise ValueError(
+                    f"palette seed must be an integer or None, got {seed!r}") from exc
         self._palettes = load_palettes()
         self._rng = random.Random(seed)  # seed only for tests; None -> entropy, different runs
         self._group = list(self._rng.choice(self._palettes))

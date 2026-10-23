@@ -34,22 +34,35 @@ def add_hydrogens(model: Any, *, flip: bool = True, data_manager: Any = None) ->
 
     from .cctbx_io import data_manager as _dm
 
-    workdir = tempfile.mkdtemp(prefix="pxviewer-reduce2-")
-    in_path = os.path.join(workdir, "in.pdb")
-    out_path = os.path.join(workdir, "in_H.pdb")
-    with open(in_path, "w") as fh:
-        fh.write(model.model_as_pdb())
+    if not isinstance(flip, bool):
+        raise ValueError(f"flip must be a bool, got {flip!r}")
+    serialize = getattr(model, "model_as_pdb", None)
+    if not callable(serialize):
+        raise ValueError("model must provide model_as_pdb()")
+    if data_manager is not None and not all(
+            callable(getattr(data_manager, name, None))
+            for name in ("process_model_file", "get_model")):
+        raise ValueError("data_manager must provide process_model_file() and get_model()")
+    pdb_text = serialize()
+    if not isinstance(pdb_text, str):
+        raise ValueError("model_as_pdb() must return text")
 
-    args = [in_path, "approach=add", "n_terminal_charge=no_charge",
-            # Ions and other het residues have no hydrogens (so no H restraints);
-            # without this reduce2 stops with "Restraints were not found for: NA CA".
-            "ignore_missing_restraints=True",
-            f"output.filename={out_path}", "output.overwrite=True"]
-    if flip:
-        args.append("add_flip_movers=True")
-    with open(os.devnull, "w") as devnull:
-        run_program(program_class=reduce2.Program, args=args, logger=devnull)
+    with tempfile.TemporaryDirectory(prefix="pxviewer-reduce2-") as workdir:
+        in_path = os.path.join(workdir, "in.pdb")
+        out_path = os.path.join(workdir, "in_H.pdb")
+        with open(in_path, "w") as fh:
+            fh.write(pdb_text)
 
-    dm = _dm(data_manager)
-    dm.process_model_file(out_path)
-    return dm.get_model(out_path)
+        args = [in_path, "approach=add", "n_terminal_charge=no_charge",
+                # Ions and other het residues have no hydrogens (so no H restraints);
+                # without this reduce2 stops with "Restraints were not found for: NA CA".
+                "ignore_missing_restraints=True",
+                f"output.filename={out_path}", "output.overwrite=True"]
+        if flip:
+            args.append("add_flip_movers=True")
+        with open(os.devnull, "w") as devnull:
+            run_program(program_class=reduce2.Program, args=args, logger=devnull)
+
+        dm = _dm(data_manager)
+        dm.process_model_file(out_path)
+        return dm.get_model(out_path)

@@ -2223,7 +2223,7 @@ class AppCore:
             def apply_on_main() -> None:
                 from .qscore import DOMAIN, PALETTE
 
-                current = self._model_entry(mid)
+                current = self._model_entry(mid, missing_ok=True)
                 # The model may have been unloaded, or the user may have picked another
                 # color while this ran — either way these values are no longer wanted.
                 if current is None or current.get("color") != _QSCORE_COLOR:
@@ -2299,7 +2299,7 @@ class AppCore:
                               if model is not None else None)
 
             def apply_on_main() -> None:
-                current = self._model_entry(mid)
+                current = self._model_entry(mid, missing_ok=True)
                 # The model may have been unloaded, or the user may have picked another
                 # color while this ran — either way these values are no longer wanted.
                 if current is None or current.get("color") != _CC_COLOR:
@@ -2361,7 +2361,7 @@ class AppCore:
         beside the per-residue checks costs the aggregation and nothing more: the
         analysis those checks already built is handed straight in.
         """
-        entry = self._model_entry(mid)
+        entry = self._model_entry(mid, missing_ok=True)
         if entry is None:
             return
         from . import hotspots
@@ -2382,7 +2382,7 @@ class AppCore:
         residue_values = hotspots.residue_broadcast(model, result.values)
 
         def apply_on_main() -> None:
-            current = self._model_entry(mid)
+            current = self._model_entry(mid, missing_ok=True)
             if current is None:  # unloaded while we worked
                 return
             # A newly computed score supersedes any imported concern field — the mirror
