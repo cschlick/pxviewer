@@ -109,6 +109,93 @@ def exercise_load_select_describe_without_a_viewer():
         app.stop()
 
 
+def exercise_residue_navigation_validates_before_selecting():
+    """A malformed navigation control fails before it moves the residue walk,
+    activates a model, or records a zoom press."""
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(sample_structure_path())
+        mid = app._models[0]["id"]
+        assert app.focus_residue("A", "1") == "chain A and resid 1"
+        app.advance_residue(1)
+        assert app._focused_residue == ("A", "2")
+        before = (app._focused_residue, app._active_model_id,
+                  app._zoom_in_presses, app._zoom_out_presses)
+        for call in (
+            lambda: app.focus_residue(None, "1"),
+            lambda: app.focus_residue("A", 1),
+            lambda: app.advance_residue(1.5),
+            lambda: app.advance_residue(True),
+            lambda: app.advance_residue(0),
+            lambda: app.step_next(1.5),
+            lambda: app.step_next(True),
+            lambda: app.step_next(0),
+            lambda: app.zoom_view(0),
+            lambda: app.zoom_view(1.5),
+            lambda: app.zoom_view(True),
+        ):
+            try:
+                call()
+                raise AssertionError("malformed navigation input was accepted")
+            except ValueError:
+                pass
+        assert (app._focused_residue, app._active_model_id,
+                app._zoom_in_presses, app._zoom_out_presses) == before
+        assert app.select_object(mid) == app._model_entry(mid)["session"].model \
+            .get_sites_cart().size()
+    finally:
+        app.stop()
+
+
+def exercise_fetch_controls_validate_before_starting_a_job():
+    """A malformed fetch request fails at the call boundary; it must not become a
+    background job whose only output is a later network-ish failure."""
+    from pathlib import Path
+    import tempfile
+
+    from pxviewer.appcore import AppCore
+
+    app = AppCore(port=0)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            file_path = directory / "not-a-directory"
+            file_path.write_text("x")
+            app.set_work_dir(directory)
+            assert app.work_dir() == directory
+            before = app.job_state()
+            for call in (
+                lambda: app.set_work_dir(None),
+                lambda: app.set_work_dir(1),
+                lambda: app.set_work_dir(b"map"),
+                lambda: app.set_work_dir(""),
+                lambda: app.set_work_dir(file_path),
+                lambda: app.fetch_and_load(pdb_id="1ubq", entities="model"),
+                lambda: app.fetch_and_load(pdb_id="1ubq", entities=None),
+                lambda: app.fetch_and_load(pdb_id="1ubq", entities=[]),
+                lambda: app.fetch_and_load(pdb_id="1ubq", entities=["nonsense"]),
+                lambda: app.fetch_and_load(entities=["model"]),
+                lambda: app.fetch_and_load(entities=["map"]),
+                lambda: app.fetch_and_load(pdb_id=1, entities=["model"]),
+                lambda: app.fetch_and_load(emdb_number=True, entities=["map"]),
+                lambda: app.fetch_and_load(pdb_id="1ubq", entities=["model"],
+                                           work_dir=file_path),
+            ):
+                try:
+                    call()
+                    raise AssertionError("malformed fetch input was accepted")
+                except (ValueError, TypeError):
+                    pass
+            assert app.work_dir() == directory
+            assert app.job_state() == before
+    finally:
+        app.stop()
+
+
 def exercise_measure_and_edit_take_explicit_atoms():
     """atoms=[...] bypasses the scene selection — an agent can name vertices
     deterministically, and the draw-only session.select() confusion surfaces

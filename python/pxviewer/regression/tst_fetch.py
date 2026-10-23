@@ -176,6 +176,19 @@ def exercise_reuse_existing_skips_a_file_already_there():
             assert len(calls) == 2, "a plain re-fetch should still refresh"
 
 
+def exercise_unknown_fetch_entities_are_rejected():
+    """Filtering unknown names out would turn ``['map', 'typo']`` into a map-only
+    fetch that claims success while silently not downloading what was asked."""
+    with tmp_dir() as work:
+        for entities in (["nonsense"], ["map", "nonsense"], "map", None):
+            try:
+                F.fetch_entry(entities=entities, work_dir=work, emdb_number="1234")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("bad entities accepted: %r" % (entities,))
+
+
 def exercise_an_emdb_only_fetch_is_possible():
     """A regression: the stand-in PDB id has to satisfy iotbx's own validator.
 

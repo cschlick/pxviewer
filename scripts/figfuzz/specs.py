@@ -1093,6 +1093,63 @@ def corpus(data_dir, seed=0):
               "Toggling one channel must preserve the other and model "
               "selection/active state.",
               expect={"models": 1}),
+
+        _spec("r01-marker-lifecycle", "Marker registry and placement",
+              f"Load {p('zn_site.pdb')}. Place finite markers with "
+              "place_marker, toggle them with set_marker_visible, move one "
+              "through _on_marker_move, and remove/clear them. Malformed "
+              "positions, non-finite coordinates, malformed snapped atom "
+              "indices, missing marker ids, and None ids must fail honestly "
+              "without changing the marker list or viewer replay state.",
+              expect={"models": 1}),
+
+        _spec("r02-residue-navigation", "Residue and object navigation",
+              f"Load {p('3nir.pdb')}. Exercise focus_residue, "
+              "advance_residue, step_next, select_object, zoom_view, and "
+              "orient_camera. Valid residue names and steps must select and "
+              "move in order. Malformed chain/resid types, non-integral or "
+              "boolean steps, a zero or non-integral zoom direction, and "
+              "malformed camera vectors/radius must fail without changing "
+              "selection, active model, or camera replay state.",
+              expect={"models": 1}),
+
+        _spec("r03-restraint-notations", "Geometry-row viewer notations",
+              f"Load {p('zn_site.pdb')}. Author enough edits to exercise "
+              "show_restraint_notations with bond/angle/dihedral rows, then "
+              "replace and clear the notation primitives. Unknown kinds, "
+              "malformed spec tuples, and non-integral/out-of-range atom "
+              "indices must fail before drawing or changing the selection.",
+              expect={"models": 1}),
+
+        _spec("r04-viewport-diagnostics", "Background and render diagnostics",
+              f"Load {p('1ubq.pdb')}. Exercise set_background and "
+              "background_color, set_perf_prefs for overlay, pixelScale, post, "
+              "and illumination, and start/stop_perf_capture against the live "
+              "viewport. Valid settings must reach the viewer and restore. "
+              "Malformed colors, unknown preference keys, and non-finite or "
+              "non-positive pixel scales must fail before replay state.",
+              expect={"models": 1}),
+
+        _spec("r05-workdir-scroll-target", "Download target and wheel target",
+              f"Load {p('zn_site.pdb')} and staged wheelmap.mrc. Exercise "
+              "set_volume_scroll_target, set_work_dir, work_dir, and "
+              "fetch_and_load argument validation without contacting the "
+              "network. A stale volume id must not silently clear the wheel "
+              "target. A file path or malformed work directory and unknown "
+              "fetch entities must fail before changing settings or starting "
+              "a job.",
+              stage=[{"path": "wheelmap.mrc", "kind": "blob",
+                      "shape": (32, 32, 32), "seed": 14}],
+              expect={"models": 1, "volumes": 1}),
+
+        _spec("r06-session-id-lifecycle", "Session-owned object ids",
+              f"Load {p('3nir.pdb')}. On the model's LiveSession, add and "
+              "remove a representation and a measurement primitive by id, "
+              "toggle marker/tug/focus-surroundings modes, and verify replay "
+              "state tracks the live objects. Removing an unknown "
+              "representation or primitive id must fail instead of quietly "
+              "sending a no-op removal as if it succeeded.",
+              expect={"models": 1}),
     ]
     return specs
 

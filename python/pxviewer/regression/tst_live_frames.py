@@ -161,9 +161,73 @@ def exercise_nonfinite_view_controls_do_not_reach_replay_state():
             live.set_localres_iso(float("nan"))
         with raises(ValueError):
             live.set_localres_domain(2.0, 1.0)
+        armed = list(live._once_on_ready)
+        with raises(ValueError):
+            live.set_background(None)
+        with raises(ValueError):
+            live.set_background("")
+        with raises(ValueError):
+            live.set_background("nonsense")
+        with raises(ValueError):
+            live.set_background("#12")
+        with raises(ValueError):
+            live.set_perf_prefs(nonsense=True)
+        with raises(ValueError):
+            live.set_perf_prefs(pixelScale=float("nan"))
+        with raises(ValueError):
+            live.set_perf_prefs(pixelScale=0)
+        with raises(ValueError):
+            live.set_perf_prefs(pixelScale=True)
+        with raises(ValueError):
+            live.set_perf_prefs(overlay=1)
+        with raises(ValueError):
+            live.set_perf_prefs(post=["outline"])
+        with raises(ValueError):
+            live.set_perf_prefs(post={"nonsense": "on"})
+        with raises(ValueError):
+            live.set_perf_prefs(post={"outline": {"name": 1}})
+        with raises(ValueError):
+            live.set_perf_prefs(illumination="yes")
+        live.set_background("rgb(1, 2, 3)")
+        live.set_perf_prefs(overlay=True, occlusionOff=True, pixelScale=1.0,
+                            post={"outline": "on"}, illumination={"enabled": False})
+        assert live._once_on_ready[:-1] == armed
+        assert live._once_on_ready[-1]["color"] == "rgb(1, 2, 3)"
         assert live._clips == clips
         assert live._volume_position == positions
         assert live._last_localres is localres
+
+
+def exercise_malformed_marker_events_do_not_reach_handlers():
+    """The browser event parser is the last boundary before AppCore's registry:
+    a NaN or bool must not become a marker just because JSON carried it."""
+    with session() as live:
+        placed, moved = [], []
+        live.on_marker(lambda pos, atom: placed.append((pos, atom)))
+        live.on_marker_move(
+            lambda mid, pos, final: moved.append((mid, pos, final)))
+        for event in (
+            {"type": "marker", "position": [0, 1], "atom": None},
+            {"type": "marker", "position": [0, 1, float("nan")], "atom": None},
+            {"type": "marker", "position": "123", "atom": None},
+            {"type": "marker", "position": [0, 1, 2], "atom": True},
+            {"type": "marker", "position": [0, 1, 2], "atom": 99},
+            {"type": "marker-move", "id": "", "position": [0, 1, 2],
+             "final": True},
+            {"type": "marker-move", "id": "m", "position": [0, 1],
+             "final": True},
+            {"type": "marker-move", "id": "m", "position": [0, 1, 2],
+             "final": "yes"},
+        ):
+            live._on_message(json.dumps(event))
+        assert placed == [] and moved == []
+        live._on_message(json.dumps(
+            {"type": "marker", "position": [0, 1, 2], "atom": 1}))
+        live._on_message(json.dumps(
+            {"type": "marker-move", "id": "m", "position": [3, 4, 5],
+             "final": True}))
+        assert placed == [([0.0, 1.0, 2.0], 1)]
+        assert moved == [("m", [3.0, 4.0, 5.0], True)]
 
 
 def exercise_a_pick_reaches_its_handler():

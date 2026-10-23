@@ -252,7 +252,15 @@ def fetch_entry(
     """
     import iotbx.pdb.fetch as F
 
-    entities = [e for e in entities if e in _ENTITIES]
+    if isinstance(entities, (str, bytes)):
+        raise ValueError("entities must be a sequence of entity names")
+    try:
+        entities = list(entities)
+    except TypeError as exc:
+        raise ValueError("entities must be a sequence of entity names") from exc
+    unknown = [e for e in entities if e not in _ENTITIES]
+    if unknown:
+        raise ValueError(f"unknown fetch entities: {unknown}")
     if not entities:
         raise ValueError("nothing selected to fetch")
 

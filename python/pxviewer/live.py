@@ -69,10 +69,12 @@ import dataclasses
 import json
 import math
 import operator
+import re
 import struct
 import threading
 import time
 from http import HTTPStatus
+from collections.abc import Mapping
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, get_args
 
 import numpy as np
@@ -91,7 +93,15 @@ __all__ = ["LiveSession", "Selection", "Primitive", "ComponentExpression", "ATOM
 # Representation vocabulary is MVS's RepresentationTypeT (structure subset), mapped
 # to Mol*'s internal representation names. Colors are MVS ColorNamesT (uniform)
 # or a Mol* color theme layered on top (e.g. 'element-symbol').
-_SVG_COLOR_NAMES = set(get_args(ColorNamesT))
+_SVG_COLOR_NAMES = set(get_args(ColorNamesT)) | {
+    # Mol*'s ColorNames table has a handful of web-color extensions MVS omits.
+    "laserlemon", "maroon2", "maroon3", "purple2", "purple3", "rebeccapurple",
+}
+_HEX_COLOR = re.compile(r"^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$",
+                        re.IGNORECASE)
+_RGB_COLOR = re.compile(
+    r"^rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)$",
+    re.IGNORECASE)
 _STRUCTURE_REPR_TYPES = set(get_args(RepresentationTypeT)) - {"isosurface"}  # isosurface is for volumes
 _REPR_ALIASES = {
     "sphere": "spacefill",
@@ -131,6 +141,8 @@ _PROBE_CHANNELS = (PROBE_CONTACTS, PROBE_CLASHES)
 
 def _finite_vec3(value: Any, label: str) -> List[float]:
     """Normalize an Angstrom-space 3-vector, refusing malformed wire values."""
+    if isinstance(value, (str, bytes)):
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}")
     try:
         out = [_normalized_finite(c, label) for c in value]
     except (TypeError, ValueError) as exc:
@@ -150,14 +162,18 @@ def _normalized_opacity(value: Any, label: str) -> float:
 
 
 def _normalized_wire_color(value: Any, label: str) -> str:
-    """A Mol* color the frontend can decode: an SVG name or #rgb/#rrggbb."""
-    text = str(value)
-    if text in _SVG_COLOR_NAMES:
+    """A Mol* color the frontend can decode: an X11 name, hex or rgb()."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{label} must be a color string, got {value!r}")
+    text = value.lower()
+    if text in _SVG_COLOR_NAMES or _HEX_COLOR.fullmatch(text):
         return text
-    if (len(text) in (4, 7) and text.startswith("#")
-            and all(c in "0123456789abcdefABCDEF" for c in text[1:])):
-        return text.lower()
-    raise ValueError(f"{label} must be an SVG color name or #rgb/#rrggbb, got {value!r}")
+    match = _RGB_COLOR.fullmatch(text)
+    if match is not None and all(int(c) <= 255 for c in match.groups()):
+        return text
+    raise ValueError(
+        f"{label} must be an X11 color name, #rgb/#rrggbb or rgb(), got {value!r}")
 
 
 def _finite_json(value: Any, label: str) -> Any:
@@ -921,7 +937,56 @@ class LiveSession:
         Canvas-global — every session shares the one plugin, so this need only
         be sent on one. Thread-safe.
         """
-        message = json.dumps({"type": "perf_prefs", **prefs})
+        unknown = set(prefs) - {
+            "overlay", "occlusionOff", "pixelScale", "post", "illumination"}
+        if unknown:
+            raise ValueError(f"unknown performance preference(s): {sorted(unknown)}")
+        normalized: Dict[str, Any] = {}
+        for key in ("overlay", "occlusionOff"):
+            if key in prefs:
+                if not isinstance(prefs[key], bool):
+                    raise ValueError(f"{key} must be a bool, got {prefs[key]!r}")
+                normalized[key] = prefs[key]
+        if "pixelScale" in prefs:
+            scale = prefs["pixelScale"]
+            if isinstance(scale, bool):
+                raise ValueError(f"pixelScale must be a positive number, got {scale!r}")
+            scale = _normalized_finite(scale, "pixelScale")
+            if scale <= 0:
+                raise ValueError(f"pixelScale must be positive, got {scale!r}")
+            normalized["pixelScale"] = scale
+        if "post" in prefs:
+            post = prefs["post"]
+            if not isinstance(post, Mapping):
+                raise ValueError(f"post must be a mapping, got {post!r}")
+            allowed = {"occlusion", "shadow", "outline", "dof", "antialiasing",
+                       "sharpening", "bloom", "background"}
+            unknown_post = set(post) - allowed
+            if unknown_post:
+                raise ValueError(
+                    f"unknown postprocessing pass(es): {sorted(unknown_post)}")
+            for name, value in post.items():
+                if isinstance(value, str):
+                    continue
+                if (isinstance(value, Mapping)
+                        and ("name" not in value or isinstance(value["name"], str))
+                        and ("params" not in value or isinstance(value["params"], Mapping))):
+                    continue
+                raise ValueError(
+                    "post values must be a pass name or {'name', 'params'} mapping, "
+                    f"got {value!r} for {name!r}")
+            normalized["post"] = dict(post)
+        if "illumination" in prefs:
+            illumination = prefs["illumination"]
+            if not isinstance(illumination, (bool, Mapping)):
+                raise ValueError(
+                    f"illumination must be a bool or parameter mapping, got "
+                    f"{illumination!r}")
+            normalized["illumination"] = (dict(illumination)
+                                          if isinstance(illumination, Mapping)
+                                          else illumination)
+        message = json.dumps({"type": "perf_prefs",
+                              **_finite_json(normalized, "performance preferences")})
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
@@ -1661,7 +1726,10 @@ class LiveSession:
 
     def set_background(self, color: str) -> None:
         """Set the viewport's background color — the restore half of a saved view."""
-        self._send_or_arm({"type": "background-set", "color": color})
+        self._send_or_arm({
+            "type": "background-set",
+            "color": _normalized_wire_color(color, "background color"),
+        })
 
     def _send_or_arm(self, message: dict) -> None:
         """Send now when a client is connected, else hold for its "ready".
@@ -2026,8 +2094,12 @@ class LiveSession:
 
     def remove_primitive(self, primitive_id: str) -> None:
         """Remove a primitive (angle/distance/dihedral/label) by its id. Thread-safe."""
-        self._primitives.pop(primitive_id, None)
-        self._send_control({"type": "primitive", "action": "remove", "id": str(primitive_id)})
+        if not isinstance(primitive_id, str) or not primitive_id:
+            raise ValueError(f"primitive id must be a non-empty string, got {primitive_id!r}")
+        if primitive_id not in self._primitives:
+            raise ValueError(f"no primitive {primitive_id!r}")
+        del self._primitives[primitive_id]
+        self._send_control({"type": "primitive", "action": "remove", "id": primitive_id})
 
     def clear_primitives(self) -> None:
         """Remove all primitives from the viewer. Thread-safe."""
@@ -2069,6 +2141,12 @@ class LiveSession:
         ``params`` passes type-specific options. Returns the id; representations track
         streamed coordinates.
         """
+        if id is not None:
+            if not isinstance(id, str) or not id:
+                raise ValueError(
+                    f"representation id must be a non-empty string, got {id!r}")
+            if id in self._representations:
+                raise ValueError(f"representation id {id!r} is already in use")
         spec = self._make_repr_spec(
             type, color, color_value, carbon_color, on, opacity, params, id)
         self._representations[spec["id"]] = spec
@@ -2077,7 +2155,12 @@ class LiveSession:
 
     def remove_representation(self, representation_id: str) -> None:
         """Remove a representation by id. Thread-safe."""
-        self._representations.pop(representation_id, None)
+        if not isinstance(representation_id, str) or not representation_id:
+            raise ValueError(
+                f"representation id must be a non-empty string, got {representation_id!r}")
+        if representation_id not in self._representations:
+            raise ValueError(f"no representation {representation_id!r}")
+        del self._representations[representation_id]
         self._send_representations()
 
     def clear_representations(self) -> None:
@@ -2546,6 +2629,12 @@ class LiveSession:
         return self.select_by(indices=idx)
 
     def _add_primitive(self, kind: str, specs: List[Any], options: dict, primitive_id: Optional[str]) -> Primitive:
+        if primitive_id is not None:
+            if not isinstance(primitive_id, str) or not primitive_id:
+                raise ValueError(
+                    f"primitive id must be a non-empty string, got {primitive_id!r}")
+            if primitive_id in self._primitives:
+                raise ValueError(f"primitive id {primitive_id!r} is already in use")
         selections = [self._as_selection(s) for s in specs]
         groups = [s.indices for s in selections]
         for group in groups:
@@ -2915,27 +3004,38 @@ class LiveSession:
                     except Exception:  # pragma: no cover - user callback errors
                         pass
         elif etype == "marker":
-            position = event.get("position")
             atom = event.get("atom")
-            if isinstance(position, list) and len(position) == 3:
-                pos = [float(c) for c in position]
-                idx = atom if isinstance(atom, int) else None
-                for handler in self._marker_handlers:
-                    try:
-                        handler(pos, idx)
-                    except Exception:  # pragma: no cover - user callback errors
-                        pass
+            try:
+                pos = _finite_vec3(event.get("position"), "marker position")
+            except ValueError:
+                return
+            if atom is None:
+                idx = None
+            elif (isinstance(atom, int) and not isinstance(atom, bool)
+                    and 0 <= atom < self._n_atoms):
+                idx = atom
+            else:
+                return
+            for handler in self._marker_handlers:
+                try:
+                    handler(pos, idx)
+                except Exception:  # pragma: no cover - user callback errors
+                    pass
         elif etype == "marker-move":
             mid = event.get("id")
-            position = event.get("position")
-            if isinstance(mid, str) and isinstance(position, list) and len(position) == 3:
-                pos = [float(c) for c in position]
-                final = bool(event.get("final"))
-                for handler in self._marker_move_handlers:
-                    try:
-                        handler(mid, pos, final)
-                    except Exception:  # pragma: no cover - user callback errors
-                        pass
+            try:
+                pos = _finite_vec3(event.get("position"), "marker position")
+            except ValueError:
+                return
+            final = event.get("final")
+            if (not isinstance(mid, str) or not mid
+                    or not isinstance(final, bool)):
+                return
+            for handler in self._marker_move_handlers:
+                try:
+                    handler(mid, pos, final)
+                except Exception:  # pragma: no cover - user callback errors
+                    pass
         elif etype == "volume-iso-changed":
             ref, value = event.get("ref"), event.get("value")
             if isinstance(ref, str) and isinstance(value, (int, float)):

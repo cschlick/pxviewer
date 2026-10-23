@@ -786,6 +786,26 @@ def exercise_a_restraint_row_marks_every_atom_in_the_restraint():
         app.show_restraint_notations(mid, specs)
         assert app._restraint_prim_ids == ["geomsel-0", "geomsel-1"]
 
+        # A malformed row is rejected before the standing notation or selection is
+        # touched; otherwise every bad table sync would erase a valid overlay.
+        from libtbx.test_utils import raises
+        before_ids = list(app._restraint_prim_ids)
+        before_selection = list(app._scene_selection.get(mid, ()))
+        for bad in (
+            [("nonsense", (0, 1))],
+            [("bond",)],
+            [("bond", (0, 1), "extra")],
+            [("bond", (0.9, 1))],
+            [("bond", (True, 1))],
+            [("bond", (0, 999999))],
+            [("bond", (0, 1, 2))],
+            [("bond", "01")],
+        ):
+            with raises((ValueError, IndexError)):
+                app.show_restraint_notations(mid, bad)
+            assert app._restraint_prim_ids == before_ids
+            assert list(app._scene_selection.get(mid, ())) == before_selection
+
 
 # -- selecting by expression --------------------------------------------------
 

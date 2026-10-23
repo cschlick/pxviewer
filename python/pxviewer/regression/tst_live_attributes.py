@@ -181,6 +181,27 @@ def exercise_nonfinite_representation_controls_are_rejected():
         assert live._representations == before
 
 
+def exercise_representation_ids_are_real_and_unique():
+    """A remove call must mean a live layer went away — not send a confident no-op."""
+    with session() as live:
+        rid = live.add_representation("spacefill", id="layer")
+        before = dict(live._representations)
+        for call in (
+            lambda: live.add_representation("cartoon", id=rid),
+            lambda: live.add_representation("cartoon", id=""),
+            lambda: live.add_representation("cartoon", id=1),
+            lambda: live.remove_representation("repr-99"),
+            lambda: live.remove_representation(""),
+            lambda: live.remove_representation(None),
+            lambda: live.remove_representation(1),
+        ):
+            with raises(ValueError):
+                call()
+        assert live._representations == before
+        live.remove_representation(rid)
+        assert rid not in live._representations
+
+
 def exercise_a_missing_value_survives_as_nan():
     """nan means "not computed for this atom" -- Q-score leaves it on every hydrogen --
     and the theme draws those in its missing color. Encoding it as a number would paint

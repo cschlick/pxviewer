@@ -183,6 +183,12 @@ def exercise_removing_a_volume_drops_its_replay_state():
         app.set_volume_negative_visible(vid, False)
         app.set_volume_clip(vid, 0.2, 0.8)
         app.set_volume_scroll_target(vid)
+        try:
+            app.set_volume_scroll_target("volume-99")
+            raise AssertionError("a stale scroll target was treated as clear")
+        except ValueError:
+            pass
+        assert app._volume_scroll_target == vid
 
         app.remove_volume(vid)
         for state in (

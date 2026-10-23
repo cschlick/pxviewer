@@ -549,9 +549,9 @@ def exercise_dragging_a_marker_moves_it_and_never_tugs():
         session = app._control_session()
         assert isinstance(session, Recording_session)
 
-        app._on_marker([1.0, 2.0, 3.0], atom=5)        # placed, snapped to atom 5
+        app._on_marker([1.0, 2.0, 3.0], atom=1)        # placed, snapped to atom 1
         mid = app._markers[0]["id"]
-        assert app._markers[0]["atom"] == 5
+        assert app._markers[0]["atom"] == 1
         assert session.marker_updates
         assert session.marker_updates[-1][0][0]["id"] == mid   # the viewer was told
 
@@ -564,6 +564,24 @@ def exercise_dragging_a_marker_moves_it_and_never_tugs():
         app._on_marker_move(mid, [7.0, 8.0, 9.0], final=True)
         assert app._markers[0]["position"] == [7.0, 8.0, 9.0]
         assert app._tug is None
+
+        # A malformed placement/move must fail before the marker registry changes:
+        # otherwise the bad entry keeps poisoning every later _draw_markers call.
+        before = [dict(m) for m in app._markers]
+        for call in (
+            lambda: app._on_marker([1.0, 2.0], None),
+            lambda: app._on_marker([0.0, float("nan"), 1.0], None),
+            lambda: app._on_marker([0.0, 1.0, 2.0], atom=0.9),
+            lambda: app._on_marker([0.0, 1.0, 2.0], atom=True),
+            lambda: app._on_marker([0.0, 1.0, 2.0], atom=99),
+            lambda: app._on_marker_move(mid, [1.0, 2.0], False),
+            lambda: app._on_marker_move(mid, [1.0, float("nan"), 2.0], False),
+            lambda: app.set_marker_visible(None, False),
+            lambda: app.remove_marker(None),
+        ):
+            with raises((ValueError, IndexError)):
+                call()
+        assert [dict(m) for m in app._markers] == before
 
 
 def exercise_placing_a_ligand_clears_the_input_fields():

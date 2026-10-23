@@ -3469,8 +3469,16 @@ class AppCore:
         """A marker was placed: register it (so it appears in the Objects list as a handle)
         and draw it. ``atom`` is the picked atom index if the click landed on one, else
         None. Runs on a session's event-loop thread; the list/markup are cheap and safe."""
+        from .live import _finite_vec3
+
+        point = _finite_vec3(position, "marker position")
+        if atom is not None:
+            session = self.active_model_session()
+            model = getattr(session, "model", None)
+            if model is None:
+                raise ValueError("a snapped marker needs an active model")
+            atom = self._atom_index(atom, len(model.get_sites_cart()))
         self._marker_counter += 1
-        point = [float(c) for c in position]
         # 'name' is what the object list shows: a ligand marker to the user, though the
         # marker machinery itself stays generic for other tools.
         self._markers.append({
@@ -3488,7 +3496,7 @@ class AppCore:
 
     def _marker_entry(self, mid, *, missing_ok: bool = False):
         entry = next((m for m in self._markers if m["id"] == mid), None)
-        if entry is None and mid is not None and not missing_ok:
+        if entry is None and not missing_ok:
             raise ValueError(f"no marker {mid!r} — "
                              f"status() lists the ids (e.g. 'marker-1')")
         return entry
@@ -3518,7 +3526,10 @@ class AppCore:
         entry = self._marker_entry(mid)
         if entry is None:
             return
-        entry["position"] = [float(c) for c in position]
+        from .live import _finite_vec3
+
+        point = _finite_vec3(position, "marker position")
+        entry["position"] = point
         entry["atom"] = None  # dragged off whatever it was snapped to
         self._draw_markers()
         if final:
@@ -4360,6 +4371,9 @@ class AppCore:
         binding) and so cannot serve as zoom -- and to ctrl+wheel, which a trackpad has
         but a plain mouse makes awkward. The camera keeps its target and orientation.
         """
+        direction = self._integer(direction, "zoom direction")
+        if direction == 0:
+            raise ValueError("zoom direction must be non-zero")
         if direction > 0:
             self._zoom_out_presses += 1
         else:
@@ -5700,7 +5714,7 @@ class AppCore:
         this follows the focused object rather than the viewport picking for itself.
         (Coot's binding: in map work the contour level is what you reach for most.)
         """
-        entry = self._volume_entry(vid, missing_ok=True) if vid else None
+        entry = self._volume_entry(vid) if vid is not None else None
         # Always re-assert: the viewport reloads on any scene change, and the session
         # carrying volume commands can switch (dummy <-> active model), so the target
         # has to be told to whoever is carrying them now.
@@ -6692,9 +6706,24 @@ class AppCore:
         return self._work_dir
 
 
+    @staticmethod
+    def _normalized_work_dir(path, label: str = "working directory") -> Path:
+        """A download directory: path-like, non-empty, and never an existing file."""
+        try:
+            raw = os.fspath(path)
+        except TypeError as exc:
+            raise ValueError(f"{label} must be a directory path, got {path!r}") from exc
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"{label} must be a directory path, got {path!r}")
+        p = Path(raw).expanduser()
+        if p.exists() and not p.is_dir():
+            raise ValueError(f"{label} is not a directory: {p}")
+        return p
+
+
     def set_work_dir(self, path) -> None:
         """Set (and persist) the download directory."""
-        self._work_dir = Path(path)
+        self._work_dir = self._normalized_work_dir(path)
         self._settings.setValue("work_dir", str(self._work_dir))
         self._status(f"working directory: {self._work_dir}")
 
@@ -6709,8 +6738,36 @@ class AppCore:
         """
         from . import fetch as fetchmod
 
-        entities = [e for e in entities if e in ("model", "reflections", "map")]
-        target = Path(work_dir) if work_dir else self._work_dir
+        if isinstance(entities, (str, bytes)):
+            raise ValueError("fetch entities must be a sequence of entity names")
+        try:
+            entities = list(entities)
+        except TypeError as exc:
+            raise ValueError("fetch entities must be a sequence of entity names") from exc
+        allowed = ("model", "reflections", "map")
+        unknown = [e for e in entities if e not in allowed]
+        if unknown:
+            raise ValueError(f"unknown fetch entit{'y' if len(unknown) == 1 else 'ies'}: "
+                             f"{unknown}")
+        if not entities:
+            raise ValueError("nothing selected to fetch")
+        if pdb_id is not None:
+            if not isinstance(pdb_id, str) or not pdb_id.strip():
+                raise ValueError(f"pdb_id must be a PDB accession, got {pdb_id!r}")
+            pdb_id = pdb_id.strip().lower()
+        if emdb_number is not None:
+            if isinstance(emdb_number, bool):
+                raise ValueError(
+                    f"emdb_number must be an EMDB accession, got {emdb_number!r}")
+            emdb_number = str(emdb_number).strip()
+            if not emdb_number:
+                raise ValueError("emdb_number must be an EMDB accession")
+        if any(e in ("model", "reflections") for e in entities) and not pdb_id:
+            raise ValueError("a PDB id is needed for the model or reflections")
+        if "map" in entities and not (emdb_number or pdb_id):
+            raise ValueError("an EMDB number or PDB id is needed for the map")
+        target = (self._normalized_work_dir(work_dir, "fetch directory")
+                  if work_dir is not None else self._work_dir)
 
         def work():
             from .volume_io import VolumeData
@@ -8310,6 +8367,10 @@ class AppCore:
         expression (for the selection box), or ``None`` when the residue names no
         atoms. The residue->atom-index map is built once from the model and cached
         on the model entry."""
+        if not isinstance(chain, str):
+            raise ValueError(f"residue chain id {chain!r} is not a string")
+        if not isinstance(resid, str):
+            raise ValueError(f"residue id {resid!r} is not a string")
         entry = self._model_entry(self._active_model_id)
         if entry is None:
             return None
@@ -8327,6 +8388,17 @@ class AppCore:
         self._select_fragment(entry["id"], entry["session"], entry, list(atoms),
                               focus=focus, clip=clip, context=context)
         return f"chain {key[0]} and resid {key[1]}"
+
+
+    @staticmethod
+    def _integer(value: Any, label: str) -> int:
+        """Normalize an integer-valued control without accepting truncation or bools."""
+        if isinstance(value, bool):
+            raise ValueError(f"{label} {value!r} is not an integer")
+        try:
+            return operator.index(value)
+        except TypeError as exc:
+            raise ValueError(f"{label} {value!r} is not an integer") from exc
 
 
     def step_next(self, step: int = 1) -> None:
@@ -8347,6 +8419,9 @@ class AppCore:
         residue walk: running off the end of a worklist should be visible, and having
         the model jump at that moment would read as a bug.
         """
+        step = self._integer(step, "step")
+        if step == 0:
+            raise ValueError("step must be non-zero")
         view = self._focused_step_view()
         if view is not None:
             self._controls._engage_step_view(view)  # stepping a focused table engages it
@@ -8384,6 +8459,9 @@ class AppCore:
         a walk that does not move the camera is no walk. Context stays off:
         rebuilding a ball-and-stick neighborhood every keypress is too heavy
         for rapid stepping."""
+        step = self._integer(step, "step")
+        if step == 0:
+            raise ValueError("step must be non-zero")
         entry = self._model_entry(self._active_model_id)
         if entry is None:
             return
@@ -8450,23 +8528,59 @@ class AppCore:
         alone. Multiple rows -> multiple.
         """
         session = self.session_for(mid)
+        if specs is None:
+            specs = []
+        elif isinstance(specs, (str, bytes)):
+            raise ValueError("restraint specs must be (kind, atom indices) pairs")
+        else:
+            specs = list(specs)
+        normalized = []
+        if specs:
+            model = getattr(session, "model", None)
+            if model is None:
+                raise ValueError("that object has no model to show restraints for")
+            n_atoms = model.get_sites_cart().size()
+            arities = {"bond": 2, "angle": 3, "dihedral": 4, "chirality": 4}
+            for spec in specs:
+                try:
+                    kind, iseqs = spec
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        "restraint specs must be (kind, atom indices) pairs") from exc
+                if kind not in arities and kind != "planarity":
+                    raise ValueError(f"unknown restraint kind {kind!r}")
+                if isinstance(iseqs, (str, bytes)):
+                    raise ValueError("restraint atom indices must be a sequence")
+                try:
+                    iseqs = [self._atom_index(i, n_atoms) for i in iseqs]
+                except TypeError as exc:
+                    raise ValueError(
+                        "restraint atom indices must be a sequence") from exc
+                arity = arities.get(kind)
+                if arity is not None:
+                    if len(iseqs) != arity:
+                        raise ValueError(
+                            f"a {kind} restraint needs {arity} atoms, got {len(iseqs)}")
+                elif len(iseqs) < 3:
+                    raise ValueError(
+                        f"a {kind} restraint needs at least 3 atoms, got {len(iseqs)}")
+                normalized.append((kind, iseqs))
         self._clear_restraint_notations()
         if session is None:
             return
-        if specs:
+        if normalized:
             self.ensure_atoms_shown(mid)  # a ribbon can't show the atoms this notation marks
         self._restraint_prim_session = session
         marked: set = set()
-        for i, (kind, iseqs) in enumerate(specs):
+        for i, (kind, iseqs) in enumerate(normalized):
             pid = f"geomsel-{i}"
-            iseqs = list(iseqs)
             marked.update(iseqs)  # mark every atom in the restraint, whatever the kind
             try:
-                if kind == "bond" and len(iseqs) == 2:
+                if kind == "bond":
                     session.add_distance(iseqs[0], iseqs[1], id=pid)
-                elif kind == "angle" and len(iseqs) == 3:
+                elif kind == "angle":
                     session.add_angle(iseqs[0], iseqs[1], iseqs[2], id=pid)
-                elif kind == "dihedral" and len(iseqs) == 4:
+                elif kind == "dihedral":
                     session.add_dihedral(iseqs[0], iseqs[1], iseqs[2], iseqs[3], id=pid)
                 else:  # chirality / planarity: the highlight above is the only marking
                     continue

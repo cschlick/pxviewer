@@ -217,12 +217,19 @@ def exercise_a_custom_id_is_used_as_given():
     p = s.add_angle(0, 1, 2, id="myangle")
     assert p.id == "myangle"
     assert "myangle" in s._primitives
+    for bad in ("myangle", "", 1):
+        with raises(ValueError):
+            s.add_distance(0, 1, id=bad)
+    assert set(s._primitives) == {"myangle"}
 
 
 def exercise_remove_and_clear():
     s = session()
     a = s.add_angle(0, 1, 2)
     b = s.add_distance(0, 1)
+    for missing in ("primitive-99", "", None, 1):
+        with raises(ValueError):
+            s.remove_primitive(missing)
     s.remove_primitive(a.id)
     assert a.id not in s._primitives
     assert b.id in s._primitives         # removing one leaves the rest alone
