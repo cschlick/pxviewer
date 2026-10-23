@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import replace
+from numbers import Real
 
 import numpy as np
 from scipy.ndimage import map_coordinates
 
-from events import Event
+from events import (
+    Event, _finite_number, _finite_vec3, _nonempty_text,
+    _positive_finite, _validated_events)
 from field import Field, compute_field
 
 
@@ -119,22 +123,30 @@ QSCORE_SATURATION_DEFICIT = 0.20
 
 def linear_concern(value, good, bad):
     """Map good -> 0 and bad -> 1, allowing either direction."""
+    value = _finite_number(value, "calibration value")
+    good = _finite_number(good, "good anchor")
+    bad = _finite_number(bad, "bad anchor")
     if good == bad:
         raise ValueError("good and bad anchors must differ")
-    return float(np.clip((float(value) - good) / (bad - good), 0.0, 1.0))
+    return float(np.clip((value - good) / (bad - good), 0.0, 1.0))
 
 
 def log_low_concern(value, good, bad, floor=1e-12):
     """Log interpolation for positive scores where lower is worse."""
+    value = _finite_number(value, "calibration value")
+    good = _finite_number(good, "good anchor")
+    bad = _finite_number(bad, "bad anchor")
+    floor = _positive_finite(floor, "log floor")
     if not (good > bad > 0):
         raise ValueError("log-low calibration requires good > bad > 0")
-    value = max(float(value), floor)
+    value = max(value, floor)
     return linear_concern(math.log(value), math.log(good), math.log(bad))
 
 
 def qscore_expected(resolution):
     """Protein expected-Q regression reported by Pintilie et al. (2020)."""
-    return QSCORE_EXPECTED_INTERCEPT + QSCORE_EXPECTED_RESOLUTION_SLOPE * float(resolution)
+    resolution = _positive_finite(resolution, "resolution")
+    return QSCORE_EXPECTED_INTERCEPT + QSCORE_EXPECTED_RESOLUTION_SLOPE * resolution
 
 
 def _omega_concern(meta):
@@ -149,10 +161,31 @@ def _omega_concern(meta):
     Everything else is scored by that twist, saturating at the 30 degree boundary where
     omegalyze stops calling a peptide trans and starts calling it twisted.
     """
+    if not isinstance(meta, Mapping) or not isinstance(meta.get("kind"), str):
+        raise ValueError("omega event metadata requires a text kind")
     if meta.get("kind") == "cis":
-        return 0.0 if meta.get("is_proline") else 1.0
-    return linear_concern(meta.get("twist", 0.0), OMEGA_TWIST_ZERO_DEG,
-                          OMEGA_TWIST_SATURATION_DEG)
+        is_proline = meta.get("is_proline")
+        if not isinstance(is_proline, bool):
+            raise ValueError("omega.is_proline must be a bool")
+        return 0.0 if is_proline else 1.0
+    return linear_concern(
+        _required_finite(meta, "twist", "omega"), OMEGA_TWIST_ZERO_DEG,
+        OMEGA_TWIST_SATURATION_DEG)
+
+
+def _required_finite(meta, key, metric):
+    if not isinstance(meta, Mapping) or key not in meta:
+        raise ValueError(f"{metric} event metadata requires {key!r}")
+    return _finite_number(meta[key], f"{metric}.{key}")
+
+
+def _numeric_or_nan(value, label):
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{label} must be numeric, got {value!r}")
+    number = float(value)
+    if math.isinf(number):
+        raise ValueError(f"{label} must be finite or NaN, got {value!r}")
+    return number
 
 
 def molprobity_concern_events(events):
@@ -172,35 +205,42 @@ def molprobity_concern_events(events):
     a flagged clash reaches 0.5 while a flagged rotamer reaches 1.0, so geometry outranks
     sterics in the "where to look" map. Worth revisiting; not worth changing silently.
     """
+    events = _validated_events(events)
     calibrated = []
     for event in events:
         if event.metric == "rama":
             bad = RAMA_OUTLIER_PCT.get(
                 event.meta.get("res_type"), RAMA_DEFAULT_OUTLIER_PCT)
             concern = log_low_concern(
-                event.meta["score"], RAMA_FAVORED_PCT, bad)
+                _required_finite(event.meta, "score", "rama"),
+                RAMA_FAVORED_PCT, bad)
         elif event.metric == "rota":
             concern = log_low_concern(
-                event.meta["score"], ROTAMER_FAVORED_PCT,
-                ROTAMER_OUTLIER_PCT)
+                _required_finite(event.meta, "score", "rota"),
+                ROTAMER_FAVORED_PCT, ROTAMER_OUTLIER_PCT)
         elif event.metric == "clash":
-            overlap = max(0.0, -float(event.meta["overlap"]))
+            overlap = max(
+                0.0, -_required_finite(event.meta, "overlap", "clash"))
             concern = (0.0 if overlap < CLASH_REPORTING_OVERLAP_A else linear_concern(
                 overlap, CLASH_ZERO_OVERLAP_A, CLASH_SATURATION_OVERLAP_A))
         elif event.metric == "cablam":
             concern = log_low_concern(
-                event.meta["score"], CABLAM_FAVORED, CABLAM_OUTLIER)
+                _required_finite(event.meta, "score", "cablam"),
+                CABLAM_FAVORED, CABLAM_OUTLIER)
         elif event.metric == "ca_geom":
             concern = log_low_concern(
-                event.meta["score"], CA_GEOM_FAVORED, CA_GEOM_OUTLIER)
+                _required_finite(event.meta, "score", "ca_geom"),
+                CA_GEOM_FAVORED, CA_GEOM_OUTLIER)
         elif event.metric == "cbeta":
             concern = linear_concern(
-                event.meta["deviation"], CBETA_ZERO_A, CBETA_SATURATION_A)
+                _required_finite(event.meta, "deviation", "cbeta"),
+                CBETA_ZERO_A, CBETA_SATURATION_A)
         elif event.metric == "omega":
             concern = _omega_concern(event.meta)
         elif event.metric in ("bond", "angle"):
             concern = linear_concern(
-                event.meta["z"], GEOMETRY_ZERO_SIGMA, GEOMETRY_SATURATION_SIGMA)
+                _required_finite(event.meta, "z", event.metric),
+                GEOMETRY_ZERO_SIGMA, GEOMETRY_SATURATION_SIGMA)
         else:
             raise ValueError("unsupported MolProbity metric %r" % event.metric)
         meta = dict(event.meta)
@@ -246,8 +286,15 @@ def _worst_per_residue(events, metrics):
     normalization in field.py means a wider footprint does not raise the peak -- the event
     still tops out at its own severity.
     """
+    events = _validated_events(events)
     if not metrics:
         return events
+    if isinstance(metrics, (str, bytes, bytearray, Mapping)):
+        raise ValueError("rollup metrics must be iterable names")
+    try:
+        metrics = {_nonempty_text(m, "rollup metric") for m in metrics}
+    except TypeError as exc:
+        raise ValueError("rollup metrics must be iterable names") from exc
     worst, footprint, out = {}, {}, []
     for e in events:
         residue = e.meta.get("residue")
@@ -277,32 +324,55 @@ def qscore_concern_events(records, resolution=None, expected_q=None,
         if resolution is None:
             raise ValueError("Q-score concern requires resolution or expected_q")
         expected_q = qscore_expected(resolution)
-    if saturation_deficit <= 0:
-        raise ValueError("saturation_deficit must be positive")
-
-    if isinstance(records, dict):
-        n = len(records["Q-score"])
-        rows = ({key: values[i] for key, values in records.items()}
-                for i in range(n))
     else:
-        rows = iter(records)
+        expected_q = _finite_number(expected_q, "expected Q-score")
+    saturation_deficit = _positive_finite(
+        saturation_deficit, "Q-score saturation deficit")
+
+    if isinstance(records, Mapping):
+        if not records or "Q-score" not in records:
+            raise ValueError("Q-score records require a 'Q-score' column")
+        try:
+            columns = {key: list(values) for key, values in records.items()}
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Q-score record columns must be sequences") from exc
+        n = len(columns["Q-score"])
+        if any(len(values) != n for values in columns.values()):
+            raise ValueError("Q-score record columns must have equal lengths")
+        rows = ({key: values[i] for key, values in columns.items()}
+                for i in range(n))
+    elif isinstance(records, (str, bytes, bytearray)):
+        raise ValueError("Q-score records must be a row iterable or column mapping")
+    else:
+        try:
+            rows = iter(records)
+        except TypeError as exc:
+            raise ValueError(
+                "Q-score records must be a row iterable or column mapping") from exc
 
     events = []
     for row in rows:
-        q = float(row["Q-score"])
-        if not np.isfinite(q):
+        if not isinstance(row, Mapping):
+            raise ValueError(f"Q-score rows must be mappings, got {row!r}")
+        q = _numeric_or_nan(row.get("Q-score"), "Q-score")
+        if math.isnan(q):
             continue
-        concern = linear_concern(
-            q, float(expected_q), float(expected_q) - saturation_deficit)
-        xyz = (float(row["x"]), float(row["y"]), float(row["z"]))
+        xyz = _finite_vec3(
+            (row.get("x"), row.get("y"), row.get("z")), "Q-score position")
+        row_id = row.get("id", "")
+        if not isinstance(row_id, str):
+            raise ValueError(f"Q-score id must be text, got {row_id!r}")
+        concern = linear_concern(q, expected_q, expected_q - saturation_deficit)
         events.append(Event(
             "qscore", concern, [xyz],
-            meta={"id": row.get("id", ""), "qscore": q,
-                  "expected_q": float(expected_q), "concern": concern}))
+            meta={"id": row_id, "qscore": q,
+                  "expected_q": expected_q, "concern": concern}))
     return events
 
 
 def _sample_on(source, target):
+    if not isinstance(source, Field) or not isinstance(target, Field):
+        raise ValueError("sample operands must be Field objects")
     ijk = np.indices(target.data.shape, dtype=float)
     for axis in range(3):
         xyz = target.origin[axis] + ijk[axis] * target.spacing
@@ -334,6 +404,48 @@ FAMILIES = {
 DEFAULT_NORM_P = 1.0
 
 
+def _validated_arrays(arrays_by_metric):
+    if not isinstance(arrays_by_metric, Mapping) or not arrays_by_metric:
+        raise ValueError("arrays_by_metric must be a non-empty mapping")
+    arrays = {}
+    shape = None
+    for metric, value in arrays_by_metric.items():
+        metric = _nonempty_text(metric, "array metric")
+        try:
+            data = np.asarray(value, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{metric} array must be numeric") from exc
+        if data.ndim != 3 or not all(data.shape) or not np.isfinite(data).all():
+            raise ValueError(
+                f"{metric} array must be a finite nonempty 3-D array")
+        if shape is None:
+            shape = data.shape
+        elif data.shape != shape:
+            raise ValueError("metric arrays must have matching shapes")
+        arrays[metric] = data
+    return arrays
+
+
+def _validated_families(families):
+    if families is None:
+        return FAMILIES
+    if not isinstance(families, Mapping) or not families:
+        raise ValueError("families must be a non-empty mapping")
+    normalized = {}
+    for name, metrics in families.items():
+        name = _nonempty_text(name, "family name")
+        if isinstance(metrics, (str, bytes, bytearray, Mapping)):
+            raise ValueError(f"family {name!r} must name a sequence of metrics")
+        try:
+            members = tuple(_nonempty_text(m, "family metric") for m in metrics)
+        except TypeError as exc:
+            raise ValueError(f"family {name!r} must name a sequence of metrics") from exc
+        if not members:
+            raise ValueError(f"family {name!r} must contain metrics")
+        normalized[name] = members
+    return normalized
+
+
 def combine_arrays(arrays_by_metric, mode="max", p=DEFAULT_NORM_P, families=None):
     """Combine per-metric arrays into one. ``mode`` is ``"max"`` or ``"family"``.
 
@@ -351,15 +463,16 @@ def combine_arrays(arrays_by_metric, mode="max", p=DEFAULT_NORM_P, families=None
     nothing left to say anyway (already maximum concern), so clipping costs only contrast
     between regions that were both already saturated, which no color ramp was showing.
     """
+    arrays_by_metric = _validated_arrays(arrays_by_metric)
+    mode = _nonempty_text(mode, "combination mode")
+    p = _positive_finite(p, "combination p")
+    families = _validated_families(families)
     arrays = list(arrays_by_metric.values())
     if mode == "max":
         return np.maximum.reduce(arrays)
     if mode != "family":
         raise ValueError("unknown combination mode %r" % (mode,))
-    if p <= 0:
-        raise ValueError("p-norm requires p > 0")
 
-    families = FAMILIES if families is None else families
     family_of = {m: f for f, ms in families.items() for m in ms}
     by_family = {}
     for metric, data in arrays_by_metric.items():
@@ -386,9 +499,25 @@ def build_concern_fields(events_by_metric, spacing=1.0, sigma=2.0,
     across families (see :func:`combine_arrays`). The per-metric fields are identical either
     way, so the two combinations are directly comparable on the same run.
     """
-    events_by_metric = {k: list(v) for k, v in events_by_metric.items() if v}
+    if not isinstance(events_by_metric, Mapping):
+        raise ValueError("events_by_metric must be a mapping of Event sequences")
+    spacing = _positive_finite(spacing, "field spacing")
+    sigma = _positive_finite(sigma, "field sigma")
+    combine = _nonempty_text(combine, "combination mode")
+    if combine not in ("max", "family"):
+        raise ValueError("unknown combination mode %r" % (combine,))
+    p = _positive_finite(p, "combination p")
+    normalized = {}
+    for metric, events in events_by_metric.items():
+        metric = _nonempty_text(metric, "field metric")
+        events = _validated_events(events, f"{metric} events")
+        if events:
+            normalized[metric] = events
+    events_by_metric = normalized
     if not events_by_metric:
         raise ValueError("at least one non-empty metric is required")
+    if grid_events is not None:
+        grid_events = _validated_events(grid_events, "grid events")
     # ``grid_events`` fixes the output grid independently of which events are being deposited,
     # so fields built from *subsets* of one structure's events land on the same voxels and can
     # be compared mask-to-mask. Without it a subset derives its own smaller bounding box from

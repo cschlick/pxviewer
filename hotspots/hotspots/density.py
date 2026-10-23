@@ -26,11 +26,15 @@ where this design would start becoming a fitted metric.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Dict, Iterable, List, Optional
 
 import numpy as np
 
-from field import Field, _splat, compute_field
+from events import (
+    _finite_number, _finite_vec3, _nonempty_text, _nonnegative_finite,
+    _positive_finite, _validated_events)
+from field import Field, _checked_shape, _splat, compute_field
 
 #: Neighborhood radius, angstrom. See the module docstring before changing it.
 DEFAULT_RADIUS = 6.0
@@ -58,13 +62,27 @@ SINGLE_RESIDUE_CEILING = 2.5
 CEILING = SINGLE_RESIDUE_CEILING
 
 
+def _sites_array(sites_xyz) -> np.ndarray:
+    try:
+        sites = np.asarray(sites_xyz, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sites must be a finite (N, 3) array") from exc
+    if (sites.ndim != 2 or sites.shape[1] != 3 or sites.shape[0] == 0 or
+            not np.isfinite(sites).all()):
+        raise ValueError(f"sites must be a finite (N, 3) array, got {sites.shape!r}")
+    return sites
+
+
 def epanechnikov_stencil(radius: float, spacing: float) -> np.ndarray:
     """``K(u) = 1 - u^2`` on a voxel grid, K(0) = 1, compact support at ``radius``.
 
     Compact support matters: "within 6 A" is then literally true rather than approximately
     true, so the unit can be stated without a tail caveat.
     """
+    radius = _positive_finite(radius, "kernel radius")
+    spacing = _positive_finite(spacing, "grid spacing")
     n = int(np.ceil(radius / spacing))
+    _checked_shape((2 * n + 1, 2 * n + 1, 2 * n + 1), "kernel shape")
     ax = np.arange(-n, n + 1) * spacing
     d2 = (ax[:, None, None] ** 2 + ax[None, :, None] ** 2 + ax[None, None, :] ** 2)
     u2 = d2 / (radius * radius)
@@ -101,26 +119,42 @@ def compute_density(events, spacing: float = 1.0, radius: float = DEFAULT_RADIUS
     mask to mask. ``weight`` overrides the per-event severity -- pass ``lambda e: 1.0`` to get
     a plain event count, or use :func:`atom_density` for the packing-bias control.
     """
-    from scipy.signal import fftconvolve
-
-    events = [e for e in events if e.atoms_xyz]
+    events = [e for e in _validated_events(events) if e.atoms_xyz]
     if not events:
         return None
-    grid_events = list(grid_events) if grid_events is not None else events
+    spacing = _positive_finite(spacing, "grid spacing")
+    radius = _positive_finite(radius, "kernel radius")
+    if weight is not None and not callable(weight):
+        raise ValueError(f"weight must be callable, got {weight!r}")
+    if grid_events is None:
+        grid_events = events
+    else:
+        grid_events = _validated_events(grid_events, "grid events")
+
+    # Normalize every event before allocating or convolving so a malformed tail cannot
+    # leave a partially populated grid or start FFT work.
+    weighted = []
+    for e in events:
+        s = e.severity if weight is None else _nonnegative_finite(
+            weight(e), "event weight")
+        if s > 0:
+            weighted.append((e, s))
 
     # Same box convention as compute_field, so the two fields are voxel-comparable. The
     # padding is the kernel radius here rather than 3 sigma.
     pts_all = np.array([xyz for e in grid_events for xyz in e.atoms_xyz], float)
+    if pts_all.size == 0:
+        raise ValueError("grid events must provide at least one atom footprint")
     lo = np.floor((pts_all.min(axis=0) - radius) / spacing) * spacing
     hi = pts_all.max(axis=0) + radius
-    shape = tuple((np.ceil((hi - lo) / spacing).astype(int) + 1).tolist())
+    shape = _checked_shape(
+        np.ceil((hi - lo) / spacing).astype(int) + 1)
+
+    from scipy.signal import fftconvolve
 
     grid = np.zeros(shape, float)
-    for e in events:
-        s = float(e.severity) if weight is None else float(weight(e))
-        if s <= 0:
-            continue
-        pts = np.asarray(e.atoms_xyz, float).reshape(-1, 3)
+    for e, s in weighted:
+        pts = np.asarray(e.atoms_xyz, float)
         w = s / _footprint_peak(pts, radius)
         for a in pts:
             _splat(grid, (a - lo) / spacing, w)
@@ -138,12 +172,19 @@ def atom_density(sites_xyz, spacing: float = 1.0, radius: float = DEFAULT_RADIUS
     reads hotter -- from packing alone rather than from being worse. That confound has to be
     measured before the hotspot field is believed, and this is what it is measured against.
     """
+    sites = _sites_array(sites_xyz)
+    spacing = _positive_finite(spacing, "grid spacing")
+    radius = _positive_finite(radius, "kernel radius")
+    origin = np.asarray(_finite_vec3(origin, "grid origin"), dtype=float)
+    shape = _checked_shape(shape, "grid shape")
+    if grid_events is not None:
+        _validated_events(grid_events, "grid events")
+
     from scipy.signal import fftconvolve
 
-    sites = np.asarray(sites_xyz, float).reshape(-1, 3)
-    grid = np.zeros(tuple(shape), float)
+    grid = np.zeros(shape, float)
     for a in sites:
-        _splat(grid, (a - np.asarray(origin, float)) / spacing, 1.0)
+        _splat(grid, (a - origin) / spacing, 1.0)
     data = fftconvolve(grid, epanechnikov_stencil(radius, spacing), mode="same")
     np.clip(data, 0.0, None, out=data)
     return data
@@ -159,17 +200,30 @@ def build_density_fields(events_by_metric: Dict[str, List], spacing: float = 1.0
     0.000 across, see corpus/channel_survey.py), so they are maxed per residue upstream by the
     concern layer rather than double-counted here.
     """
+    if not isinstance(events_by_metric, Mapping):
+        raise ValueError("events_by_metric must be a mapping of Event sequences")
+    spacing = _positive_finite(spacing, "grid spacing")
+    radius = _positive_finite(radius, "kernel radius")
+    normalized = {}
+    for metric, evs in events_by_metric.items():
+        metric = _nonempty_text(metric, "density metric")
+        normalized[metric] = _validated_events(evs, f"{metric} events")
+    if grid_events is not None:
+        grid_events = _validated_events(grid_events, "grid events")
+
     from concern import FAMILIES
 
     family_of = {m: f for f, ms in FAMILIES.items() for m in ms}
     by_family: Dict[str, List] = {}
-    for metric, evs in events_by_metric.items():
+    for metric, evs in normalized.items():
+        if not evs:
+            continue
         by_family.setdefault(family_of.get(metric, "other:%s" % metric), []).extend(evs)
     if not by_family:
         return {}
 
-    all_events = ([e for evs in events_by_metric.values() for e in evs]
-                  if grid_events is None else list(grid_events))
+    all_events = ([e for evs in normalized.values() for e in evs]
+                  if grid_events is None else grid_events)
     out: Dict[str, Field] = {}
     total = None
     for family, evs in by_family.items():

@@ -1591,6 +1591,54 @@ def corpus(data_dir, seed=0):
               "runs. Bad documents must fail before teardown, registry or "
               "wire mutation; valid views still restore exactly.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("aa01-hotspot-event-boundaries", "Hotspot event boundaries",
+              "Exercise the separable hotspots events/load/extract adapters "
+              "with malformed model paths, model objects, metrics, flags, dot "
+              "payloads and event records. Bad inputs must fail before temp "
+              "files, reduce2, probe work or misleading events; valid adapters "
+              "stay compatible.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aa02-concern-calibration-boundaries", "Concern calibration boundaries",
+              "Exercise hotspots concern transforms and event conversion with "
+              "malformed anchors, probabilities, metadata, qscore records, "
+              "resolutions, expected values and saturation widths. Bad inputs "
+              "must fail before calibrated events or NaN output; valid "
+              "calibration points stay exact.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aa03-field-grid-boundaries", "Hotspot field grid boundaries",
+              "Exercise hotspots Field.sample, compute_field, write_ccp4 and "
+              "contributions_near with malformed events, atom footprints, "
+              "severity, spacing, sigma, padding, sample points and paths. "
+              "Bad inputs must fail before grid or file allocation; valid "
+              "single-event fields keep their absolute scale.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aa04-density-field-boundaries", "Density field boundaries",
+              "Exercise hotspots epanechnikov_stencil, compute_density, "
+              "atom_density and build_density_fields with malformed radii, "
+              "spacings, events, weights, origins, shapes and grid events. "
+              "Bad inputs must fail before stencil/grid/FFT work; valid "
+              "neighborhood fields remain comparable.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aa05-percentile-display-boundaries", "Percentile display boundaries",
+              "Exercise hotspots empirical_percentile_field and display "
+              "metadata with malformed concern arrays, support masks and "
+              "gates. Bad inputs must fail before percentile output; valid "
+              "midrank percentiles and manifest metadata stay deterministic.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aa06-map-pipeline-boundaries", "Hotspot map pipeline boundaries",
+              "Exercise hotspots build_concern_fields, make_concern_maps "
+              "generate/read_qscore_json and local_cc helpers with malformed "
+              "mappings, modes, norms, paths, output collectors, resolutions, "
+              "maps, masks and sites. Bad inputs must fail before grids, "
+              "convolution, map writes or directory creation; valid output "
+              "semantics stay unchanged.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

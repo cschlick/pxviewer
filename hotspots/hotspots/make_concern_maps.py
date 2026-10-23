@@ -4,20 +4,44 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from collections.abc import Mapping, MutableMapping
 
 from concern import (build_concern_fields, molprobity_concern_events,
                      qscore_concern_events, QSCORE_SATURATION_DEFICIT)
-from events import ALL_METRICS, CORE_METRICS, extract_all, load_model
+from events import (
+    ALL_METRICS, CORE_METRICS, _input_file_path, _nonempty_text,
+    _positive_finite, extract_all, load_model)
 from field import write_ccp4
 from color_scale import display_contract, empirical_percentile_field
 
 
+def _output_directory(value):
+    try:
+        path = os.fspath(value)
+    except TypeError as exc:
+        raise ValueError(f"output directory must be a path, got {value!r}") from exc
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError(f"output directory must be a path, got {value!r}")
+    if os.path.exists(path) and not os.path.isdir(path):
+        raise ValueError(f"output directory names an existing file: {value!r}")
+    parent = os.path.dirname(path) or os.curdir
+    if not os.path.isdir(parent):
+        raise ValueError(f"output directory has no parent directory: {value!r}")
+    return path
+
+
 def _read_qscore_json(path):
-    payload = json.load(open(path))
-    if "flat_results" in payload:
-        return payload["flat_results"]
-    if "qscore_records" in payload:
-        return payload["qscore_records"]
+    path = _input_file_path(path, "Q-score JSON path")
+    try:
+        with open(path) as handle:
+            payload = json.load(handle)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Q-score JSON is malformed: {path}") from exc
+    if isinstance(payload, Mapping):
+        if "flat_results" in payload:
+            return payload["flat_results"]
+        if "qscore_records" in payload:
+            return payload["qscore_records"]
     if isinstance(payload, list):
         return payload
     raise ValueError("Q-score JSON needs flat_results, qscore_records, or a row list")
@@ -70,8 +94,39 @@ def generate(model_path, out_dir, *, sigma=2.0, spacing=1.0, heavy_atom_clashes=
     :class:`Field` objects, which lets a caller check the field against the events it was
     built from without re-reading the CCP4s.
     """
-    if spacing <= 0 or sigma <= 0:
-        raise ValueError("sigma and output pixel size must be positive")
+    model_path = _input_file_path(model_path, "model path")
+    out_dir = _output_directory(out_dir)
+    sigma = _positive_finite(sigma, "sigma")
+    spacing = _positive_finite(spacing, "output pixel size")
+    if not isinstance(heavy_atom_clashes, bool):
+        raise ValueError(
+            f"heavy_atom_clashes must be a bool, got {heavy_atom_clashes!r}")
+    combine = _nonempty_text(combine, "combination mode")
+    if combine not in ("max", "family"):
+        raise ValueError("unknown combination mode %r" % (combine,))
+    norm_p = _positive_finite(norm_p, "combination p")
+    if fields_out is not None and not isinstance(fields_out, MutableMapping):
+        raise ValueError(f"fields_out must be a mutable mapping, got {fields_out!r}")
+    if isinstance(metrics, (str, bytes, bytearray, Mapping)):
+        raise ValueError("metrics must be a sequence of metric names")
+    try:
+        metrics = tuple(_nonempty_text(m, "metric name") for m in metrics)
+    except TypeError as exc:
+        raise ValueError("metrics must be a sequence of metric names") from exc
+    if not metrics:
+        raise ValueError("at least one metric is required")
+    unknown = [m for m in metrics if m not in ALL_METRICS]
+    if unknown:
+        raise ValueError(f"unknown metric(s) {unknown}; known: {list(ALL_METRICS)}")
+    q_events = None
+    if qscore_json is not None:
+        q_records = _read_qscore_json(qscore_json)
+        if expected_q is None:
+            resolution = _positive_finite(resolution, "resolution")
+        else:
+            expected_q = _positive_finite(expected_q, "expected Q-score")
+        q_events = qscore_concern_events(
+            q_records, resolution=resolution, expected_q=expected_q)
 
     class _Args:
         pass
@@ -80,7 +135,6 @@ def generate(model_path, out_dir, *, sigma=2.0, spacing=1.0, heavy_atom_clashes=
     args.heavy_atom_clashes = heavy_atom_clashes
     args.qscore_json, args.resolution, args.expected_q = qscore_json, resolution, expected_q
 
-    metrics = tuple(metrics)
     model = load_model(args.model)
     extracted = extract_all(
         model, use_hydrogens=not args.heavy_atom_clashes, metrics=metrics)
@@ -93,10 +147,7 @@ def generate(model_path, out_dir, *, sigma=2.0, spacing=1.0, heavy_atom_clashes=
         if picked:
             by_metric[metric] = picked
     q_manifest = None
-    if args.qscore_json:
-        q_events = qscore_concern_events(
-            _read_qscore_json(args.qscore_json), resolution=args.resolution,
-            expected_q=args.expected_q)
+    if q_events is not None:
         by_metric["qscore"] = q_events
         q_manifest = {
             "input": os.path.abspath(args.qscore_json),

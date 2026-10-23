@@ -10,27 +10,76 @@ from scitbx.array_family import flex
 from iotbx.data_manager import DataManager
 from iotbx.map_model_manager import map_model_manager
 
+from events import _input_file_path, _nonempty_text, _positive_finite
 from local_cc import (cc_to_concern, correlation_radius, model_envelope_mask,
                       per_atom_local_cc, rolling_local_cc)
 from color_scale import display_contract, empirical_percentile_field
 
 
+def _output_directory(value):
+    try:
+        path = os.fspath(value)
+    except TypeError as exc:
+        raise ValueError(f"output directory must be a path, got {value!r}") from exc
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError(f"output directory must be a path, got {value!r}")
+    if os.path.exists(path) and not os.path.isdir(path):
+        raise ValueError(f"output directory names an existing file: {value!r}")
+    parent = os.path.dirname(path) or os.curdir
+    if not os.path.isdir(parent):
+        raise ValueError(f"output directory has no parent directory: {value!r}")
+    return path
+
+
+def _output_file_path(value):
+    try:
+        path = os.fspath(value)
+    except TypeError as exc:
+        raise ValueError(f"output path must be a filesystem path, got {value!r}") from exc
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError(f"output path must be a filesystem path, got {value!r}")
+    if os.path.isdir(path):
+        raise ValueError(f"output path must not name a directory: {value!r}")
+    parent = os.path.dirname(path) or os.curdir
+    if not os.path.isdir(parent):
+        raise ValueError(f"output path has no existing parent: {value!r}")
+    return path
+
+
 def _flex_map(array):
+    try:
+        array = np.asarray(array, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("map payload must be a numeric 3-D array") from exc
+    if array.ndim != 3 or not all(array.shape):
+        raise ValueError("map payload must be a nonempty 3-D array")
     result = flex.double(np.ascontiguousarray(array).ravel())
     result.reshape(flex.grid(array.shape))
     return result
 
 
 def _write_like(template, array, path):
+    if not callable(getattr(template, "customized_copy", None)):
+        raise ValueError("template must provide customized_copy()")
+    map_data = _flex_map(array)
+    path = _output_file_path(path)
     template.customized_copy(
-        map_data=_flex_map(array), use_deep_copy_for_map_data=False,
+        map_data=map_data, use_deep_copy_for_map_data=False,
         wrapping=False).write_map(path)
 
 
 def _display_map(template, array, target_pixel_size=None, binary=False):
     """Make a finite viewer map, optionally resampled on a coarser grid."""
+    if not callable(getattr(template, "customized_copy", None)):
+        raise ValueError("template must provide customized_copy()")
+    map_data = _flex_map(array)
+    if target_pixel_size is not None:
+        target_pixel_size = _positive_finite(
+            target_pixel_size, "output pixel size")
+    if not isinstance(binary, bool):
+        raise ValueError(f"binary must be a bool, got {binary!r}")
     mm = template.customized_copy(
-        map_data=_flex_map(array), use_deep_copy_for_map_data=False,
+        map_data=map_data, use_deep_copy_for_map_data=False,
         wrapping=False)
     if target_pixel_size is not None:
         mm = mm.resample_on_different_grid(
@@ -45,7 +94,31 @@ def _display_map(template, array, target_pixel_size=None, binary=False):
         wrapping=False)
 
 
+def _validated_cc_values(model, values):
+    if not callable(getattr(model, "get_hierarchy", None)):
+        raise ValueError(f"model must be an mmtbx model, got {model!r}")
+    try:
+        values = np.asarray(values, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("local CC values must be numeric") from exc
+    if np.isinf(values).any():
+        raise ValueError("local CC values must be finite or NaN")
+    try:
+        hierarchy = model.get_hierarchy()
+        if not callable(getattr(hierarchy, "atoms", None)) or not callable(
+                getattr(hierarchy, "models", None)):
+            raise TypeError("model hierarchy lacks atoms/models")
+        n_atoms = hierarchy.atoms().size()
+    except Exception as exc:
+        raise ValueError("model must expose an atom hierarchy") from exc
+    if values.ndim != 1 or values.size != n_atoms:
+        raise ValueError(
+            f"local CC values must be a 1-D array of {n_atoms} values")
+    return values
+
+
 def _atom_rows(model, values):
+    values = _validated_cc_values(model, values)
     rows = []
     for atom, value in zip(model.get_hierarchy().atoms(), values):
         ag = atom.parent()
@@ -62,6 +135,7 @@ def _atom_rows(model, values):
 
 
 def _residue_rows(model, values):
+    values = _validated_cc_values(model, values)
     rows = []
     offset = 0
     for hierarchy_model in model.get_hierarchy().models():
@@ -104,13 +178,22 @@ def main():
         help="coarser viewer-map pixel size in A; raw local CC stays native")
     args = parser.parse_args()
 
-    radius = args.radius if args.radius is not None else correlation_radius(args.resolution)
-    if radius <= 0:
-        raise ValueError("radius must be positive")
-    env_radius = args.envelope_radius if args.envelope_radius is not None else radius
-    cushion = args.box_cushion if args.box_cushion is not None else max(5.0, 2.0 * radius)
-    if args.output_pixel_size is not None and args.output_pixel_size <= 0:
-        raise ValueError("output pixel size must be positive")
+    args.model = _input_file_path(args.model, "model path")
+    args.experimental_map = _input_file_path(
+        args.experimental_map, "experimental map path")
+    args.out_dir = _output_directory(args.out_dir)
+    args.resolution = _positive_finite(args.resolution, "resolution")
+    radius = (correlation_radius(args.resolution) if args.radius is None
+              else _positive_finite(args.radius, "local CC radius"))
+    env_radius = (radius if args.envelope_radius is None else
+                  _positive_finite(args.envelope_radius, "envelope radius"))
+    cushion = (max(5.0, 2.0 * radius) if args.box_cushion is None else
+               _positive_finite(args.box_cushion, "box cushion"))
+    if args.output_pixel_size is not None:
+        args.output_pixel_size = _positive_finite(
+            args.output_pixel_size, "output pixel size")
+    args.scattering_table = _nonempty_text(
+        args.scattering_table, "scattering table")
 
     dm = DataManager()
     dm.process_model_file(args.model)

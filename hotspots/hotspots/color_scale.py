@@ -1,6 +1,9 @@
 """Deterministic display transforms for bounded concern fields."""
 from __future__ import annotations
 
+import math
+from numbers import Real
+
 import numpy as np
 
 
@@ -40,10 +43,22 @@ def empirical_percentile_field(concern, support_mask=None,
     distribution. Ineligible voxels receive percentile zero. Equal values get
     equal midrank percentiles, making flat/saturated regions deterministic.
     """
-    concern = np.asarray(concern, dtype=float)
-    eligible = np.isfinite(concern) & (concern >= float(concern_gate))
+    try:
+        concern = np.asarray(concern, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("concern must be a finite 3-D numeric array") from exc
+    if concern.ndim != 3 or not all(concern.shape) or not np.isfinite(concern).all():
+        raise ValueError("concern must be a finite nonempty 3-D array")
+    if isinstance(concern_gate, bool) or not isinstance(concern_gate, Real):
+        raise ValueError(f"concern gate must be a number in [0, 1], got {concern_gate!r}")
+    concern_gate = float(concern_gate)
+    if not math.isfinite(concern_gate) or not 0.0 <= concern_gate <= 1.0:
+        raise ValueError(f"concern gate must be a number in [0, 1], got {concern_gate!r}")
+    eligible = concern >= concern_gate
     if support_mask is not None:
-        support_mask = np.asarray(support_mask, dtype=bool)
+        support_mask = np.asarray(support_mask)
+        if support_mask.dtype != np.dtype(bool):
+            raise ValueError("support mask must be a boolean array")
         if support_mask.shape != concern.shape:
             raise ValueError("support mask and concern field must have one shape")
         eligible &= support_mask

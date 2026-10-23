@@ -1,0 +1,299 @@
+"""Malformed-input boundaries for the separable hotspot pipeline.
+
+These exercises deliberately stop at the public boundary. The expensive collaborators --
+model extraction, FFT work, map writes, reduce2/probe2, and generated maps -- must not run
+when an argument is malformed.
+"""
+from __future__ import absolute_import, division, print_function
+
+import math
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir,
+                                "hotspots"))
+
+try:
+    import numpy as np
+except ImportError as exc:                                    # pragma: no cover
+    print("  skipping: %s" % exc)
+    print("OK")
+    sys.exit(0)
+
+import color_scale                                           # noqa: E402
+import concern                                               # noqa: E402
+import density                                               # noqa: E402
+import events                                                # noqa: E402
+import field                                                 # noqa: E402
+import local_cc                                              # noqa: E402
+import make_concern_maps                                     # noqa: E402
+import make_local_cc_map                                     # noqa: E402
+
+
+def _raises_value_error(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except ValueError:
+        return
+    raise AssertionError("expected ValueError from %r" % (fn,))
+
+
+def _fake_model():
+    class Hierarchy:
+        def atoms(self):
+            return []
+
+    class Model:
+        def get_hierarchy(self):
+            return Hierarchy()
+    return Model()
+
+
+def exercise_event_and_extraction_boundaries():
+    for value in (3, object(), None):
+        _raises_value_error(events.load_model, value)
+    _raises_value_error(events.load_model, "/definitely/not/a/model.cif")
+    _raises_value_error(events.model_has_hydrogens, object())
+    _raises_value_error(events.add_hydrogens, object())
+    _raises_value_error(events.add_hydrogens, _fake_model())
+    for value in ("rama", {"rama": True}, 3, ()):
+        _raises_value_error(events.extract_all, _fake_model(), metrics=value)
+    for value in (1, "yes", None):
+        _raises_value_error(
+            events.extract_all, _fake_model(), use_hydrogens=value,
+            metrics=("rama",))
+    _raises_value_error(
+        events.extract_all, _fake_model(), metrics=("rama",), extras_out=1)
+    for dots in (3, "bad", [3], [{"src": 3}], [{"gap": "bad"}],
+                 [{"loc": (0.0, float("nan"), 0.0)}]):
+        _raises_value_error(
+            events.extract_all, _fake_model(), metrics=("clash",), dots=dots)
+        _raises_value_error(events.extract_clash, _fake_model(), dots=dots)
+
+    for args in (
+            ("", 1.0, [(0.0, 0.0, 0.0)]),
+            ("rama", "bad", [(0.0, 0.0, 0.0)]),
+            ("rama", True, [(0.0, 0.0, 0.0)]),
+            ("rama", float("nan"), [(0.0, 0.0, 0.0)]),
+            ("rama", -1.0, [(0.0, 0.0, 0.0)]),
+            ("rama", 1.0, [float("nan")]),
+            ("rama", 1.0, [(0.0, 0.0)]),
+            ):
+        _raises_value_error(events.Event, *args)
+    _raises_value_error(events.Event, "rama", 1.0, [(0.0, 0.0, 0.0)], meta=3)
+
+
+def exercise_calibration_boundaries():
+    _raises_value_error(concern.linear_concern, "bad", 0.0, 1.0)
+    _raises_value_error(concern.linear_concern, 0.5, float("nan"), 1.0)
+    _raises_value_error(concern.linear_concern, 0.5, 1.0, 1.0)
+    _raises_value_error(concern.log_low_concern, 0.1, 2.0, 0.5, floor=0.0)
+    _raises_value_error(concern.qscore_expected, "2.0")
+    _raises_value_error(concern.qscore_expected, float("nan"))
+
+    missing_meta = events.Event(
+        "rama", 1.0, [(0.0, 0.0, 0.0)], meta={})
+    _raises_value_error(concern.molprobity_concern_events, [missing_meta])
+    bad_meta = events.Event(
+        "bond", 1.0, [(0.0, 0.0, 0.0)], meta={"z": "bad"})
+    _raises_value_error(concern.molprobity_concern_events, [bad_meta])
+
+    _raises_value_error(
+        concern.qscore_concern_events, {"Q-score": [0.5], "x": []},
+        expected_q=1.0)
+    _raises_value_error(
+        concern.qscore_concern_events, [{"Q-score": "bad", "x": 0, "y": 0, "z": 0}],
+        expected_q=1.0)
+    _raises_value_error(
+        concern.qscore_concern_events, [{"Q-score": 0.5, "x": 0, "y": 0}],
+        expected_q=1.0)
+    _raises_value_error(
+        concern.qscore_concern_events, [{"Q-score": 0.5, "x": 0, "y": 0, "z": 0,
+                                         "id": 3}], expected_q=1.0)
+    rows = concern.qscore_concern_events(
+        [{"Q-score": float("nan"), "x": 0, "y": 0, "z": 0},
+         {"Q-score": 0.9, "x": 1.0, "y": 0.0, "z": 0.0, "id": "A 1 CA"}],
+        expected_q=1.0)
+    assert len(rows) == 1 and rows[0].metric == "qscore"
+
+    good = np.zeros((2, 2, 2), dtype=float)
+    for value in ("bad", [], {3: good},
+                  {"a": np.full((2, 2, 2), np.nan)}):
+        _raises_value_error(concern.combine_arrays, value)
+    _raises_value_error(
+        concern.combine_arrays,
+        {"a": good, "b": np.zeros((3, 3, 3))})
+    _raises_value_error(concern.combine_arrays, {"a": good}, mode="bogus")
+    _raises_value_error(concern.combine_arrays, {"a": good}, p=0.0)
+    _raises_value_error(
+        concern.combine_arrays, {"a": good}, mode="family",
+        families={"family": "rama"})
+    combined = concern.combine_arrays(
+        {"a": good, "b": np.ones((2, 2, 2))}, mode="max")
+    assert np.isfinite(combined).all() and combined.max() == 1.0
+
+    event = events.Event("rama", 0.5, [(0.0, 0.0, 0.0)])
+    calls = []
+    old_compute = concern.compute_field
+    concern.compute_field = lambda *args, **kwargs: calls.append((args, kwargs))
+    try:
+        _raises_value_error(concern.build_concern_fields, "bad")
+        _raises_value_error(concern.build_concern_fields, {3: [event]})
+        _raises_value_error(concern.build_concern_fields, {"rama": "bad"})
+        _raises_value_error(concern.build_concern_fields, {"rama": [event]}, combine="bogus")
+        _raises_value_error(concern.build_concern_fields, {"rama": [event]}, p=float("nan"))
+        assert calls == [], "malformed fields reached expensive field computation"
+    finally:
+        concern.compute_field = old_compute
+
+
+def exercise_field_and_density_boundaries():
+    event = events.Event("rama", 0.5, [(0.0, 0.0, 0.0)])
+    _raises_value_error(field.compute_field, "bad")
+    _raises_value_error(field.compute_field, [object()])
+    _raises_value_error(field.compute_field, [])
+    _raises_value_error(field.compute_field, [events.Event("rama", 1.0, [])])
+    for kwargs in ({"spacing": 0.0}, {"spacing": True}, {"sigma": 0.0},
+                   {"padding": float("nan")}, {"padding": -1.0}):
+        _raises_value_error(field.compute_field, [event], **kwargs)
+
+    valid = field.compute_field([event])
+    for xyz in (float("nan"), [0.0, 0.0], "0,0,0"):
+        _raises_value_error(valid.sample, xyz)
+    _raises_value_error(field.contributions_near, [event], [float("nan")] * 3, 1.0)
+    _raises_value_error(field.contributions_near, [event], [0.0] * 3, -1.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        _raises_value_error(field.write_ccp4, valid, tmp)
+        _raises_value_error(field.write_ccp4, valid, os.path.join(tmp, "missing", "x.ccp4"))
+        _raises_value_error(field.write_ccp4, object(), os.path.join(tmp, "x.ccp4"))
+
+    _raises_value_error(density.epanechnikov_stencil, 0.0, 1.0)
+    _raises_value_error(density.epanechnikov_stencil, 1.0, True)
+    _raises_value_error(density.compute_density, "bad")
+    _raises_value_error(density.compute_density, [event], spacing=0.0)
+    _raises_value_error(density.compute_density, [event], radius=float("nan"))
+    _raises_value_error(density.compute_density, [event], weight=3)
+    _raises_value_error(density.compute_density, [event], weight=lambda e: "bad")
+    _raises_value_error(density.compute_density, [event], grid_events=[])
+    _raises_value_error(
+        density.atom_density, [[float("nan"), 0.0, 0.0]],
+        origin=(0.0, 0.0, 0.0), shape=(2, 2, 2))
+    _raises_value_error(
+        density.atom_density, [(0.0, 0.0, 0.0)], origin=(0.0, 0.0),
+        shape=(2, 2, 2))
+    _raises_value_error(
+        density.atom_density, [(0.0, 0.0, 0.0)], origin=(0.0, 0.0, 0.0),
+        shape=(2, 2, 0))
+    _raises_value_error(density.build_density_fields, "bad")
+    _raises_value_error(density.build_density_fields, {3: [event]})
+    _raises_value_error(density.build_density_fields, {"rama": "bad"})
+    density_field = density.compute_density([event])
+    assert isinstance(density_field, field.Field)
+    atom_grid = density.atom_density(
+        [(0.0, 0.0, 0.0)], origin=(-1.0, -1.0, -1.0),
+        shape=(3, 3, 3))
+    assert atom_grid.shape == (3, 3, 3) and np.isfinite(atom_grid).all()
+
+
+def exercise_display_and_local_cc_boundaries():
+    concern_map = np.zeros((2, 2, 2), dtype=float)
+    _raises_value_error(color_scale.empirical_percentile_field, 1.0)
+    _raises_value_error(
+        color_scale.empirical_percentile_field, [[1.0], ["bad"]])
+    _raises_value_error(color_scale.empirical_percentile_field, np.full((2, 2, 2), np.nan))
+    for gate in ("0.05", True, float("nan"), float("inf"), -0.1, 1.1):
+        _raises_value_error(
+            color_scale.empirical_percentile_field, concern_map,
+            concern_gate=gate)
+    _raises_value_error(
+        color_scale.empirical_percentile_field, concern_map,
+        support_mask=np.ones((2, 2, 2)))
+    percentile, metadata = color_scale.empirical_percentile_field(concern_map)
+    assert percentile.shape == concern_map.shape
+    assert metadata["determines_visibility"] is False
+
+    _raises_value_error(local_cc.correlation_radius, "2.0")
+    _raises_value_error(local_cc.correlation_radius, True)
+    _raises_value_error(local_cc.correlation_radius, float("nan"))
+    _raises_value_error(local_cc.sphere_kernel, object(), (4, 4, 4), 2.0)
+    _raises_value_error(local_cc.rolling_local_cc, object(), object(), object(), 1.0)
+
+    class Map:
+        def __init__(self, data):
+            self.data = data
+
+        def as_numpy_array(self):
+            return self.data
+
+    good_map = Map(np.ones((4, 4, 4), dtype=float))
+    _raises_value_error(
+        local_cc.rolling_local_cc, good_map, Map(np.ones((3, 3, 3))), object(), 1.0)
+    _raises_value_error(
+        local_cc.rolling_local_cc, good_map, good_map, object(), 1.0,
+        valid_mask=np.ones((4, 4, 4)))
+    _raises_value_error(
+        local_cc.model_envelope_mask, object(), (4, 4, 4), [(0.0, 0.0, 0.0)], 1.0)
+    _raises_value_error(local_cc.cc_to_concern, np.array([float("inf")]))
+
+
+def exercise_generation_preflight_boundaries():
+    with tempfile.TemporaryDirectory() as tmp:
+        model_path = os.path.join(tmp, "model.cif")
+        with open(model_path, "w") as handle:
+            handle.write("data_model\n")
+        existing_file = os.path.join(tmp, "file")
+        with open(existing_file, "w") as handle:
+            handle.write("occupied")
+
+        calls = []
+        old_load = make_concern_maps.load_model
+        make_concern_maps.load_model = lambda path: calls.append(path)
+        try:
+            for kwargs in (
+                    {"spacing": True}, {"sigma": float("nan")},
+                    {"heavy_atom_clashes": 1}, {"combine": "bogus"},
+                    {"norm_p": 0.0}, {"fields_out": []}, {"metrics": ()},
+                    {"metrics": ("bogus",)}, {"qscore_json": os.path.join(tmp, "none.json")},
+                    {"qscore_json": existing_file},
+                    {"qscore_json": model_path, "resolution": "2.0"},
+                    ):
+                _raises_value_error(
+                    make_concern_maps.generate, model_path,
+                    os.path.join(tmp, "out"), **kwargs)
+            _raises_value_error(
+                make_concern_maps.generate, model_path, existing_file)
+            _raises_value_error(
+                make_concern_maps.generate, model_path,
+                os.path.join(tmp, "missing", "out"))
+            assert calls == [], "malformed generation reached model loading"
+        finally:
+            make_concern_maps.load_model = old_load
+
+        _raises_value_error(make_local_cc_map._flex_map, np.zeros((2, 2)))
+        _raises_value_error(
+            make_local_cc_map._write_like, object(), np.zeros((2, 2, 2)),
+            os.path.join(tmp, "x.ccp4"))
+        _raises_value_error(
+            make_local_cc_map._display_map, object(), np.zeros((2, 2, 2)))
+        _raises_value_error(
+            make_local_cc_map._display_map, object(), np.zeros((2, 2, 2)),
+            target_pixel_size=float("nan"))
+        _raises_value_error(
+            make_local_cc_map._display_map, object(), np.zeros((2, 2, 2)),
+            binary=1)
+        _raises_value_error(
+            make_local_cc_map._atom_rows, _fake_model(), np.zeros(1))
+
+
+def run():
+    for name, fn in sorted(globals().items()):
+        if name.startswith("exercise"):
+            print("  %s" % name)
+            sys.stdout.flush()
+            fn()
+    print("OK")
+
+
+if __name__ == "__main__":
+    run()

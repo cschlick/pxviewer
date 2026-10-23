@@ -34,13 +34,16 @@ from __future__ import annotations
 import gzip
 import importlib.util
 import math
+import operator
 import os
 import shutil
 import sys
 import tempfile
+from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, field
+from numbers import Real
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 import iotbx.pdb
 
@@ -93,6 +96,123 @@ _BACKBONE = set(ve.MAINCHAIN)
 Xyz = Tuple[float, float, float]
 
 
+def _nonempty_text(value, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{label} must be non-empty text, got {value!r}")
+    return value
+
+
+def _finite_number(value, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return number
+
+
+def _nonnegative_finite(value, label: str) -> float:
+    number = _finite_number(value, label)
+    if number < 0:
+        raise ValueError(f"{label} must be non-negative, got {value!r}")
+    return number
+
+
+def _positive_finite(value, label: str) -> float:
+    number = _finite_number(value, label)
+    if number <= 0:
+        raise ValueError(f"{label} must be positive, got {value!r}")
+    return number
+
+
+def _strict_integer(value, label: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    if number < minimum:
+        raise ValueError(f"{label} must be at least {minimum}, got {value!r}")
+    return number
+
+
+def _finite_vec3(value, label: str) -> Xyz:
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}")
+    try:
+        values = tuple(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}") from exc
+    if len(values) != 3:
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}")
+    return tuple(_finite_number(item, label) for item in values)
+
+
+def _input_file_path(value, label: str) -> str:
+    try:
+        path = os.fspath(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a filesystem path, got {value!r}") from exc
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError(f"{label} must be a filesystem path, got {value!r}")
+    if not os.path.isfile(path):
+        raise ValueError(f"{label} does not name an existing file: {value!r}")
+    return path
+
+
+def _model_interface(model, label: str = "model"):
+    if not callable(getattr(model, "get_hierarchy", None)):
+        raise ValueError(f"{label} must be an mmtbx model, got {model!r}")
+    try:
+        hierarchy = model.get_hierarchy()
+    except Exception as exc:
+        raise ValueError(f"{label} could not provide a hierarchy") from exc
+    if not callable(getattr(hierarchy, "atoms", None)):
+        raise ValueError(f"{label} must provide an atom hierarchy")
+    return model
+
+
+def _validated_events(events: Iterable["Event"], label: str = "events") -> List["Event"]:
+    if isinstance(events, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be an iterable of Event objects")
+    try:
+        values = list(events)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an iterable of Event objects") from exc
+    for event in values:
+        if not isinstance(event, Event):
+            raise ValueError(f"{label} must contain only Event objects, got {event!r}")
+    return values
+
+
+def _validated_dots(dots):
+    if dots is None:
+        return None
+    if isinstance(dots, (str, bytes, bytearray, Mapping)):
+        raise ValueError("dots must be a sequence of probe row mappings")
+    try:
+        rows = list(dots)
+    except TypeError as exc:
+        raise ValueError("dots must be a sequence of probe row mappings") from exc
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ValueError(f"probe rows must be mappings, got {row!r}")
+        dot_type = row.get("type", "")
+        if dot_type is not None and not isinstance(dot_type, str):
+            raise ValueError(f"probe row type must be text, got {dot_type!r}")
+        if "gap" in row:
+            _finite_number(row["gap"], "probe row gap")
+        for side_key in ("src", "target"):
+            side = row.get(side_key)
+            if side is not None and not isinstance(side, Mapping):
+                raise ValueError(f"probe row {side_key} must be a mapping")
+        loc = row.get("loc")
+        if loc is not None:
+            _finite_vec3(loc, "probe row loc")
+    return rows
+
+
 @dataclass
 class Event:
     """One validation problem, localized in space with a calibrated severity."""
@@ -100,6 +220,21 @@ class Event:
     severity: float             # dimensionless mark, 1.0 == outlier cut
     atoms_xyz: List[Xyz]        # positions this event deposits severity at
     meta: Dict = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.metric = _nonempty_text(self.metric, "event metric")
+        self.severity = _nonnegative_finite(self.severity, "event severity")
+        if isinstance(self.atoms_xyz, (str, bytes, bytearray, Mapping)):
+            raise ValueError("event atoms_xyz must be a sequence of 3-vectors")
+        try:
+            atoms = list(self.atoms_xyz)
+        except TypeError as exc:
+            raise ValueError("event atoms_xyz must be a sequence of 3-vectors") from exc
+        self.atoms_xyz = [
+            _finite_vec3(atom, "event atom") for atom in atoms]
+        if not isinstance(self.meta, Mapping):
+            raise ValueError(f"event meta must be a mapping, got {self.meta!r}")
+        self.meta = dict(self.meta)
 
     @property
     def is_outlier(self) -> bool:
@@ -132,12 +267,18 @@ def load_model(path: str):
     """
     from mmtbx.model import manager as model_manager
 
+    path = _input_file_path(path, "model path")
     if path.endswith(".gz"):
         suffix = ".cif" if ".cif" in path else ".pdb"
-        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-        tmp.write(gzip.open(path, "rb").read())
-        tmp.close()
-        path = tmp.name
+        fd, tmp_name = tempfile.mkstemp(suffix=suffix)
+        try:
+            with os.fdopen(fd, "wb") as tmp:
+                with gzip.open(path, "rb") as compressed:
+                    shutil.copyfileobj(compressed, tmp)
+        except Exception:
+            os.unlink(tmp_name)
+            raise
+        path = tmp_name
     return model_manager(model_input=iotbx.pdb.input(file_name=path), log=None)
 
 
@@ -254,6 +395,7 @@ def model_has_hydrogens(model) -> bool:
     A hydrogen on carbon is the non-polar case and one on N/O/S the polar case, so both
     classes must be present for the model to be usable unmodified.
     """
+    _model_interface(model)
     hierarchy = model.get_hierarchy()
     elements = [e.strip().upper() for e in hierarchy.atoms().extract_element()]
     if not (set(elements) & {"H", "D"}):
@@ -284,6 +426,10 @@ def add_hydrogens(model):
     from iotbx.cli_parser import run_program
     from iotbx.data_manager import DataManager
     from mmtbx.programs import reduce2
+
+    _model_interface(model)
+    if not callable(getattr(model, "model_as_pdb", None)):
+        raise ValueError(f"model must serialize to PDB, got {model!r}")
 
     # The temp directory is removed on the way out. It used to leak one directory of ~20 MB
     # per call, which is invisible for a single model and fills a 12 GB /tmp after ~600 of
@@ -323,6 +469,10 @@ def extract_clash(model, keep_hydrogens=False, dots=None):
     calibrated MolProbity path. The returned clashscore normalizes on this model's atom
     count, so it is comparable to MolProbity's only when H are present.
     """
+    _model_interface(model)
+    if not isinstance(keep_hydrogens, bool):
+        raise ValueError(f"keep_hydrogens must be a bool, got {keep_hydrogens!r}")
+    dots = _validated_dots(dots)
     shared = ve.extract_clashes(model, dots=dots)
     events = [_clash_event(e) for e in shared]
     n_atoms = model.get_hierarchy().atoms_size()
@@ -344,7 +494,21 @@ def extract_all(model, use_hydrogens=True, dots=None, metrics=CORE_METRICS,
     found and the manifest says so. Every other channel reads the *original* model, so the
     residue numbering in the manifest matches the input.
     """
-    metrics = tuple(metrics)
+    _model_interface(model)
+    if not isinstance(use_hydrogens, bool):
+        raise ValueError(f"use_hydrogens must be a bool, got {use_hydrogens!r}")
+    if extras_out is not None and not isinstance(extras_out, MutableMapping):
+        raise ValueError(
+            f"extras_out must be a mutable mapping, got {extras_out!r}")
+    dots = _validated_dots(dots)
+    if isinstance(metrics, (str, bytes, bytearray, Mapping)):
+        raise ValueError("metrics must be a sequence of metric names")
+    try:
+        metrics = tuple(metrics)
+    except TypeError as exc:
+        raise ValueError("metrics must be a sequence of metric names") from exc
+    if not metrics or any(not isinstance(m, str) or not m for m in metrics):
+        raise ValueError(f"metrics must contain non-empty names, got {metrics!r}")
     unknown = [m for m in metrics if m not in _ADAPTERS]
     if unknown:
         raise ValueError(f"unknown metric(s) {unknown}; known: {list(_ADAPTERS)}")

@@ -34,13 +34,20 @@ Run under phenix python: libtbx.python hotspots/field.py [model]
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import List, Tuple
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
-from events import Event
+from events import (
+    Event, _finite_number, _finite_vec3, _nonnegative_finite,
+    _positive_finite, _strict_integer, _validated_events)
+
+
+#: Generous upper bound for a synthesized viewer field (~128 MiB as float64).
+_MAX_FIELD_VOXELS = 16 * 1024 * 1024
 
 
 @dataclass
@@ -51,9 +58,26 @@ class Field:
     sigma: float              # kernel width, Angstrom
     reference_level: float    # field value of a lone severity-1.0 point event
 
+    def __post_init__(self) -> None:
+        try:
+            data = np.asarray(self.data, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("field data must be a finite 3-D numeric array") from exc
+        if data.ndim != 3 or not all(data.shape) or not np.isfinite(data).all():
+            raise ValueError(
+                f"field data must be a finite nonempty 3-D array, got {data.shape!r}")
+        self.data = data
+        self.origin = np.asarray(
+            _finite_vec3(self.origin, "field origin"), dtype=float)
+        self.spacing = _positive_finite(self.spacing, "field spacing")
+        self.sigma = _positive_finite(self.sigma, "field sigma")
+        self.reference_level = _finite_number(
+            self.reference_level, "field reference level")
+
     def sample(self, xyz) -> float:
         """Trilinear read of the field at a Cartesian point."""
-        ijk = (np.asarray(xyz, float) - self.origin) / self.spacing
+        xyz = np.asarray(_finite_vec3(xyz, "sample point"), dtype=float)
+        ijk = (xyz - self.origin) / self.spacing
         i0 = np.floor(ijk).astype(int)
         f = ijk - i0
         val = 0.0
@@ -67,6 +91,36 @@ class Field:
                               (f[2] if dz else 1 - f[2]))
                         val += wt * self.data[tuple(idx)]
         return float(val)
+
+
+def _checked_shape(shape, label: str = "field shape") -> Tuple[int, int, int]:
+    try:
+        values = tuple(shape)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be three positive dimensions") from exc
+    if len(values) != 3:
+        raise ValueError(f"{label} must be three positive dimensions, got {shape!r}")
+    values = tuple(_strict_integer(v, label, minimum=1) for v in values)
+    total = math.prod(values)
+    if total > _MAX_FIELD_VOXELS:
+        raise ValueError(
+            f"{label} requires {total} voxels, over the {_MAX_FIELD_VOXELS} limit")
+    return values
+
+
+def _output_file_path(value, label: str = "output path") -> str:
+    try:
+        path = os.fspath(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a filesystem path, got {value!r}") from exc
+    if not isinstance(path, str) or not path or "\0" in path:
+        raise ValueError(f"{label} must be a filesystem path, got {value!r}")
+    if os.path.isdir(path):
+        raise ValueError(f"{label} must not name a directory: {value!r}")
+    parent = os.path.dirname(path) or os.curdir
+    if not os.path.isdir(parent):
+        raise ValueError(f"{label} has no existing parent directory: {value!r}")
+    return path
 
 
 def _splat(grid, ijk, w):
@@ -86,18 +140,26 @@ def _splat(grid, ijk, w):
 
 def _bounding_box(events, padding):
     pts = np.array([xyz for e in events for xyz in e.atoms_xyz], float)
+    if pts.size == 0:
+        raise ValueError("events must provide at least one atom footprint")
     return pts.min(0) - padding, pts.max(0) + padding
 
 
 def compute_field(events: List[Event], spacing=1.0, sigma=2.0,
                   padding=None) -> Field:
+    events = _validated_events(events)
+    spacing = _positive_finite(spacing, "field spacing")
+    sigma = _positive_finite(sigma, "field sigma")
     if padding is None:
         padding = 3.0 * sigma
+    else:
+        padding = _nonnegative_finite(padding, "field padding")
     lo, hi = _bounding_box(events, padding)
     # snap the origin to an integer grid so it can be encoded as an integer
     # grid-unit origin shift (NXSTART) that viewers place unambiguously.
     lo = np.floor(lo / spacing) * spacing
-    shape = tuple((np.ceil((hi - lo) / spacing).astype(int) + 1).tolist())
+    shape = _checked_shape(
+        np.ceil((hi - lo) / spacing).astype(int) + 1)
 
     sig_vox = sigma / spacing
     # peak of the integral-normalized 3-D Gaussian gaussian_filter makes from a
@@ -159,6 +221,10 @@ def write_ccp4(field: "Field", filename: str):
 
     The map is in severity units: value 1.0 == the outlier threshold. Color on an
     ABSOLUTE domain (e.g. 0..2, knee at 1.0), never auto-scaled to the map."""
+    if not isinstance(field, Field):
+        raise ValueError(f"field must be a Field, got {field!r}")
+    filename = _output_file_path(filename)
+
     from scitbx.array_family import flex
     from cctbx import crystal
     from iotbx.map_manager import map_manager
@@ -186,9 +252,13 @@ def write_ccp4(field: "Field", filename: str):
 
 def contributions_near(events, xyz, radius):
     """Which events deposit within `radius` of a point (coincidence anatomy)."""
-    p = np.asarray(xyz, float)
+    events = _validated_events(events)
+    p = np.asarray(_finite_vec3(xyz, "sample point"), dtype=float)
+    radius = _nonnegative_finite(radius, "sample radius")
     hits = []
     for e in events:
+        if not e.atoms_xyz:
+            continue
         d = min(np.linalg.norm(np.asarray(a, float) - p) for a in e.atoms_xyz)
         if d <= radius:
             hits.append((d, e))
