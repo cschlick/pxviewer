@@ -29,6 +29,7 @@ from __future__ import annotations
 import signal
 import json
 import math
+import operator
 import os
 import sys
 import threading
@@ -1887,7 +1888,10 @@ class AppCore:
         selection gesture, where the Selection pane's Neighborhood checkbox applies
         as ever. (See ROADMAP.md for the possible future beyond one-rep-per-model.)"""
         entry = self._model_entry(mid)
-        if entry is None or entry.get("reps") == [rep]:
+        if entry is None:
+            return
+        rep = entry["session"]._normalize_repr_type(rep)
+        if entry.get("reps") == [rep]:
             return
         entry["rep"] = rep
         entry["reps"] = [rep]
@@ -1991,7 +1995,12 @@ class AppCore:
         pushed as per-atom values (see :meth:`color_model_by_qscore`).
         """
         entry = self._model_entry(mid)
-        if entry is None or entry.get("color") == color:
+        if entry is None:
+            return
+        if color is not None and (not isinstance(color, str) or not color.strip()):
+            raise ValueError(
+                f"model color must be a color/theme name or None, got {color!r}")
+        if entry.get("color") == color:
             return
         entry["color"] = color
         info = _MODEL_VALUE_COLORS.get(color)
@@ -2774,6 +2783,32 @@ class AppCore:
     _MEASURE_ARITY = {"distance": 2, "angle": 3, "dihedral": 4}
 
 
+    @staticmethod
+    def _atom_index(value: Any, n_atoms: int, *, missing_ok: bool = False):
+        """Normalize a positional atom index without accepting truncation or bools."""
+        if isinstance(value, bool):
+            raise ValueError(f"atom index {value!r} is not an integer")
+        try:
+            index = operator.index(value)
+        except TypeError as exc:
+            raise ValueError(f"atom index {value!r} is not an integer") from exc
+        if not 0 <= index < n_atoms:
+            if missing_ok:
+                return None
+            raise IndexError(
+                f"atom index {index} is out of range for a {n_atoms}-atom model")
+        return index
+
+
+    @staticmethod
+    def _pick_granularity(granularity: str) -> str:
+        """Picks can address the picked atom or its whole residue — nothing else."""
+        if granularity not in ("atom", "residue"):
+            raise ValueError(
+                f"pick granularity must be atom or residue, got {granularity!r}")
+        return granularity
+
+
     def measure_selection(self, kind: str, atoms: Optional[list] = None) -> dict:
         """Draw a distance/angle/dihedral from the active model's selected atoms.
 
@@ -2790,12 +2825,17 @@ class AppCore:
         session = self.active_model_session()
         if session is None:
             raise ValueError("load a model first")
-        need = self._MEASURE_ARITY[kind]
+        need = self._MEASURE_ARITY.get(kind)
+        if need is None:
+            raise ValueError(
+                "measurement kind must be distance, angle, or dihedral; "
+                f"got {kind!r}")
         if atoms is None:
             with self._scene_lock:
                 atoms = list(self._scene_selection.get(self._active_model_id, []))
         else:
-            atoms = [int(a) for a in atoms]
+            n_atoms = len(session.model.get_sites_cart())
+            atoms = [self._atom_index(a, n_atoms) for a in atoms]
         if len(atoms) != need:
             hint = ("" if atoms else
                     " — session.select()/highlight() only draw; select with "
@@ -2921,6 +2961,18 @@ class AppCore:
         toggle must not go dead because the user activated a different object —
         hiding clears the channel everywhere (a no-op where it was not drawn),
         showing redraws whichever models hold cached dots for it."""
+        from .live import PROBE_CLASHES, PROBE_CONTACTS
+
+        if isinstance(channel, bool):
+            raise ValueError(f"probe channel {channel!r} is not an integer")
+        try:
+            channel = operator.index(channel)
+        except TypeError as exc:
+            raise ValueError(f"probe channel {channel!r} is not an integer") from exc
+        if channel not in (PROBE_CONTACTS, PROBE_CLASHES):
+            raise ValueError(
+                f"probe channel must be contacts ({PROBE_CONTACTS}) or clashes "
+                f"({PROBE_CLASHES}), got {channel}")
         for entry in self._models:
             dots = (entry.get("probe_dots") or {}).get(channel)
             if visible:
@@ -2951,6 +3003,23 @@ class AppCore:
         model = getattr(entry["session"], "model", None)
         if model is None:
             raise ValueError("the active object has no cctbx model")
+        if keys is not None:
+            from . import validation
+
+            if isinstance(keys, (str, bytes)):
+                raise ValueError(
+                    "validation keys must be a sequence of validator keys")
+            try:
+                keys = list(keys)
+            except TypeError as exc:
+                raise ValueError(
+                    "validation keys must be a sequence of validator keys") from exc
+            known = {spec.key for spec in validation.validators()}
+            unknown = [key for key in keys if key not in known]
+            if unknown:
+                raise ValueError(
+                    f"unknown validation keys {unknown!r} — registered: "
+                    f"{', '.join(sorted(known))}")
         if keys is not None and not keys and not clashes and not hotspots:
             raise ValueError("no validations checked")
         mid, name = entry["id"], entry["name"]
@@ -3066,7 +3135,10 @@ class AppCore:
         ``strength``; the pull restraint's sigma is TUG_SIGMA/sqrt(strength)). Takes
         effect on the next drag — a drag already running keeps what it started with.
         Persisted."""
-        self._tug_strength = max(0.05, float(strength))
+        strength = _normalized_finite(strength, "drag pull strength")
+        if strength <= 0:
+            raise ValueError(f"drag pull strength must be positive, got {strength!r}")
+        self._tug_strength = strength
         self._settings.setValue("drag/pull_strength", self._tug_strength)
 
 
@@ -3076,7 +3148,10 @@ class AppCore:
         The settle minimization itself converges in a fraction of a second; this is the
         watchable decay it is stretched over — the knob for how long the model visibly
         keeps relaxing after a drag lets go. Persisted."""
-        self._tug_settle_seconds = max(0.0, float(seconds))
+        seconds = _normalized_finite(seconds, "drag settle seconds")
+        if seconds < 0:
+            raise ValueError(f"drag settle seconds must be non-negative, got {seconds!r}")
+        self._tug_settle_seconds = seconds
         self._settings.setValue("drag/settle_seconds", self._tug_settle_seconds)
 
 
@@ -3097,12 +3172,32 @@ class AppCore:
         ``flank`` residues each side (``mode='residues'``, ``flank=0`` for a single residue).
         Takes effect on the next drag; a drag already running keeps the scope it began with.
         """
+        if mode is not None and mode not in ("sphere", "residues", "selection"):
+            raise ValueError(
+                "tug scope mode must be sphere, residues, or selection; "
+                f"got {mode!r}")
+        if radius is not None:
+            radius = _normalized_finite(radius, "tug scope radius")
+            if radius <= 0:
+                raise ValueError(
+                    f"tug scope radius must be positive, got {radius}")
+        if flank is not None:
+            if isinstance(flank, bool):
+                raise ValueError(f"tug scope flank {flank!r} is not an integer")
+            try:
+                flank = operator.index(flank)
+            except TypeError as exc:
+                raise ValueError(
+                    f"tug scope flank {flank!r} is not an integer") from exc
+            if flank < 0:
+                raise ValueError(
+                    f"tug scope flank must be non-negative, got {flank}")
         if mode is not None:
             self._tug_scope["mode"] = mode
         if radius is not None:
-            self._tug_scope["radius"] = float(radius)
+            self._tug_scope["radius"] = radius
         if flank is not None:
-            self._tug_scope["flank"] = int(flank)
+            self._tug_scope["flank"] = flank
 
 
     def set_update_maps_after_drag(self, enabled: bool) -> None:
@@ -4579,7 +4674,8 @@ class AppCore:
             with self._scene_lock:
                 atoms = list(self._scene_selection.get(mid, []))
         else:
-            atoms = [int(a) for a in atoms]
+            n_atoms = len(model.get_sites_cart())
+            atoms = [self._atom_index(a, n_atoms) for a in atoms]
         if len(atoms) != need:
             hint = ("" if atoms else
                     " — session.select()/highlight() only draw; select with "
@@ -4595,11 +4691,16 @@ class AppCore:
                     f"{len(sites)}-atom model")
         # Authored here rather than read from a file, so a default weight is the app's to
         # choose — unlike a PHIL, where a missing sigma is refused (see AUTHORING_SIGMA).
+        if sigma is not None:
+            sigma = _normalized_finite(sigma, f"{kind} restraint sigma")
+            if sigma <= 0:
+                raise ValueError(
+                    f"{kind} restraint sigma must be positive, got {sigma!r}")
         obj = edits_mod.new_entry(
             model, kind,
             [edits_mod.selection_for_atom(model, i) for i in atoms],
             ideal=edits_mod.geometry_value(kind, [sites[i] for i in atoms]),
-            sigma=float(sigma) if sigma is not None else edits_mod.AUTHORING_SIGMA[kind])
+            sigma=sigma if sigma is not None else edits_mod.AUTHORING_SIGMA[kind])
         scope = self._edits_scope(entry)
         edits_mod.add_entry(scope, obj, kind)
         self._apply_edits(entry, scope)
@@ -4616,6 +4717,12 @@ class AppCore:
 
         entry = self._model_entry(mid)
         scope = self._edits_scope(entry)
+        if isinstance(index, bool):
+            raise ValueError(f"edit index {index!r} is not an integer")
+        try:
+            index = operator.index(index)
+        except TypeError as exc:
+            raise ValueError(f"edit index {index!r} is not an integer") from exc
         edits_mod.remove(scope, index)
         self._apply_edits(entry, scope)
 
@@ -5105,8 +5212,10 @@ class AppCore:
     def set_volume_clip(self, vid: str, front: float, back: float) -> None:
         """Clip a volume to a front/rear slab (see LiveSession.set_clip)."""
         entry = self._volume_entry(vid)
-        clip = (float(front), float(back))
-        if entry is None or entry.get("clip") == clip:
+        if entry is None:
+            return
+        clip = self._check_clip_slab(front, back)
+        if entry.get("clip") == clip:
             return
         entry["clip"] = clip
         self._send_volume_clip(entry)
@@ -5133,6 +5242,9 @@ class AppCore:
 
     def set_default_model_representation(self, rep: str, shown: bool) -> bool:
         """Persist whether newly opened models include a representation layer."""
+        from .live import LiveSession
+
+        rep = LiveSession._normalize_repr_type(rep)
         reps = list(self._default_model_reps)
         if shown and rep not in reps:
             reps.append(rep)
@@ -5155,7 +5267,9 @@ class AppCore:
             self._settings.sync()
             return
         if label not in _STRUCTURE_TYPE_ORDER:
-            return
+            raise ValueError(
+                "unknown default structure type {!r}; expected one of {} or "
+                "'Mol* interactions'".format(label, ", ".join(_STRUCTURE_TYPE_ORDER)))
         if shown:
             self._default_shown_types.add(label)
         else:
@@ -5228,11 +5342,8 @@ class AppCore:
             return
         front, back = entry.get("clip") or (0.0, 1.0)
         radius, center = self._resolved_sphere(entry)
-        try:
-            control.set_clip(front, back, radius=radius, center=center,
-                             ref=entry["ref"])
-        except Exception:  # pragma: no cover - defensive
-            pass
+        control.set_clip(front, back, radius=radius, center=center,
+                         ref=entry["ref"])
 
 
     # -- clip state: slab ∩ sphere ---------------------------------------------------
@@ -5299,6 +5410,31 @@ class AppCore:
 
 
     @staticmethod
+    def _check_clip_slab(front: float, back: float) -> tuple:
+        """A stored slab is finite normalized-depth bounds, low to high."""
+        front = _normalized_finite(front, "clip front")
+        back = _normalized_finite(back, "clip back")
+        if not 0.0 <= front <= back <= 1.0:
+            raise ValueError(
+                f"clip slab needs 0 <= front <= back <= 1, got ({front!r}, {back!r})")
+        return front, back
+
+
+    @staticmethod
+    def _check_sphere_center(center: Any) -> list:
+        """A frozen sphere center is a finite Angstrom-space 3-vector."""
+        try:
+            out = [_normalized_finite(c, "clip sphere center") for c in center]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"clip sphere center must be a finite 3-vector, got {center!r}") from exc
+        if len(out) != 3:
+            raise ValueError(
+                f"clip sphere center must be a 3-vector, got {center!r}")
+        return out
+
+
+    @staticmethod
     def _check_sphere_radius(radius: Optional[float]) -> Optional[float]:
         """A stored sphere radius is a positive finite number of Angstrom, or None.
 
@@ -5308,8 +5444,8 @@ class AppCore:
         """
         if radius is None:
             return None
-        radius = float(radius)
-        if not math.isfinite(radius) or radius <= 0:
+        radius = _normalized_finite(radius, "clip sphere radius")
+        if radius <= 0:
             raise ValueError(
                 f"clip sphere radius must be a positive number of Å "
                 f"(or None to lift it), got {radius}")
@@ -5428,14 +5564,13 @@ class AppCore:
         owns the representations the viewer built for it.
         """
         entry = self._model_entry(mid)
-        clip = (float(front), float(back))
-        if entry is None or entry.get("clip") == clip:
+        if entry is None:
+            return
+        clip = self._check_clip_slab(front, back)
+        if entry.get("clip") == clip:
             return
         entry["clip"] = clip
-        try:
-            self._send_model_clip(entry)
-        except Exception:  # pragma: no cover - defensive
-            pass
+        self._send_model_clip(entry)
 
 
     def model_sphere_state(self, mid: str) -> dict:
@@ -5461,51 +5596,52 @@ class AppCore:
         rebuilding the pane under a still-editing widget would kill it.
         """
         entry = self._model_entry(mid)
-        if entry is None or mode not in ("off", "selection", "view", "point"):
+        if entry is None:
             return
-        radius = self._check_sphere_radius(radius)  # before the swallow-all try
+        if mode not in ("off", "selection", "view", "point"):
+            raise ValueError(
+                "model clip sphere mode must be off, selection, view, or point; "
+                f"got {mode!r}")
+        radius = self._check_sphere_radius(radius)
         if mode in ("view", "point"):
             # A user-placed sphere displaces the selection's clip, so the camera
             # slab it parked is no longer ours to restore. "Off" is a pure lift —
             # the parked slab stays, and re-arming "selection" puts the framed
             # view back whole (the old checkbox's lift/re-apply semantics).
             entry.pop("_auto_clip_depth", None)
-        try:
-            if mode == "point":
-                center = self._default_sphere_center(entry)
-                if center is None:
-                    return
-                keep = self._sphere_state(entry).get("radius")
-                self._apply_model_sphere(
-                    entry, mode,
-                    radius=radius if radius is not None else (keep or 10.0),
-                    center=center, refresh=refresh)
+        if mode == "point":
+            center = self._default_sphere_center(entry)
+            if center is None:
                 return
-            if mode == "selection":
-                with self._scene_lock:
-                    indices = list(self._scene_selection.get(mid, ()))
-                model = getattr(entry["session"], "model", None)
-                if indices and model is not None:
-                    atoms = model.get_hierarchy().atoms()
-                    bounds = self._component_bounds(atoms, indices)
-                    xyz = np.array([atoms[i].xyz for i in bounds], dtype=float)
-                    if len(xyz):
-                        center = xyz.mean(axis=0)
-                        reach = float(np.linalg.norm(xyz - center, axis=1).max())
-                        self._apply_model_sphere(
-                            entry, mode, radius=reach + self._clip_padding(),
-                            center=center, depth=entry.get("_auto_clip_depth"),
-                            refresh=refresh)
-                        return
-                self._apply_model_sphere(entry, mode, refresh=refresh)
-                # dormant until a selection lands
-                return
+            keep = self._sphere_state(entry).get("radius")
             self._apply_model_sphere(
                 entry, mode,
-                radius=(radius if radius is not None else 10.0) if mode == "view"
-                else None, refresh=refresh)
-        except Exception:  # pragma: no cover - defensive
-            pass
+                radius=radius if radius is not None else (keep or 10.0),
+                center=center, refresh=refresh)
+            return
+        if mode == "selection":
+            with self._scene_lock:
+                indices = list(self._scene_selection.get(mid, ()))
+            model = getattr(entry["session"], "model", None)
+            if indices and model is not None:
+                atoms = model.get_hierarchy().atoms()
+                bounds = self._component_bounds(atoms, indices)
+                xyz = np.array([atoms[i].xyz for i in bounds], dtype=float)
+                if len(xyz):
+                    center = xyz.mean(axis=0)
+                    reach = float(np.linalg.norm(xyz - center, axis=1).max())
+                    self._apply_model_sphere(
+                        entry, mode, radius=reach + self._clip_padding(),
+                        center=center, depth=entry.get("_auto_clip_depth"),
+                        refresh=refresh)
+                    return
+            self._apply_model_sphere(entry, mode, refresh=refresh)
+            # dormant until a selection lands
+            return
+        self._apply_model_sphere(
+            entry, mode,
+            radius=(radius if radius is not None else 10.0) if mode == "view"
+            else None, refresh=refresh)
 
 
     def set_volume_sphere(self, vid: str, mode: str, radius: Optional[float] = None,
@@ -5516,20 +5652,27 @@ class AppCore:
         coordinates; without it a point sphere sits at the standing spot,
         the selection, or the grid middle."""
         entry = self._volume_entry(vid)
-        if entry is None or mode not in ("off", "view", "point"):
+        if entry is None:
             return
+        if mode not in ("off", "view", "point"):
+            raise ValueError(
+                f"volume clip sphere mode must be off, view, or point; got {mode!r}")
         radius = self._check_sphere_radius(radius)
         if mode == "point":
             if center is None:
                 center = self._default_sphere_center(entry)
             if center is None:
                 return
+            center = self._check_sphere_center(center)
             keep = self._sphere_state(entry).get("radius")
             entry["sphere"] = {"mode": mode,
                                "radius": (radius if radius is not None
                                           else (keep or 10.0)),
-                               "center": [float(c) for c in center]}
+                               "center": center}
         else:
+            if center is not None:
+                raise ValueError(
+                    f"clip sphere center only applies to point mode, got {center!r}")
             entry["sphere"] = {"mode": mode,
                                "radius": ((radius if radius is not None else 10.0)
                                           if mode == "view" else None),
@@ -7993,22 +8136,21 @@ class AppCore:
     def highlight_atoms_in(self, mid: Optional[str], indices) -> None:
         """Highlight atoms in one model's viewer (table -> viewer selection sync)."""
         session = self.session_for(mid)
-        if session is not None:
-            try:
-                session.highlight(list(indices))
-            except Exception:  # pragma: no cover - defensive (e.g. stale indices)
-                pass
+        if session is None:
+            return
+        n_atoms = len(session.model.get_sites_cart())
+        session.highlight([self._atom_index(i, n_atoms) for i in indices])
 
 
     def focus_atoms_in(self, mid: Optional[str], indices) -> None:
         """Aim the viewer camera at atoms in one model (table selection -> focus)."""
-        indices = list(indices)
         session = self.session_for(mid)
-        if session is not None and indices:
-            try:
-                session.focus(indices)
-            except Exception:  # pragma: no cover - defensive (e.g. stale indices)
-                pass
+        if session is None:
+            return
+        n_atoms = len(session.model.get_sites_cart())
+        indices = [self._atom_index(i, n_atoms) for i in indices]
+        if indices:
+            session.focus(indices)
 
 
     @staticmethod
@@ -8434,19 +8576,21 @@ class AppCore:
             # clicks on drawn atoms. Accepting one would activate an invisible
             # object and write a selection onto nothing drawn (figfuzz n01).
             return None
-        self.set_active_model(mid)
+        granularity = self._pick_granularity(granularity)
         session = entry["session"] if entry else None
         if session is None or getattr(session, "model", None) is None:
             return None
         atoms = session.model.get_hierarchy().atoms()
-        if not (0 <= int(atom_index) < atoms.size()):
+        atom_index = self._atom_index(atom_index, atoms.size(), missing_ok=True)
+        if atom_index is None:
             return None
+        self.set_active_model(mid)
         if granularity == "atom":
-            indices = [int(atom_index)]
+            indices = [atom_index]
             from . import edits as edits_mod
-            expression = edits_mod.selection_for_atom(session.model, int(atom_index))
+            expression = edits_mod.selection_for_atom(session.model, atom_index)
         else:
-            residue_group = atoms[int(atom_index)].parent().parent()
+            residue_group = atoms[atom_index].parent().parent()
             indices = [a.i_seq for a in residue_group.atoms()]
             chain_id = residue_group.parent().id.strip()
             expression = f"chain {chain_id} and resid {residue_group.resid().strip()}"
@@ -8472,17 +8616,19 @@ class AppCore:
         entry = self._model_entry(mid)
         if entry is not None and not entry["visible"]:
             return None  # impossible pick — hidden models draw nothing
-        self.set_active_model(mid)
+        granularity = self._pick_granularity(granularity)
         session = entry["session"] if entry else None
         if session is None or getattr(session, "model", None) is None:
             return None
         atoms = session.model.get_hierarchy().atoms()
-        if not (0 <= int(atom_index) < atoms.size()):
+        atom_index = self._atom_index(atom_index, atoms.size(), missing_ok=True)
+        if atom_index is None:
             return None
+        self.set_active_model(mid)
         if granularity == "atom":
-            residue = {int(atom_index)}
+            residue = {atom_index}
         else:
-            residue = {a.i_seq for a in atoms[int(atom_index)].parent().parent().atoms()}
+            residue = {a.i_seq for a in atoms[atom_index].parent().parent().atoms()}
         with self._scene_lock:
             current_ordered = list(self._scene_selection.get(mid, []))
             current = set(current_ordered)

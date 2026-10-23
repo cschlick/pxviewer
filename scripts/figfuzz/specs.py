@@ -1023,6 +1023,76 @@ def corpus(data_dir, seed=0):
               stage=[{"path": "reloadmap.mrc", "kind": "blob",
                       "shape": (48, 48, 48), "seed": 12}],
               expect={"volumes": 1}),
+
+        _spec("q01-clip-sphere-controls", "Model and map clip controls",
+              f"Load {p('3nir.pdb')} and staged clipmap.mrc. Exercise "
+              "set_model_clip, set_model_sphere, model_sphere_state, "
+              "set_volume_clip, set_volume_sphere, volume_sphere_state, "
+              "set_volume_radius, and set_view_radius. Valid slabs, sphere "
+              "modes, and positive finite radii must update state and send "
+              "the composed clip. NaN/infinite, reversed or out-of-range "
+              "slabs, unknown sphere modes, and non-positive radii must "
+              "raise without changing entry state or queued wire commands.",
+              stage=[{"path": "clipmap.mrc", "kind": "blob",
+                      "shape": (48, 48, 48), "seed": 13}],
+              expect={"models": 1, "volumes": 1}),
+
+        _spec("q02-pick-measure-navigation", "Picking, focus, and measurement",
+              f"Load {p('3nir.pdb')}. Use select_picked_atom and "
+              "toggle_picked_residue at atom and residue granularity, "
+              "select_by_expression, selection_description, "
+              "highlight_atoms_in, focus_atoms_in, and measure_selection "
+              "for distance/angle/dihedral. Verify returned expressions and "
+              "measurement values. Unknown measurement kinds, wrong arity, "
+              "non-integral or out-of-range atom indices, malformed "
+              "granularity, and stale model ids must fail honestly without "
+              "replacing the selection or adding a primitive.",
+              expect={"models": 1}),
+
+        _spec("q03-edit-registry", "Custom restraint edit lifecycle",
+              f"Load {p('zn_site.pdb')}. Author bond, angle, and dihedral "
+              "edits with add_edit_from_selection using explicit atom "
+              "indices and sigma where supported. Inspect model_edits, "
+              "remove one edit, clear the rest, then save_edits and "
+              "load_edits through a temp file. Unknown kinds, wrong arity, "
+              "duplicate/self atoms, out-of-range indices, non-finite "
+              "sigma, malformed edit files, and unwritable paths must fail "
+              "without corrupting the stored edit scope.",
+              expect={"models": 1}),
+
+        _spec("q04-appearance-defaults", "Model appearance defaults and types",
+              f"Load {p('3nir.pdb')}. Inspect model_structure_types, "
+              "model_conformers, and model_appearance. Exercise "
+              "set_model_representation, set_model_color, "
+              "set_model_type_hidden, set_model_conformer, "
+              "set_default_model_representation, and set_default_model_show. "
+              "Load zn_site.pdb afterwards and verify defaults apply only "
+              "to the new model. Unknown reps, colors, type labels, "
+              "conformers, and default labels must fail honestly and leave "
+              "existing appearance/default state unchanged.",
+              expect={"models": 2}),
+
+        _spec("q05-drag-controls", "Refine-drag and map-update controls",
+              f"Load {p('zn_site.pdb')}. Exercise set_tug_enabled, "
+              "set_tug_into_density, set_tug_diagnostics, set_tug_strength, "
+              "set_tug_settle_seconds, set_tug_continuous, set_tug_scope, "
+              "set_update_maps_after_drag, and set_live_difference_map. "
+              "Valid controls must persist their normalized values. NaN/"
+              "infinite strengths or times, negative times, unknown scope "
+              "modes, non-positive radii, negative or non-integral flanks "
+              "must raise without changing stored drag state.",
+              expect={"models": 1}),
+
+        _spec("q06-validation-controls", "Validation and probe channel toggles",
+              f"Load {p('zn_site.pdb')}. Exercise run_validation with an "
+              "empty explicit selection and a bounded fast validator set, "
+              "job_state/job_errors, set_validation_markers for a real key, "
+              "and set_probe_channel for contacts and clashes after cached "
+              "dots exist. Unknown validation keys, unknown marker keys, "
+              "unknown probe channels, and channel bools must fail honestly. "
+              "Toggling one channel must preserve the other and model "
+              "selection/active state.",
+              expect={"models": 1}),
     ]
     return specs
 

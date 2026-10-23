@@ -2473,7 +2473,8 @@ class LiveSession:
             self._representation_counter += 1
             return f"repr-{self._representation_counter}"
 
-    def _normalize_repr_type(self, type: str) -> str:
+    @staticmethod
+    def _normalize_repr_type(type: str) -> str:
         """Validate an MVS representation type and map it to Mol*'s internal name."""
         mvs = _REPR_ALIASES.get(type, type)
         if mvs not in _STRUCTURE_REPR_TYPES:

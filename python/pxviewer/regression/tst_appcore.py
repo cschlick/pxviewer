@@ -156,11 +156,33 @@ def exercise_measure_and_edit_take_explicit_atoms():
         # bad input fails loudly (figfuzz i08): an atom index that does not
         # exist names itself, and removing a nonexistent edit must not no-op —
         # a removal the caller *thinks* happened is worse than an error
+        for call in (
+                lambda: app.add_edit_from_selection(
+                    zmid, "bond", atoms=[zn, donor], sigma=float("nan")),
+                lambda: app.add_edit_from_selection(
+                    zmid, "bond", atoms=[zn, donor], sigma=0.0),
+                lambda: app.add_edit_from_selection(
+                    zmid, "bond", atoms=[zn, donor + 0.5]),
+                lambda: app.add_edit_from_selection(
+                    zmid, "bond", atoms=[zn, True])):
+            try:
+                call()
+            except (ValueError, IndexError):
+                pass
+            else:
+                raise AssertionError("a malformed restraint edit was accepted")
+        assert len(app.model_edits(zmid)) == 1
         try:
             app.add_edit_from_selection(zmid, "bond", atoms=[zn, 99999])
             raise AssertionError("should have raised")
         except IndexError as exc:
             assert "99999" in str(exc), str(exc)
+        for bad_index in (0.9, False):
+            try:
+                app.remove_edit(zmid, bad_index)
+                raise AssertionError("should have raised")
+            except ValueError:
+                pass
         try:
             app.remove_edit(zmid, 99)
             raise AssertionError("should have raised")
@@ -169,6 +191,60 @@ def exercise_measure_and_edit_take_explicit_atoms():
         assert len(app.model_edits(zmid)) == 1
         app.remove_edit(zmid, 0)
         assert len(app.model_edits(zmid)) == 0
+    finally:
+        app.stop()
+
+
+def exercise_picks_and_measurements_validate_indices_and_modes():
+    """A picked atom's index is positional identity. Truncating a float or turning
+    True into atom 1 selects a different atom with no complaint."""
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(sample_structure_path())
+        app.load_file(data_path("zn_site.pdb"))
+        mid, other = app._models[0]["id"], app._models[1]["id"]
+        app.set_active_model(mid)
+
+        app.select_by_expression("chain A and resseq 2", focus=False, clip=False)
+        selected = dict(app._scene_selection)
+        calls = [
+            lambda: app.select_picked_atom(
+                mid, 0.9, focus=False, clip=False, context=False),
+            lambda: app.select_picked_atom(
+                mid, True, focus=False, clip=False, context=False),
+            lambda: app.select_picked_atom(
+                mid, 0, focus=False, clip=False, context=False,
+                granularity="chain"),
+            lambda: app.toggle_picked_residue(
+                mid, 0.9, clip=False, context=False),
+            lambda: app.toggle_picked_residue(
+                mid, 0, clip=False, context=False, granularity="chain"),
+            lambda: app.measure_selection("nonsense", atoms=[0, 1]),
+            lambda: app.measure_selection("distance", atoms=[0, 1.9]),
+            lambda: app.measure_selection("distance", atoms=[0, True]),
+            lambda: app.highlight_atoms_in(mid, [0.9]),
+            lambda: app.focus_atoms_in(mid, [999999]),
+            lambda: app.select_picked_atom(
+                other, 0.9, focus=False, clip=False, context=False),
+            lambda: app.toggle_picked_residue(
+                other, True, clip=False, context=False),
+        ]
+        for call in calls:
+            try:
+                call()
+            except (ValueError, IndexError):
+                pass
+            else:
+                raise AssertionError("a malformed pick or measurement was accepted")
+        assert app._scene_selection == selected
+        assert app._active_model_id == mid
+        assert app.select_picked_atom(
+            other, 999999, focus=False, clip=False, context=False) is None
+        assert app._active_model_id == mid
     finally:
         app.stop()
 
@@ -544,6 +620,43 @@ def exercise_type_hiding_rejects_labels_the_model_lacks():
         app.stop()
 
 
+def exercise_model_appearance_controls_validate_before_mutating():
+    """A bad representation/default is persisted state, not just a failed draw.
+    Validate first so the existing appearance survives the refused change."""
+    from pxviewer.appcore import AppCore
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(data_path("1ubq.pdb")))
+        mid = app._models[0]["id"]
+        entry = app._model_entry(mid)
+
+        app.set_model_representation(mid, "ribbon")   # alias normalizes to cartoon
+        assert entry["rep"] == "cartoon"
+        before = (entry["rep"], list(entry["reps"]), entry["color"],
+                  list(app._default_model_reps), set(app._default_shown_types))
+        calls = [
+            lambda: app.set_model_representation(mid, "nonsense"),
+            lambda: app.set_model_color(mid, object()),
+            lambda: app.set_model_color(mid, ""),
+            lambda: app.set_default_model_representation("nonsense", True),
+            lambda: app.set_default_model_show("nonsense", False),
+        ]
+        for call in calls:
+            try:
+                call()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("a malformed appearance control was accepted")
+        after = (entry["rep"], list(entry["reps"]), entry["color"],
+                 list(app._default_model_reps), set(app._default_shown_types))
+        assert after == before
+    finally:
+        app.stop()
+
+
 def exercise_unknown_object_ids_fail_loudly():
     """``set_volume_iso('volume-99')`` used to return None on nothing — the
     figfuzz error probe found the silent no-op. Registry lookups now raise on
@@ -627,6 +740,140 @@ def exercise_point_sphere_freezes_the_standing_sphere():
                     pass
         assert app.model_sphere_state(mid)["radius"] == 6.0
         assert app.view_radius is None
+    finally:
+        app.stop()
+
+
+def exercise_model_clip_controls_validate_before_mutating_state():
+    """Clip state is replayed to every later viewport. An invalid AppCore control
+    must fail before the object records a clip the page could never draw."""
+    import numpy as np
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+    from pxviewer.volume_io import VolumeData
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(sample_structure_path())
+        app._add_volume(VolumeData.from_numpy(
+            np.zeros((8, 8, 8), dtype=np.float32), name="clip"), "clip")
+        mid, vid = app._models[0]["id"], app._volumes[0]["id"]
+
+        app.set_model_clip(mid, 0.2, 0.8)
+        app.set_model_sphere(mid, "point", 6.0)
+        app.set_volume_clip(vid, 0.25, 0.75)
+        app.set_volume_sphere(vid, "view", 12.0)
+        before = (app._model_entry(mid).get("clip"), app.model_sphere_state(mid),
+                  app._volume_entry(vid).get("clip"), app.volume_sphere_state(vid))
+
+        calls = [
+            lambda: app.set_model_clip(mid, float("nan"), 0.8),
+            lambda: app.set_model_clip(mid, 0.9, 0.1),
+            lambda: app.set_model_sphere(mid, "nonsense", 6.0),
+            lambda: app.set_model_sphere(mid, "point", float("nan")),
+            lambda: app.set_volume_clip(vid, float("nan"), 0.8),
+            lambda: app.set_volume_clip(vid, 0.9, 0.1),
+            lambda: app.set_volume_sphere(vid, "nonsense", 5.0),
+            lambda: app.set_volume_sphere(vid, "point", 5.0,
+                                          center=[0.0, 0.0, float("nan")]),
+            lambda: app.set_volume_sphere(vid, "view", 5.0,
+                                          center=[0.0, 0.0, 0.0]),
+        ]
+        for call in calls:
+            try:
+                call()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("a malformed clip control was accepted")
+        after = (app._model_entry(mid).get("clip"), app.model_sphere_state(mid),
+                 app._volume_entry(vid).get("clip"), app.volume_sphere_state(vid))
+        assert after == before
+    finally:
+        app.stop()
+
+
+def exercise_drag_controls_validate_before_mutating_state():
+    """Drag controls are persisted settings and feed the next minimizer build.
+    Clamping a malformed value silently would leave the app reporting a control
+    the user never asked for (figfuzz q05)."""
+    from pxviewer.appcore import AppCore
+
+    app = AppCore(port=0)
+    original = (app._tug_strength, app._tug_settle_seconds,
+                dict(app._tug_scope))
+    try:
+        app.set_tug_strength(2.0)
+        app.set_tug_settle_seconds(0.5)
+        app.set_tug_scope(mode="residues", radius=6.0, flank=2)
+        before = (app._tug_strength, app._tug_settle_seconds,
+                  dict(app._tug_scope))
+
+        calls = [
+            lambda: app.set_tug_strength(float("nan")),
+            lambda: app.set_tug_strength(float("inf")),
+            lambda: app.set_tug_strength(0.0),
+            lambda: app.set_tug_settle_seconds(float("nan")),
+            lambda: app.set_tug_settle_seconds(float("inf")),
+            lambda: app.set_tug_settle_seconds(-0.1),
+            lambda: app.set_tug_scope(mode="nonsense"),
+            lambda: app.set_tug_scope(radius=float("nan")),
+            lambda: app.set_tug_scope(radius=0.0),
+            lambda: app.set_tug_scope(radius=-1.0),
+            lambda: app.set_tug_scope(flank=-1),
+            lambda: app.set_tug_scope(flank=1.9),
+            lambda: app.set_tug_scope(flank=True),
+            lambda: app.set_tug_scope(mode="sphere", radius=0.0),
+            lambda: app.set_tug_scope(mode="sphere", flank=-1),
+        ]
+        for call in calls:
+            try:
+                call()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("a malformed drag control was accepted")
+        after = (app._tug_strength, app._tug_settle_seconds,
+                 dict(app._tug_scope))
+        assert after == before
+    finally:
+        app._tug_scope.update(original[2])
+        if original[0] > 0:
+            app.set_tug_strength(original[0])
+        if original[1] >= 0:
+            app.set_tug_settle_seconds(original[1])
+        app.stop()
+
+
+def exercise_validation_controls_reject_unknown_channels():
+    """Validation control names are capability names, not filters: an unknown
+    validator, marker, or probe channel must fail before a job starts or state
+    changes (figfuzz q06)."""
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(sample_structure_path())
+        jobs_before = app.job_state()
+        for call in (
+            lambda: app.run_validation(keys="ramachandran"),
+            lambda: app.run_validation(keys=["nonsense"]),
+            lambda: app.run_validation(keys=[42]),
+            lambda: app.set_validation_markers("nonsense", True),
+            lambda: app.set_probe_channel(99, True),
+            lambda: app.set_probe_channel(True, False),
+        ):
+            try:
+                call()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("an unknown validation control was accepted")
+        assert app.job_state() == jobs_before
     finally:
         app.stop()
 
