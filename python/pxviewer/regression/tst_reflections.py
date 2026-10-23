@@ -15,7 +15,7 @@ import contextlib
 import os
 import sys
 
-from libtbx.test_utils import approx_equal
+from libtbx.test_utils import approx_equal, raises
 
 from pxviewer.regression.tst_utils import (data_path, _exercise_selected,
     have, skip, tmp_dir)
@@ -173,6 +173,133 @@ def exercise_phased_maps_take_a_live_model_and_scale_it():
         grid = mm.map_data().as_numpy_array()
         assert approx_equal(grid.std(), 1.0, eps=1e-6), name    # sigma-scaled, like the rest
         assert mm.is_compatible_model(model), name             # and in the model's frame
+
+
+def exercise_reflection_factories_and_labels_validate_first():
+    """Malformed reflection containers and paths fail at the boundary rather
+    than as raw list, attribute or filesystem errors."""
+    from pxviewer.reflections import (ReflectionData, is_difference_map,
+                                      root_label)
+
+    array = object()
+    with tmp_dir() as work:
+        directory = os.path.join(work, "dir")
+        os.mkdir(directory)
+        path = os.path.join(work, "data.mtz")
+        open(path, "w").close()
+        for call in (
+            lambda: ReflectionData(None, ["A"]),
+            lambda: ReflectionData(3, ["A"]),
+            lambda: ReflectionData("ABC", ["A"]),
+            lambda: ReflectionData({"a": array}, ["A"]),
+            lambda: ReflectionData([array], None),
+            lambda: ReflectionData([array], "A"),
+            lambda: ReflectionData([array], [None]),
+            lambda: ReflectionData([array], [""]),
+            lambda: ReflectionData([array], ["A", "B"]),
+            lambda: ReflectionData([array], ["A"], "B"),
+            lambda: ReflectionData([array], ["A"], map_coefficient_labels=3),
+            lambda: ReflectionData([array], ["A"], name=None),
+            lambda: ReflectionData([array], ["A"], name=3),
+            lambda: ReflectionData([array], ["A"], name=""),
+            lambda: ReflectionData([array], ["A"], path=3),
+            lambda: ReflectionData([array], ["A"], path="missing.mtz"),
+            lambda: ReflectionData([array], ["A"], path=directory),
+            lambda: ReflectionData([array], ["A"], path="has\0nul"),
+            lambda: ReflectionData.from_file(None),
+            lambda: ReflectionData.from_file(3),
+            lambda: ReflectionData.from_file("missing.mtz"),
+            lambda: ReflectionData.from_file(directory),
+            lambda: ReflectionData.from_file(path, data_manager=3),
+        ):
+            with raises(ValueError):
+                call()
+
+    data = ReflectionData([array], ["A"], ["A"], name="set", path=MODEL)
+    assert data.has_map_coefficients
+    for value in (None, 3, True, [], {}, b"FOFCWT", ",PHI"):
+        with raises(ValueError):
+            root_label(value)
+        with raises(ValueError):
+            is_difference_map(value)
+
+
+def exercise_map_calls_validate_before_the_expensive_work():
+    """A live model, a real file and known map types are all prerequisites;
+    a malformed value must fail before DataManager or FFT work starts."""
+    from pxviewer.cctbx_io import read_model
+    from pxviewer.reflections import (LiveDifferenceMap, ReflectionData,
+                                      map_from_coefficients, phased_maps)
+
+    model = read_model(MODEL)
+    with mtz(coefficients=True) as coefficients_path:
+        data = ReflectionData.from_file(coefficients_path)
+        coefficients = data.map_coefficient_arrays()[0]
+        for call in (
+            lambda: map_from_coefficients(None),
+            lambda: map_from_coefficients(3),
+            lambda: map_from_coefficients(coefficients, resolution_factor=None),
+            lambda: map_from_coefficients(coefficients, resolution_factor=True),
+            lambda: map_from_coefficients(coefficients, resolution_factor="1/3"),
+            lambda: map_from_coefficients(coefficients, resolution_factor=float("nan")),
+            lambda: map_from_coefficients(coefficients, resolution_factor=0),
+        ):
+            with raises(ValueError):
+                call()
+
+    with mtz(coefficients=False) as path:
+        for call in (
+            lambda: phased_maps(None, path),
+            lambda: phased_maps(3, path),
+            lambda: phased_maps("model", path),
+            lambda: phased_maps(model, None),
+            lambda: phased_maps(model, 3),
+            lambda: phased_maps(model, "missing.mtz"),
+            lambda: phased_maps(model, path, map_types=None),
+            lambda: phased_maps(model, path, map_types="mFo-DFc"),
+            lambda: phased_maps(model, path, map_types=[]),
+            lambda: phased_maps(model, path, map_types=[None]),
+            lambda: phased_maps(model, path, map_types=["nonsense"]),
+            lambda: phased_maps(model, path, resolution_factor=None),
+            lambda: phased_maps(model, path, resolution_factor=True),
+            lambda: phased_maps(model, path, resolution_factor="1/3"),
+            lambda: phased_maps(model, path, resolution_factor=float("nan")),
+            lambda: phased_maps(model, path, resolution_factor=0),
+            lambda: phased_maps(model, path, scattering_table=None),
+            lambda: phased_maps(model, path, scattering_table=3),
+            lambda: phased_maps(model, path, scattering_table=""),
+            lambda: phased_maps(model, path, scattering_table="not a table"),
+            lambda: phased_maps(model, path, data_manager=3),
+        ):
+            with raises(ValueError):
+                call()
+
+        live = LiveDifferenceMap(model, path)
+        sites = model.get_sites_cart()
+        for call in (
+            lambda: live.recompute(model=model, sites_cart=sites),
+            lambda: live.recompute(model=3),
+            lambda: live.recompute(xray_structure=3),
+            lambda: live.recompute(sites_cart=3),
+            lambda: live.recompute(sites_cart="sites"),
+            lambda: live.recompute(sites_cart=np.zeros((2, 4))),
+            lambda: live.recompute(sites_cart=np.array([[True] * 3])),
+            lambda: live.recompute(sites_cart=np.array([[0.0] * 3, [float("nan")] * 3])),
+            lambda: live.recompute(map_type="nonsense"),
+            lambda: live.recompute_local(None),
+            lambda: live.recompute_local("center"),
+            lambda: live.recompute_local(np.zeros(6)),
+            lambda: live.recompute_local(np.zeros(3), radius=None),
+            lambda: live.recompute_local(np.zeros(3), radius=True),
+            lambda: live.recompute_local(np.zeros(3), radius=float("nan")),
+            lambda: live.recompute_local(np.zeros(3), radius=-1),
+            lambda: live.recompute_local(np.zeros(3), sites_cart=sites,
+                                         xray_structure=model.get_xray_structure()),
+        ):
+            with raises(ValueError):
+                call()
+        assert live.recompute(sites_cart=sites).map_data().all()
+        assert live.recompute_local(tuple(sites[0]), radius=3.0).map_data().all()
 
 
 def run():

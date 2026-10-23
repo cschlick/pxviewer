@@ -15,8 +15,10 @@ names ourselves.
 
 from __future__ import annotations
 
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, List, Optional, Sequence
+
+from .cctbx_io import (_normalized_input_path, _require_interface)
 
 __all__ = [
     "DEFAULT_RESOLUTION_FACTOR",
@@ -60,12 +62,50 @@ _DIFFERENCE_ROOTS = frozenset({
 })
 
 
+def _nonempty_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{label} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    import math
+
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return number
+
+
+def _sequence(value: Any, label: str) -> list:
+    if isinstance(value, (str, bytes, Mapping)):
+        raise ValueError(f"{label} must be a sequence, got {value!r}")
+    try:
+        return list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence, got {value!r}") from exc
+
+
+def _model(value: Any) -> Any:
+    return _require_interface(
+        value, ("get_hierarchy", "get_xray_structure", "set_restraint_objects"),
+        "model")
+
+
 def root_label(label: str) -> str:
     """The amplitude column's root, e.g. '2FOFCWT,PHI2FOFCWT' -> '2FOFCWT'.
 
     What a crystallographer calls the map, and short enough for the object list.
     """
-    return label.split(",")[0].strip()
+    root = _nonempty_text(label, "map coefficient label").split(",")[0].strip()
+    if not root:
+        raise ValueError(f"map coefficient label has no root label, got {label!r}")
+    return root
 
 
 def _root_label(label: str) -> str:
@@ -91,6 +131,12 @@ def map_from_coefficients(
     """
     from iotbx.map_manager import map_manager
 
+    _require_interface(
+        coefficients, ("fft_map", "crystal_symmetry"), "map coefficients")
+    resolution_factor = _finite_number(
+        resolution_factor, "map resolution factor")
+    if resolution_factor <= 0:
+        raise ValueError("map resolution factor must be positive")
     fft = coefficients.fft_map(resolution_factor=resolution_factor)
     fft.apply_sigma_scaling()
     return map_manager(
@@ -138,7 +184,27 @@ def phased_maps(
     """
     from .cctbx_io import data_manager as _dm
 
-    dm = _dm(data_manager)
+    model = _model(model)
+    reflection_file = _normalized_input_path(
+        reflection_file, "reflections path")
+    map_types = _sequence(map_types, "map types")
+    if not map_types or any(
+            not isinstance(kind, str) or kind not in PHASED_MAP_TYPES
+            for kind in map_types):
+        raise ValueError(
+            "map types must be non-empty strings from "
+            + ", ".join(PHASED_MAP_TYPES))
+    resolution_factor = _finite_number(
+        resolution_factor, "map resolution factor")
+    if resolution_factor <= 0:
+        raise ValueError("map resolution factor must be positive")
+    scattering_table = _nonempty_text(scattering_table, "scattering table")
+    if any(c.isspace() for c in scattering_table):
+        raise ValueError("scattering table must be one token")
+    dm = _require_interface(
+        _dm(data_manager),
+        ("add_model", "process_miller_array_file", "get_fmodel"),
+        "data manager")
     dm.add_model("model", model)
     dm.process_miller_array_file(str(reflection_file))
 
@@ -186,7 +252,20 @@ class LiveDifferenceMap:
     ) -> None:
         from .cctbx_io import data_manager as _dm
 
-        dm = _dm(data_manager)
+        model = _model(model)
+        reflection_file = _normalized_input_path(
+            reflection_file, "reflections path")
+        resolution_factor = _finite_number(
+            resolution_factor, "map resolution factor")
+        if resolution_factor <= 0:
+            raise ValueError("map resolution factor must be positive")
+        scattering_table = _nonempty_text(scattering_table, "scattering table")
+        if any(c.isspace() for c in scattering_table):
+            raise ValueError("scattering table must be one token")
+        dm = _require_interface(
+            _dm(data_manager),
+            ("add_model", "process_miller_array_file", "get_fmodel"),
+            "data manager")
         dm.add_model("model", model)
         dm.process_miller_array_file(str(reflection_file))
         self._fmodel = dm.get_fmodel(scattering_table=scattering_table)
@@ -207,6 +286,20 @@ class LiveDifferenceMap:
         ``sites_cart`` array (flex ``vec3_double`` or an ``(N, 3)`` / flat numpy array).
         Only f_calc is recomputed; the frozen scales and mask are reused.
         """
+        supplied = sum(source is not None
+                       for source in (model, sites_cart, xray_structure))
+        if supplied > 1:
+            raise ValueError("give one conformation source, not several")
+        if map_type not in PHASED_MAP_TYPES:
+            raise ValueError(f"map type must be one of {', '.join(PHASED_MAP_TYPES)}")
+        if model is not None:
+            _require_interface(model, ("get_xray_structure",), "model")
+        if xray_structure is not None:
+            _require_interface(
+                xray_structure,
+                ("deep_copy_scatterers", "set_sites_cart", "sites_cart"),
+                "xray structure")
+
         xrs = xray_structure
         if xrs is None and model is not None:
             xrs = model.get_xray_structure()
@@ -246,8 +339,15 @@ class LiveDifferenceMap:
         from iotbx.map_manager import map_manager
         from scitbx.array_family import flex
 
+        center = _as_vec3(center).as_numpy_array()
+        if center.shape != (1, 3):
+            raise ValueError("local map center must be one (x, y, z) coordinate")
+        radius = _finite_number(radius, "local map radius")
+        if radius <= 0:
+            raise ValueError("local map radius must be positive")
         full = self.recompute(
             model=model, sites_cart=sites_cart, xray_structure=xray_structure, map_type=map_type)
+        center = center[0]
         unit_cell = full.crystal_symmetry().unit_cell()
         n_grid = full.unit_cell_grid
         edges = unit_cell.parameters()[:3]
@@ -303,13 +403,33 @@ class LiveDifferenceMap:
 
 def _as_vec3(sites: Any) -> Any:
     """Coerce ``(N,3)`` / flat numpy coordinates (or a flex array) to flex ``vec3_double``."""
+    import numpy as np
     from scitbx.array_family import flex
 
     if isinstance(sites, flex.vec3_double):
+        arr = sites.as_numpy_array()
+        if arr.ndim != 2 or arr.shape[1] != 3 or not np.isfinite(arr).all():
+            raise ValueError("sites must be a finite (N, 3) coordinate array")
         return sites
-    import numpy as np
 
-    arr = np.ascontiguousarray(np.asarray(sites, dtype="float64")).reshape(-1, 3)
+    if isinstance(sites, (str, bytes)):
+        raise ValueError("sites must be a finite (N, 3) coordinate array")
+    try:
+        raw = np.asarray(sites)
+        object_view = np.asarray(sites, dtype=object)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sites must be a finite (N, 3) coordinate array") from exc
+    if raw.dtype == bool or raw.dtype.kind not in "iuf" or any(
+            isinstance(v, (bool, np.bool_)) for v in object_view.flat):
+        raise ValueError("sites must be a finite (N, 3) coordinate array")
+    if raw.ndim == 1:
+        if raw.size % 3:
+            raise ValueError("flat sites must have a multiple of three values")
+    elif raw.ndim != 2 or raw.shape[1] != 3:
+        raise ValueError("sites must be a finite (N, 3) coordinate array")
+    arr = np.ascontiguousarray(raw, dtype="float64").reshape(-1, 3)
+    if not np.isfinite(arr).all():
+        raise ValueError("sites must contain finite coordinates")
     return flex.vec3_double(arr)
 
 
@@ -325,28 +445,46 @@ class ReflectionData:
         name: str = "reflections",
         path: Optional[Any] = None,
     ):
-        self.arrays: List[Any] = list(arrays)
-        self.labels: List[str] = list(labels)
+        self.arrays: List[Any] = _sequence(arrays, "miller arrays")
+        self.labels: List[str] = [
+            _nonempty_text(label, "reflection label") for label in
+            _sequence(labels, "reflection labels")]
         # Empty unless the file already carries map coefficients (see the module note).
-        self.map_coefficient_labels: List[str] = list(map_coefficient_labels)
-        self.name = name
-        self.path = str(path) if path is not None else None
+        self.map_coefficient_labels: List[str] = [
+            _nonempty_text(label, "map coefficient label") for label in
+            _sequence(map_coefficient_labels, "map coefficient labels")]
+        if len(self.arrays) != len(self.labels):
+            raise ValueError("reflection arrays and labels must have the same length")
+        unknown = set(self.map_coefficient_labels) - set(self.labels)
+        if unknown:
+            raise ValueError(
+                "map coefficient labels must name loaded arrays: "
+                + ", ".join(sorted(unknown)))
+        self.name = _nonempty_text(name, "reflections name")
+        self.path = (str(_normalized_input_path(path, "reflections path"))
+                     if path is not None else None)
 
     @classmethod
     def from_file(cls, path: Any, *, data_manager: Any = None) -> "ReflectionData":
         """Read a reflection file (MTZ, or mmCIF structure factors) through cctbx."""
         from .cctbx_io import data_manager as _dm
 
-        dm = _dm(data_manager)
-        name = str(path)
+        source = _normalized_input_path(path, "reflections path")
+        dm = _require_interface(
+            _dm(data_manager),
+            ("process_miller_array_file", "get_miller_arrays",
+             "get_miller_array_labels", "has_map_coefficients",
+             "get_map_coefficients_labels"),
+            "data manager")
+        name = str(source)
         dm.process_miller_array_file(name)
         coefficients = dm.get_map_coefficients_labels(name) if dm.has_map_coefficients() else []
         return cls(
             dm.get_miller_arrays(filename=name),
             dm.get_miller_array_labels(name),
             coefficients,
-            name=Path(name).name,
-            path=name,
+            name=source.name,
+            path=source,
         )
 
     # -- what the file is ------------------------------------------------

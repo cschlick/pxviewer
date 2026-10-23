@@ -5,6 +5,8 @@ from __future__ import absolute_import, division, print_function
 import os
 import sys
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import (_exercise_selected, have, skip,
     tmp_dir)
 
@@ -13,8 +15,11 @@ if not have("numpy", "iotbx.data_manager", "iotbx.map_model_manager"):
 
 import numpy as np                                   # noqa: E402
 
-from pxviewer.volume_io import (VolumeData, map_model_manager_from_files,   # noqa: E402
-                                masked_map_copy, split_map_model_manager)
+from pxviewer.volume_io import (VolumeData, encode_localres,               # noqa: E402
+                                encode_map_box,
+                                map_model_manager_from_files,
+                                masked_map_copy, sample_at_sites,
+                                split_map_model_manager)
 
 _cache = []
 
@@ -199,6 +204,193 @@ def exercise_encode_localres_carries_an_optional_palette():
     assert struct.unpack_from("<fffI", branded)[3] == 2
     assert list(struct.unpack_from("<2I", branded, 16)) == ramp
     assert branded[16 + 8:] == plain[16:]      # same grids after either header
+
+
+def exercise_constructors_and_transforms_validate_before_cctbx():
+    """Lower-level factories are API boundaries too: malformed grids, paths,
+    factors and labels fail before cctbx builds state or writes a file."""
+    mm = synthetic_mmm().map_manager()
+    with raises(ValueError):
+        VolumeData(None)
+    for call in (
+        lambda: VolumeData.from_map_manager(None),
+        lambda: VolumeData.from_map_manager(3),
+        lambda: VolumeData.from_map_manager(mm, name=""),
+        lambda: VolumeData.from_map_manager(mm, map_id=True),
+        lambda: VolumeData.from_map_file(None),
+        lambda: VolumeData.from_map_file(3),
+        lambda: VolumeData.from_map_file("missing.map"),
+        lambda: VolumeData.from_map_file(os.getcwd()),
+        lambda: VolumeData.from_map_file(mm, data_manager=3),
+    ):
+        with raises(ValueError):
+            call()
+
+    good = np.ones((4, 5, 6), dtype=np.float32)
+    for array in (None, 3, True, "", np.zeros((4, 5)), np.zeros((2, 2, 2, 2)),
+                  np.zeros((0, 2, 2)), np.ones((2, 2, 2), dtype=bool),
+                  np.array([["x"] * 2] * 3).reshape(3, 2, 1),
+                  np.array([[[float("nan")]]])):
+        with raises(ValueError):
+            VolumeData.from_numpy(array)
+    for spacing in (None, True, "", [1], [1, 1, 1, 1], [1, "2", 1],
+                    [1, float("nan"), 1], [1, 0, 1], -1):
+        with raises(ValueError):
+            VolumeData.from_numpy(good, spacing=spacing)
+    for origin in (None, 3, "", [0, 0], [0, 0, 0, 0], [0, "0", 0],
+                   [0, True, 0], [0, float("nan"), 0], [0, 0.5, 0]):
+        with raises(ValueError):
+            VolumeData.from_numpy(good, origin=origin)
+
+    vol = VolumeData.from_numpy(good, name="grid")
+    for call in (
+        lambda: vol.decimated(None), lambda: vol.decimated(True),
+        lambda: vol.decimated(0), lambda: vol.decimated(1.5),
+        lambda: vol.trimmed(None), lambda: vol.trimmed(True),
+        lambda: vol.trimmed(-1), lambda: vol.trimmed(1.5),
+    ):
+        with raises(ValueError):
+            call()
+
+    with tmp_dir() as work:
+        map_path = os.path.join(work, "input.mrc")
+        vol.write_map(map_path)
+        with raises(ValueError):
+            VolumeData.from_map_file(map_path, data_manager=3)
+        os.remove(map_path)
+        missing_parent = os.path.join(work, "missing", "map.mrc")
+        directory = os.path.join(work, "dir")
+        os.mkdir(directory)
+        for path in (None, 3, True, "", missing_parent, directory,
+                     os.path.join(work, "has\0nul.mrc")):
+            with raises(ValueError):
+                vol.write_map(path)
+        for call in (lambda: vol.write_map(os.path.join(work, "x.mrc"),
+                                           working_frame="yes"),
+                     lambda: vol.write_map(os.path.join(work, "x.mrc"),
+                                           working_frame=1)):
+            with raises(ValueError):
+                call()
+        assert not os.path.exists(os.path.join(work, "x.mrc"))
+        assert not os.path.exists(missing_parent)
+
+
+def exercise_group_and_sampling_boundaries_are_transactional():
+    """A malformed group call cannot turn paths into character sequences, a
+    truthy flag into a bool, or a wrong-shaped site list into a reshape."""
+    from iotbx.map_model_manager import map_model_manager
+
+    mmm = synthetic_mmm()
+    mm = mmm.map_manager()
+    model = mmm.model()
+    for call in (
+        lambda: split_map_model_manager(None),
+        lambda: split_map_model_manager(3),
+        lambda: split_map_model_manager(mmm, name=""),
+        lambda: masked_map_copy(None, "map_manager", 3.0),
+        lambda: masked_map_copy(3, "map_manager", 3.0),
+        lambda: masked_map_copy(mmm, None, 3.0),
+        lambda: masked_map_copy(mmm, "", 3.0),
+        lambda: masked_map_copy(mmm, "missing", 3.0),
+        lambda: masked_map_copy(mmm, "map_manager", None),
+        lambda: masked_map_copy(mmm, "map_manager", True),
+        lambda: masked_map_copy(mmm, "map_manager", float("nan")),
+        lambda: masked_map_copy(mmm, "map_manager", -1),
+        lambda: masked_map_copy(mmm, "map_manager", 3.0, model=3),
+        lambda: masked_map_copy(map_model_manager(map_manager=mm.deep_copy()),
+                                "map_manager", 3.0),
+    ):
+        with raises(ValueError):
+            call()
+
+    for call in (
+        lambda: map_model_manager_from_files(model_file=3),
+        lambda: map_model_manager_from_files(model_file=True),
+        lambda: map_model_manager_from_files(model_file="missing.pdb"),
+        lambda: map_model_manager_from_files(map_files=None),
+        lambda: map_model_manager_from_files(map_files=3),
+        lambda: map_model_manager_from_files(map_files="map.mrc"),
+        lambda: map_model_manager_from_files(map_files=[None]),
+        lambda: map_model_manager_from_files(map_files=[3]),
+        lambda: map_model_manager_from_files(map_files=["missing.map"]),
+        lambda: map_model_manager_from_files(ignore_symmetry_conflicts="yes"),
+        lambda: map_model_manager_from_files(data_manager=3),
+    ):
+        with raises(ValueError):
+            call()
+
+    sites = np.array([[0.0, 0.0, 0.0]])
+    for manager in (None, 3, True, "map"):
+        with raises(ValueError):
+            sample_at_sites(manager, sites)
+    for bad_sites in (None, 3, True, "", np.zeros(3), np.zeros((1, 4)),
+                      np.zeros((1, 1, 3)), np.array([[True] * 3]),
+                      np.array([[object()] * 3]),
+                      np.array([[0.0, 0.0, float("nan")]]),
+                      np.array([[0.0, 0.0, float("inf")]])):
+        with raises(ValueError):
+            sample_at_sites(mm, bad_sites)
+    for bad_array in (np.zeros((2, 2)), np.zeros((1, 2, 3)),
+                      np.zeros(mm.map_data().all(), dtype=bool),
+                      np.zeros(mm.map_data().all(), dtype=object),
+                      np.zeros(mm.map_data().all()) + float("nan")):
+        with raises(ValueError):
+            sample_at_sites(mm, sites, array=bad_array)
+
+    values = sample_at_sites(mm, sites)
+    assert values.shape == (1,)
+    assert np.isfinite(values).all()
+
+
+def exercise_wire_encoders_validate_their_headers():
+    """A bad contour, domain or palette cannot become a wire payload: the
+    frontend trusts the header to describe real finite state."""
+    mm = synthetic_mmm().map_manager()
+    for call in (
+        lambda: encode_map_box(None), lambda: encode_map_box(3),
+        lambda: encode_map_box(mm, level=None),
+        lambda: encode_map_box(mm, level=True),
+        lambda: encode_map_box(mm, level="1.5"),
+        lambda: encode_map_box(mm, level=float("nan")),
+        lambda: encode_map_box(mm, level=-1),
+        lambda: encode_map_box(mm, is_difference="yes"),
+        lambda: encode_map_box(mm, is_difference=1),
+    ):
+        with raises(ValueError):
+            call()
+
+    for call in (
+        lambda: encode_localres(None, mm, iso_level=1.0, domain=(1, 2)),
+        lambda: encode_localres(mm, None, iso_level=1.0, domain=(1, 2)),
+        lambda: encode_localres(mm, mm, iso_level=None, domain=(1, 2)),
+        lambda: encode_localres(mm, mm, iso_level=True, domain=(1, 2)),
+        lambda: encode_localres(mm, mm, iso_level=float("nan"), domain=(1, 2)),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=None),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain="12"),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1,)),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, True)),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, float("inf"))),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(2, 1)),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),
+                                palette="ff0000"),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),
+                                palette=[True]),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),
+                                palette=[1.5]),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),
+                                palette=[-1]),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),
+                                palette=[0x1000000]),
+    ):
+        with raises(ValueError):
+            call()
+
+    smaller = VolumeData.from_numpy(np.ones((4, 4, 4), dtype=np.float32)).map_manager
+    with raises(ValueError):
+        encode_localres(mm, smaller, iso_level=1.0, domain=(1, 2))
+    assert encode_map_box(mm)
+    assert encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),
+                           palette=[0xFF0000])
 
 
 def run():

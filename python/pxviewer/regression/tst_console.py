@@ -7,6 +7,8 @@ import sys
 
 os.environ.setdefault("QT_API", "pyside6")
 
+from libtbx.test_utils import raises
+
 from pxviewer.regression.tst_utils import (_exercise_selected, have,
     qt_application, skip)
 
@@ -39,6 +41,13 @@ def exercise_the_embedded_console_shares_live_objects():
         console.push({"session": "rebound"})    # rebinding takes effect
         r = kernel.execute("session", timeout=15)
         assert r["result"] == "'rebound'"
+        for call in (
+            lambda: kernel.push(None), lambda: kernel.push(3),
+            lambda: kernel.push("session"), lambda: kernel.push({None: 1}),
+            lambda: kernel.push({"": 1}),
+        ):
+            with raises(ValueError):
+                call()
     finally:
         console.shutdown()
         kernel.shutdown()
@@ -191,6 +200,24 @@ def exercise_dir_of_the_proxy_is_the_wrapped_surface():
     # The proxy's own machinery is hidden — the listing is the wrapped object.
     assert "_px_invoke" not in names
     assert len(names) > 10
+
+
+def exercise_kernel_and_proxy_arguments_validate_before_starting():
+    """A namespace is a mapping of names, not a truthy bag; a bad one fails
+    before an IPython kernel or Qt client is constructed."""
+    from pxviewer.console import AppKernel, EmbeddedConsole, GuiThreadProxy
+
+    for call in (
+        lambda: AppKernel(3), lambda: AppKernel(True),
+        lambda: AppKernel("session"), lambda: AppKernel([("session", 1)]),
+        lambda: AppKernel({None: 1}), lambda: AppKernel({"": 1}),
+        lambda: AppKernel({"has\0nul": 1}),
+        lambda: GuiThreadProxy(None, lambda fn: fn()),
+        lambda: GuiThreadProxy(object(), None),
+        lambda: EmbeddedConsole(None), lambda: EmbeddedConsole(3),
+    ):
+        with raises(ValueError):
+            call()
 
 
 def exercise_bare_help_is_the_guide_and_help_of_a_thing_is_pythons():

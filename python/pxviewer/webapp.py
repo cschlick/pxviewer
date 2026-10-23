@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 import http.server
 import json
+import operator
 import os
 import posixpath
 import socketserver
@@ -166,6 +167,21 @@ class _WebappServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+def _validated_endpoint(host: str, port: int) -> tuple:
+    if (not isinstance(host, str) or not host.strip() or "\0" in host
+            or any(c.isspace() for c in host)):
+        raise ValueError(f"host must be a non-empty host name or address, got {host!r}")
+    if isinstance(port, bool):
+        raise ValueError(f"port must be an integer in [0, 65535], got {port!r}")
+    try:
+        port = operator.index(port)
+    except TypeError as exc:
+        raise ValueError(f"port must be an integer in [0, 65535], got {port!r}") from exc
+    if not 0 <= port <= 65535:
+        raise ValueError(f"port must be in [0, 65535], got {port!r}")
+    return host, int(port)
+
+
 class Webapp:
     """Run the pxviewer webapp.
 
@@ -174,8 +190,7 @@ class Webapp:
     """
 
     def __init__(self, host: str = "127.0.0.1", port: int = 0):
-        self.host = host
-        self.port = port
+        self.host, self.port = _validated_endpoint(host, port)
         self.volume_dir = Path(tempfile.mkdtemp(prefix="pxviewer-webapp-"))
         self._server: Optional[_WebappServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -220,6 +235,8 @@ def run_webapp(host: str = "127.0.0.1", port: int = 5173, open_browser: bool = T
     """Start the webapp and block until the user stops it."""
     import webbrowser
 
+    if not isinstance(open_browser, bool):
+        raise ValueError(f"open_browser must be a bool, got {open_browser!r}")
     app = Webapp(host=host, port=port)
     actual = app.start()
     url = f"http://{host}:{actual}/"

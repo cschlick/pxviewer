@@ -24,10 +24,96 @@ from typing import Any, List, Optional, Tuple
 
 import numpy as np
 
+from .cctbx_io import _require_interface
+
 __all__ = ["available", "ideal_atoms", "build_ligand_model",
            "build_ligand_from_smiles", "restraints_cif_text", "coarse_orient",
            "fit_into_density", "unknown_ligands", "restraints_from_residue",
            "apply_generated_restraints"]
+
+
+def _component_code(code: Any, *, required: bool = True,
+                    max_length: Optional[int] = None) -> str:
+    if code is None:
+        if required:
+            raise ValueError("ligand code must be a non-empty string")
+        return ""
+    if not isinstance(code, str):
+        raise ValueError(f"ligand code must be a string, got {code!r}")
+    normalized = code.strip().upper()
+    if required and not normalized:
+        raise ValueError("ligand code must be a non-empty string")
+    if "\0" in normalized or any(c.isspace() for c in normalized):
+        raise ValueError(f"ligand code must be one CIF-safe token, got {code!r}")
+    if max_length is not None and len(normalized) > max_length:
+        raise ValueError(
+            f"ligand code must be at most {max_length} characters, got {code!r}")
+    return normalized
+
+
+def _smiles_text(smiles: Any) -> str:
+    if not isinstance(smiles, str) or not smiles.strip():
+        raise ValueError("SMILES must be a non-empty string")
+    if "\0" in smiles or any(c.isspace() for c in smiles):
+        raise ValueError("SMILES must be one token")
+    return smiles
+
+
+def _center(value: Any) -> np.ndarray:
+    if isinstance(value, (str, bytes)):
+        raise ValueError("center must be a finite (x, y, z) coordinate")
+    center = np.asarray(value)
+    object_view = np.asarray(value, dtype=object)
+    if center.shape != (3,) or center.dtype == bool or center.dtype.kind not in "iuf" \
+            or any(isinstance(v, (bool, np.bool_)) for v in object_view.flat):
+        raise ValueError("center must be a finite (x, y, z) coordinate")
+    center = center.astype(float)
+    if not np.isfinite(center).all():
+        raise ValueError("center must contain finite coordinates")
+    return center
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not np.isfinite(number):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return number
+
+
+def _positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    try:
+        import operator
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}") from exc
+    if number <= 0:
+        raise ValueError(f"{label} must be positive, got {value!r}")
+    return int(number)
+
+
+def _strict_bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a bool, got {value!r}")
+    return value
+
+
+def _model(model: Any, label: str = "model") -> Any:
+    return _require_interface(
+        model,
+        ("get_hierarchy", "get_sites_cart", "set_sites_cart", "crystal_symmetry",
+         "get_xray_structure"),
+        label)
+
+
+def _map_data(map_data: Any) -> Any:
+    return _require_interface(map_data, ("all", "as_numpy_array"), "map data")
 
 
 def _monomer_root() -> Optional[str]:
@@ -36,22 +122,24 @@ def _monomer_root() -> Optional[str]:
     return monomer_library_root()
 
 
-def _cif_path(code: str) -> Optional[str]:
+def _cif_path(code: Any) -> Optional[str]:
     """geostd buckets a component by its lowercased first character: ``g/data_GOL.cif``."""
     root = _monomer_root()
-    code = (code or "").strip().upper()
+    if code is None or not isinstance(code, str):
+        raise ValueError(f"ligand code must be a string, got {code!r}")
+    code = _component_code(code, required=False)
     if not root or not code:
         return None
     path = os.path.join(root, code[0].lower(), f"data_{code}.cif")
     return path if os.path.isfile(path) else None
 
 
-def available(code: str) -> bool:
+def available(code: Any) -> bool:
     """Whether the monomer library has this component with ideal coordinates."""
     return _cif_path(code) is not None
 
 
-def ideal_atoms(code: str) -> Tuple[List[str], List[str], np.ndarray]:
+def ideal_atoms(code: Any) -> Tuple[List[str], List[str], np.ndarray]:
     """``(names, elements, xyz)`` ideal coordinates for a monomer, straight from geostd.
 
     ``xyz`` is an ``(N, 3)`` array. Raises ValueError if the component is not in the
@@ -84,8 +172,15 @@ def build_ligand_model(code: str, center, *, crystal_symmetry: Any = None,
     paired map's) so a later fit indexes the density correctly; without one a loose P1
     box around the ligand is used, which is fine for placing but not for fitting.
     """
+    code = _component_code(code)
+    center = _center(center)
+    if crystal_symmetry is not None:
+        _require_interface(
+            crystal_symmetry, ("unit_cell", "space_group"), "crystal symmetry")
+    if data_manager is not None:
+        _require_interface(
+            data_manager, ("process_model_str", "get_model"), "data manager")
     names, elements, xyz = ideal_atoms(code)
-    center = np.asarray(center, dtype=float).reshape(3)
     placed = xyz - xyz.mean(axis=0) + center  # centroid -> center
     # One residue whose name is the code, so cctbx finds its restraints in the same
     # library the coordinates came from — no restraint CIF needed.
@@ -118,9 +213,16 @@ def build_ligand_from_smiles(smiles: str, code: str, center, *,
 
     Raises ValueError if rdkit cannot parse or embed the SMILES.
     """
-    code = (code or "LIG").strip().upper()[:3] or "LIG"
+    smiles = _smiles_text(smiles)
+    code = "LIG" if code is None else _component_code(code, max_length=3)
+    center = _center(center)
+    if crystal_symmetry is not None:
+        _require_interface(
+            crystal_symmetry, ("unit_cell", "space_group"), "crystal symmetry")
+    if data_manager is not None:
+        _require_interface(
+            data_manager, ("process_model_str", "get_model"), "data manager")
     names, elements, xyz, cif_object, cif_text = _smiles_restraints(smiles, code)
-    center = np.asarray(center, dtype=float).reshape(3)
     placed = xyz - xyz.mean(axis=0) + center  # centroid -> center
     model = _assemble_model(placed, names, elements, code,
                             crystal_symmetry=crystal_symmetry, data_manager=data_manager,
@@ -184,8 +286,8 @@ def _smiles_restraints(smiles: str, code: str
     from mmtbx.ligands import rdkit_utils
     import iotbx.cif
 
-    if not (smiles or "").strip():
-        raise ValueError("empty SMILES")
+    smiles = _smiles_text(smiles)
+    code = _component_code(code, max_length=3)
     try:
         # embed3d + addHs: a hydrogen-complete 3D conformer.
         mol = rdkit_utils.mol_from_smiles(smiles.strip(), embed3d=True)
@@ -399,6 +501,10 @@ def coarse_orient(model: Any, map_data: Any, *, step_deg: int = 30) -> Any:
     (``maptbx.real_space_target_simple``). Rigid + a C++ score, so a few hundred–thousand
     evaluations stay well under a second. Writes the winning orientation onto ``model``.
     """
+    model = _model(model)
+    map_data = _map_data(map_data)
+    step_deg = _positive_int(step_deg, "orientation step")
+
     from cctbx import maptbx
     from cctbx.array_family import flex
     from scitbx.math import euler_angles
@@ -441,6 +547,14 @@ def fit_into_density(model: Any, map_data: Any, *, resolution: float = 3.0,
     fitted sites as an ``(N, 3)`` numpy array (also written back onto ``model``). No
     boxing needed.
     """
+    model = _model(model)
+    map_data = _map_data(map_data)
+    resolution = _finite_number(resolution, "ligand fit resolution")
+    if resolution <= 0:
+        raise ValueError("ligand fit resolution must be positive")
+    number_of_trials = _positive_int(number_of_trials, "ligand fit trials")
+    nproc = _positive_int(nproc, "ligand fit processor count")
+    presearch = _strict_bool(presearch, "ligand fit presearch")
     if presearch:
         coarse_orient(model, map_data)
 
@@ -458,9 +572,9 @@ def fit_into_density(model: Any, map_data: Any, *, resolution: float = 3.0,
             pdb_hierarchy=model.get_hierarchy(),
             map_data=map_data,
             restraints_manager=model.get_restraints_manager(),
-            resolution=float(resolution),
-            number_of_trials=int(number_of_trials),
-            nproc=int(nproc),
+            resolution=resolution,
+            number_of_trials=number_of_trials,
+            nproc=nproc,
             # Keep the single best-by-correlation trial. The default "merge_models"
             # scoring averages the ensemble, and its merge step is broken under Python 3
             # in this mmtbx (an uncomparable-object sort); "cc" takes the best pose, which
@@ -499,6 +613,8 @@ def unknown_ligands(model: Any) -> List[dict]:
     Empty when the model interprets cleanly, which is the usual case and costs one
     interpretation pass to establish.
     """
+    model = _model(model)
+
     import mmtbx.monomer_library.pdb_interpretation as pdb_interpretation
     import mmtbx.monomer_library.server
 
@@ -563,13 +679,33 @@ def restraints_from_residue(model: Any, i_seqs: List[int], code: str) -> Tuple[s
     The names in the dictionary are the model's own, so cctbx matches the two without the
     caller renaming anything.
     """
-    from rdkit import Chem
-    from rdkit.Chem import AllChem, rdDetermineBonds
-
-    hierarchy_atoms = model.get_hierarchy().atoms()
-    selected = list(i_seqs)
+    model = _model(model)
+    code = _component_code(code)
+    if isinstance(i_seqs, (str, bytes)):
+        raise ValueError("ligand atom indices must be a sequence of integers")
+    try:
+        raw_indices = list(i_seqs)
+    except TypeError as exc:
+        raise ValueError("ligand atom indices must be a sequence of integers") from exc
+    selected = []
+    for index in raw_indices:
+        if isinstance(index, bool):
+            raise ValueError("ligand atom indices must be integers")
+        try:
+            import operator
+            selected.append(int(operator.index(index)))
+        except TypeError as exc:
+            raise ValueError("ligand atom indices must be integers") from exc
     if not selected:
         raise ValueError("no atoms given for %s" % code)
+    hierarchy_atoms = model.get_hierarchy().atoms()
+    if min(selected) < 0 or max(selected) >= hierarchy_atoms.size():
+        raise ValueError("ligand atom index outside the model")
+    if len(set(selected)) != len(selected):
+        raise ValueError("ligand atom indices must be unique")
+
+    from rdkit import Chem
+    from rdkit.Chem import AllChem, rdDetermineBonds
 
     block = _residue_pdb_block(model, selected)
     mol = Chem.MolFromPDBBlock(block, removeHs=False, proximityBonding=True, sanitize=False)
@@ -628,11 +764,22 @@ def apply_generated_restraints(model: Any, dictionaries: dict) -> None:
     """
     import iotbx.cif
 
+    model = _require_interface(
+        model, ("get_restraint_objects", "set_restraint_objects"), "model")
+    if not isinstance(dictionaries, dict) or not dictionaries:
+        raise ValueError("generated restraints must be a non-empty code->CIF mapping")
+    parsed = []
+    for code, cif_text in sorted(dictionaries.items()):
+        code = _component_code(code)
+        if not isinstance(cif_text, str) or not cif_text.strip():
+            raise ValueError(f"restraints for {code} must be non-empty CIF text")
+        parsed.append((code, iotbx.cif.reader(input_string=cif_text).model()))
+
     existing = list(model.get_restraint_objects() or [])
     known = {name for name, _obj in existing}
-    for code, cif_text in sorted(dictionaries.items()):
+    for code, cif_object in parsed:
         filename = "%s.cif" % code
         if filename in known:
             continue
-        existing.append((filename, iotbx.cif.reader(input_string=cif_text).model()))
+        existing.append((filename, cif_object))
     model.set_restraint_objects(existing)

@@ -71,6 +71,10 @@ class GuiThreadProxy:
     """
 
     def __init__(self, obj: Any, invoke) -> None:
+        if obj is None:
+            raise ValueError("proxy target must not be None")
+        if not callable(invoke):
+            raise ValueError("proxy invoker must be callable")
         object.__setattr__(self, "_px_obj", obj)
         object.__setattr__(self, "_px_invoke", invoke)
 
@@ -114,6 +118,18 @@ class GuiThreadProxy:
         return repr(object.__getattribute__(self, "_px_obj"))
 
 
+def _validated_namespace(mapping: Optional[Mapping[str, Any]], label: str) -> dict:
+    if mapping is None:
+        return {}
+    if not isinstance(mapping, Mapping):
+        raise ValueError(f"{label} must be a mapping of names to values")
+    out = dict(mapping)
+    for name in out:
+        if not isinstance(name, str) or not name or "\0" in name:
+            raise ValueError(f"{label} names must be non-empty strings, got {name!r}")
+    return out
+
+
 class AppKernel:
     """The app's in-process Jupyter kernel — one namespace every client shares.
 
@@ -139,7 +155,7 @@ class AppKernel:
         self._served = False
         self._app = None
         self._error = None
-        ns = dict(namespace or {})
+        ns = _validated_namespace(namespace, "kernel namespace")
 
         from ipykernel.kernelapp import IPKernelApp
 
@@ -215,9 +231,12 @@ class AppKernel:
         ``session`` pushed by a model switch is already there when the next
         exec dispatches.
         """
-        if not mapping:
+        if mapping is None:
+            raise ValueError("kernel push must be a mapping of names to values")
+        pushed = _validated_namespace(mapping, "kernel push")
+        if not pushed:
             return
-        self._app.kernel.shell.push(dict(mapping))
+        self._app.kernel.shell.push(pushed)
 
     def client(self):
         """A new BlockingKernelClient attached to this kernel (caller owns it)."""
@@ -392,6 +411,13 @@ class EmbeddedConsole:
 
     def __init__(self, kernel: AppKernel, banner: Optional[str] = None):
         from qtconsole.manager import QtKernelManager
+
+        if (kernel is None
+                or not callable(getattr(kernel, "push", None))
+                or not isinstance(getattr(kernel, "connection_file", None), str)):
+            raise ValueError("kernel must be an AppKernel-like object")
+        if banner is not None and (not isinstance(banner, str) or "\0" in banner):
+            raise ValueError("console banner must be text")
 
         self._kernel = kernel
         self._manager = QtKernelManager()

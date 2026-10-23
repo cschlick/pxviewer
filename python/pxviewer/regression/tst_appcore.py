@@ -29,6 +29,27 @@ def exercise_importing_the_core_never_touches_widgets():
         assert forbidden not in sys.modules, forbidden
 
 
+def exercise_constructor_arguments_validate_before_qt():
+    """A bad endpoint or flag must fail before AppCore creates even a
+    QCoreApplication; construction is not a place for truthiness."""
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+
+    for call in (
+        lambda: AppCore(host=None), lambda: AppCore(host=3),
+        lambda: AppCore(host=""), lambda: AppCore(host="not a host"),
+        lambda: AppCore(port=None), lambda: AppCore(port=True),
+        lambda: AppCore(port="5173"), lambda: AppCore(port=-1),
+        lambda: AppCore(port=65536), lambda: AppCore(can_hide="yes"),
+        lambda: AppCore(viewport=3), lambda: AppCore(mcp_port=True),
+        lambda: AppCore(mcp_port="8753"), lambda: AppCore(mcp_port=0),
+        lambda: AppCore(mcp_port=-1), lambda: AppCore(mcp_port=65536),
+    ):
+        with raises(ValueError):
+            call()
+
+
 def exercise_core_constructs_on_a_bare_qcoreapplication():
     """No QApplication, no platform plugin: the core needs only the QObject
     machinery (bridge signals, the app-thread invoker)."""
@@ -1324,6 +1345,7 @@ def exercise_pairing_and_volume_controls_validate_before_mutation():
         for call in (
             lambda: app.group_mmm({}),
             lambda: app.group_mmm(True),
+            lambda: app.group_mmm(" "),
             lambda: app.remove_group(None),
             lambda: app.remove_group({}),
             lambda: app.remove_group("group-99"),
@@ -1525,6 +1547,71 @@ def exercise_job_and_demo_calls_validate_before_starting_work():
         app.stop()
 
 
+def exercise_ligand_calls_validate_before_starting_work():
+    """Marker, code, SMILES, fit and trial arguments all preflight: a bad
+    ligand request cannot leave a background job or consume the marker."""
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        marker = app.place_marker([0.0, 0.0, 0.0])
+        before = (len(app._markers), app.job_state())
+        calls = (
+            lambda: app.fit_ligand_at_marker(None, "GOL"),
+            lambda: app.fit_ligand_at_marker(marker, None),
+            lambda: app.fit_ligand_at_marker(marker, 3),
+            lambda: app.fit_ligand_at_marker(marker, ""),
+            lambda: app.fit_ligand_at_marker(marker, "bad code"),
+            lambda: app.fit_ligand_at_marker(marker, "NOTACODE"),
+            lambda: app.fit_ligand_at_marker(marker, "GOL", fit="yes"),
+            lambda: app.fit_ligand_at_marker(marker, "GOL", trials=None),
+            lambda: app.fit_ligand_at_marker(marker, "GOL", trials=True),
+            lambda: app.fit_ligand_at_marker(marker, "GOL", trials=0),
+            lambda: app.fit_ligand_at_marker(marker, "GOL", trials=1.5),
+            lambda: app.fit_ligand_from_smiles_at_marker(
+                marker, None, "LIG"),
+            lambda: app.fit_ligand_from_smiles_at_marker(
+                marker, 3, "LIG"),
+            lambda: app.fit_ligand_from_smiles_at_marker(
+                marker, "", "LIG"),
+            lambda: app.fit_ligand_from_smiles_at_marker(
+                marker, "not a smiles", "LIG"),
+            lambda: app.fit_ligand_from_smiles_at_marker(
+                marker, "CCO", "TOOLONG"),
+            lambda: app.fit_ligand_from_smiles_at_marker(
+                marker, "CCO", 3),
+            lambda: app.fit_ligand_from_smiles_at_marker(
+                marker, "CCO", "LIG", fit=1),
+            lambda: app.fit_ligand_from_smiles_at_marker(
+                marker, "CCO", "LIG", trials="20"),
+            lambda: app._place_ligand(marker, "GOL", None),
+            lambda: app._place_ligand(marker, "GOL", lambda p, cs: None,
+                                      trials=False),
+        )
+        for call in calls:
+            with raises(ValueError):
+                call()
+        assert (len(app._markers), app.job_state()) == before
+
+        mid = app._models[0]["id"]
+        for call in (
+            lambda: app.generate_ligand_restraints(mid, codes="GOL"),
+            lambda: app.generate_ligand_restraints(mid, codes=[]),
+            lambda: app.generate_ligand_restraints(mid, codes=[None]),
+            lambda: app.generate_ligand_restraints(mid, codes=["bad code"]),
+        ):
+            with raises(ValueError):
+                call()
+        assert app.job_state() == before[1]
+    finally:
+        app.stop()
+
+
 def exercise_load_and_remove_calls_validate_their_objects_first():
     """``None`` is not a remove-all, and a path collection is not a string,
     integer or coercion-by-``str`` bag. Every member is checked before cctbx
@@ -1564,7 +1651,8 @@ def exercise_load_and_remove_calls_validate_their_objects_first():
         for call in (
             lambda: app.remove_model(None), lambda: app.remove_volume(None),
             lambda: app.remove_reflections(None), lambda: app.session_for(3),
-            lambda: app.session_for(""),
+            lambda: app.session_for(True), lambda: app.session_for(""),
+            lambda: app.session_for(" "),
         ):
             with raises(ValueError):
                 call()

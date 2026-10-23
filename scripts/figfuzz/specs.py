@@ -1336,6 +1336,65 @@ def corpus(data_dir, seed=0):
               stage=[{"path": "pairmap.mrc", "kind": "blob",
                       "shape": (32, 32, 32), "seed": 17}],
               expect={"models": 1, "volumes": 1}),
+
+        _spec("v01-app-kernel-boundaries", "App endpoint and kernel boundaries",
+              "Exercise AppCore/Webapp endpoint construction and the direct "
+              "kernel boundary: host/port/mcp_port/can_hide values, "
+              "kernel_push mappings, and AppKernel execute/wait_ready/push "
+              "arguments. Malformed endpoints, mappings, code and timeouts "
+              "must fail before sockets, tempdirs, kernel work or namespace "
+              "mutation; valid local endpoints and code still work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("v02-volume-data-boundaries", "VolumeData construction boundaries",
+              "Exercise VolumeData.from_map_file/from_map_manager/from_numpy, "
+              "write_map, split_map_model_manager, masked_map_copy and "
+              "map_model_manager_from_files with malformed paths, managers, "
+              "arrays, spacing, origins, names, map ids and radii. Bad inputs "
+              "must fail before DataManager or filesystem work; valid maps "
+              "must still round-trip and report placement honestly.",
+              stage=[{"path": "gridmap.mrc", "kind": "blob",
+                      "shape": (24, 24, 24), "seed": 23}],
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("v03-grid-analysis-boundaries", "Grid analysis and wire encoders",
+              "Exercise volume_io.sample_at_sites, encode_map_box, "
+              "encode_hotspot_concern, encode_localres, "
+              "real_space_difference_map and local_resolution_from_half_maps "
+              "with malformed grids, sites, levels, domains, palettes, "
+              "resolutions and reaches. Invalid inputs must fail typed errors "
+              "before producing bytes/maps; valid outputs must keep finite "
+              "payloads and correct shapes.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("v04-reflection-data-boundaries", "ReflectionData and phasing boundaries",
+              f"Load {p('1ubq.pdb')}. Exercise ReflectionData construction and "
+              "from_file, phased_maps, LiveDifferenceMap.recompute/recompute_"
+              "local/rescale, models_for_phasing, make_maps and update_maps "
+              "with malformed paths, arrays, labels, ids, boxes and numeric "
+              "arguments. Bad calls must fail before jobs, map mutation or "
+              "registry changes; valid phasing must preserve group truth.",
+              expect={"models": 1}),
+
+        _spec("v05-ligand-workflow-boundaries", "Ligand and marker workflow arguments",
+              f"Load {p('heme_site.pdb')}. Exercise arm_marker/place_marker, "
+              "fit_ligand_at_marker, fit_ligand_from_smiles_at_marker, "
+              "generate_ligand_restraints, save_restraints_cif and "
+              "export_ligand with malformed marker ids, codes, SMILES, fit "
+              "flags, trials, code lists and paths. Bad arguments must fail "
+              "before jobs, marker consumption or files; valid calls remain "
+              "honest.",
+              expect={"models": 1, "markers": 1}),
+
+        _spec("v06-optional-id-boundaries", "Optional and active-model id semantics",
+              f"Load {p('zn_site.pdb')}. Exercise methods taking model ids "
+              "where None either means the active model or is invalid: "
+              "model_conformers, set_model_conformer, compute_real_space_"
+              "difference, model_mmm, map_for_model, reflections_for_model, "
+              "session_for and related appearance calls. Empty/false/unknown "
+              "or malformed ids must obey the documented Optional contract "
+              "and fail before state changes; valid active-model calls work.",
+              expect={"models": 1}),
     ]
     return specs
 

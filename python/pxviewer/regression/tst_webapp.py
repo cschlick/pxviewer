@@ -106,6 +106,34 @@ def exercise_an_unknown_demo_is_rejected():
             assert e.code == 400
 
 
+def exercise_endpoint_arguments_validate_before_creating_work():
+    """A bad host/port must fail before the webapp creates its temporary demo
+    directory; a truthy open_browser flag is not a bool."""
+    from libtbx.test_utils import raises
+
+    from pxviewer.webapp import run_webapp
+
+    for call in (
+        lambda: Webapp(host=None),
+        lambda: Webapp(host=3),
+        lambda: Webapp(host=True),
+        lambda: Webapp(host=""),
+        lambda: Webapp(host=" "),
+        lambda: Webapp(host="not a host"),
+        lambda: Webapp(host="has\0nul"),
+        lambda: Webapp(port=None),
+        lambda: Webapp(port=True),
+        lambda: Webapp(port="5173"),
+        lambda: Webapp(port=1.5),
+        lambda: Webapp(port=-1),
+        lambda: Webapp(port=65536),
+        lambda: run_webapp(open_browser="yes"),
+        lambda: run_webapp(open_browser=1),
+    ):
+        with raises(ValueError):
+            call()
+
+
 def run():
     frontend = appserver.find_frontend_dir()
     if frontend is None or not appserver.frontend_is_built(frontend):

@@ -17,17 +17,103 @@ Two things fall out of using cctbx for I/O:
 
 from __future__ import annotations
 
+import operator
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
 import numpy as np
 
-from .cctbx_io import ModelData
+from .cctbx_io import (ModelData, _normalized_input_path,
+                       _normalized_output_path, _require_interface)
 
 # MVS renders isosurfaces at a *relative* level in sigma units; 1.5σ is a sane
 # default for both cryo-EM and crystallographic maps.
 DEFAULT_ISO_SIGMA = 1.5
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not np.isfinite(number):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return number
+
+
+def _has_bool_member(value: Any) -> bool:
+    try:
+        values = np.asarray(value, dtype=object)
+    except Exception:  # pragma: no cover - defensive; numeric parse rejects next
+        return isinstance(value, (bool, np.bool_))
+    return any(isinstance(v, (bool, np.bool_)) for v in values.flat)
+
+
+def _strict_bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a bool, got {value!r}")
+    return value
+
+
+def _nonempty_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{label} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _map_manager(value: Any, label: str = "map manager") -> Any:
+    return _require_interface(
+        value, ("map_data", "crystal_symmetry", "unit_cell", "pixel_sizes"), label)
+
+
+def _model(value: Any, label: str = "model") -> Any:
+    return _require_interface(
+        value,
+        ("get_hierarchy", "get_xray_structure", "get_sites_cart", "deep_copy",
+         "get_scattering_table"),
+        label)
+
+
+def _map_model_manager(value: Any, label: str = "map-model manager") -> Any:
+    return _require_interface(
+        value, ("model", "map_id_list", "get_map_manager_by_id", "deep_copy"), label)
+
+
+def _sequence(value: Any, label: str) -> list:
+    if isinstance(value, (str, bytes, Mapping)):
+        raise ValueError(f"{label} must be a sequence, got {value!r}")
+    try:
+        return list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence, got {value!r}") from exc
+
+
+def _positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}") from exc
+    if number <= 0:
+        raise ValueError(f"{label} must be positive, got {value!r}")
+    return int(number)
+
+
+def _nonnegative_int(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a non-negative integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a non-negative integer, got {value!r}") from exc
+    if number < 0:
+        raise ValueError(f"{label} must be non-negative, got {value!r}")
+    return int(number)
 
 
 class VolumeData:
@@ -40,9 +126,9 @@ class VolumeData:
     """
 
     def __init__(self, map_manager: Any, *, name: str = "map", map_id: str = "map_manager"):
-        self.map_manager = map_manager
-        self.name = name
-        self.map_id = map_id
+        self.map_manager = _map_manager(map_manager)
+        self.name = _nonempty_text(name, "map name")
+        self.map_id = _nonempty_text(map_id, "map id")
         self._array: Optional[np.ndarray] = None
         self._lock = threading.Lock()
 
@@ -57,9 +143,12 @@ class VolumeData:
         """Read a map file (MRC/MAP/CCP4/…) through a cctbx ``DataManager``."""
         from .cctbx_io import data_manager as _dm
 
-        dm = _dm(data_manager)
-        dm.process_real_map_file(str(path))
-        return cls.from_map_manager(dm.get_real_map(str(path)), name=Path(path).name)
+        source = _normalized_input_path(path, "map path")
+        dm = _require_interface(
+            _dm(data_manager), ("process_real_map_file", "get_real_map"),
+            "data manager")
+        dm.process_real_map_file(str(source))
+        return cls.from_map_manager(dm.get_real_map(str(source)), name=source.name)
 
     @classmethod
     def from_numpy(
@@ -81,10 +170,37 @@ class VolumeData:
         from iotbx.map_manager import map_manager
         from scitbx.array_family import flex
 
-        arr = np.ascontiguousarray(array, dtype=np.float64)
+        if isinstance(array, (str, bytes)):
+            raise ValueError("map array must be a non-empty 3-D numeric array")
+        raw = np.asarray(array)
+        if raw.ndim != 3 or 0 in raw.shape or raw.dtype == bool \
+                or raw.dtype.kind not in "iuf" or _has_bool_member(array):
+            raise ValueError("map array must be a non-empty 3-D numeric array")
+        arr = np.ascontiguousarray(raw, dtype=np.float64)
+        if not np.isfinite(arr).all():
+            raise ValueError("map array values must be finite")
+
+        if np.isscalar(spacing):
+            spacing = (spacing,) * 3
+        else:
+            spacing = _sequence(spacing, "map spacing")
+        if len(spacing) != 3:
+            raise ValueError("map spacing must be a scalar or three finite values")
+        sx, sy, sz = (_finite_number(s, "map spacing") for s in spacing)
+        if min(sx, sy, sz) <= 0:
+            raise ValueError("map spacing must be positive")
+
+        origin = _sequence(origin, "map origin")
+        if len(origin) != 3:
+            raise ValueError("map origin must be three integer grid offsets")
+        converted = []
+        for value in origin:
+            offset = _finite_number(value, "map origin")
+            if not offset.is_integer():
+                raise ValueError("map origin must be three integer grid offsets")
+            converted.append(int(offset))
+        ox, oy, oz = converted
         nx, ny, nz = arr.shape
-        sx, sy, sz = (float(spacing),) * 3 if np.isscalar(spacing) else tuple(float(s) for s in spacing)
-        ox, oy, oz = (int(round(o)) for o in origin)
         grid = flex.double(arr.reshape(-1))
         grid.reshape(flex.grid((ox, oy, oz), (ox + nx, oy + ny, oz + nz)))
         symmetry = crystal.symmetry(
@@ -147,7 +263,7 @@ class VolumeData:
         naive ``[::f]`` from a shifted origin would need a fractional grid origin and
         drift the map against its model by up to a voxel.
         """
-        f = max(1, int(factor))
+        f = _positive_int(factor, "downsample factor")
         if f == 1:
             return self
         arr = self.array
@@ -169,6 +285,7 @@ class VolumeData:
         would keep the scene bounds at the source grid's size. Noisy maps have
         nonzero voxels everywhere and return unchanged.
         """
+        pad = _nonnegative_int(pad, "trim padding")
         arr = self.array
         idx = np.nonzero(arr)
         if idx[0].size == 0:
@@ -206,11 +323,13 @@ class VolumeData:
         coordinates. So the copy the viewer renders has to be written in that same frame,
         or the model is drawn away from its own density.
         """
+        target = _normalized_output_path(path, "map output path")
+        working_frame = _strict_bool(working_frame, "working frame")
         mm = self.map_manager
         if working_frame and tuple(mm.shift_cart()) != (0, 0, 0):
             mm = mm.deep_copy()  # only when shifted: maps are large
             mm.set_original_origin_and_gridding(original_origin=(0, 0, 0))
-        mm.write_map(str(path))
+        mm.write_map(str(target))
 
     def __repr__(self) -> str:  # pragma: no cover - cosmetic
         return f"VolumeData(name={self.name!r}, map_id={self.map_id!r}, grid={self.grid})"
@@ -223,6 +342,9 @@ def split_map_model_manager(mmm: Any, *, name: Optional[str] = None) -> Tuple[Op
     ids (``map_manager``, ``map_manager_1``/``map_manager_2`` for half-maps, …), so
     a multi-map manager yields one :class:`VolumeData` per map.
     """
+    mmm = _map_model_manager(mmm)
+    if name is not None:
+        name = _nonempty_text(name, "group name")
     model = mmm.model()
     model_data = ModelData.from_model(model) if model is not None else None
 
@@ -253,10 +375,23 @@ def masked_map_copy(mmm: Any, map_id: str, radius: float, model: Any = None) -> 
     that makes a *second* mask against a model it does not own come back empty,
     and the scratch manager also keeps the register/remove churn off the real one.
     """
+    mmm = _map_model_manager(mmm)
+    map_id = _nonempty_text(map_id, "map id")
+    if map_id not in mmm.map_id_list():
+        raise ValueError(f"map-model manager has no map {map_id!r}")
+    radius = _finite_number(radius, "mask radius")
+    if radius <= 0:
+        raise ValueError("mask radius must be positive")
+    if model is not None:
+        model = _model(model, "mask model")
+    target = model or mmm.model()
+    if target is None:
+        raise ValueError("masking needs a model in the map-model manager")
+
     work = mmm.deep_copy() if model is not None else mmm
     made = []
     try:
-        work.create_mask_around_atoms(model=model or work.model(), mask_atoms_atom_radius=float(radius))
+        work.create_mask_around_atoms(model=target, mask_atoms_atom_radius=radius)
         made = list(work.create_masked_copies_of_maps(map_id_list=[map_id], mask_id="mask"))
         if not made:
             raise ValueError("cctbx produced no masked copy")
@@ -289,7 +424,12 @@ def encode_map_box(map_manager: Any, *, level: float = 3.0, is_difference: bool 
     """
     import struct
 
-    header = struct.pack("<If", int(bool(is_difference)), float(level))
+    map_manager = _map_manager(map_manager)
+    level = _finite_number(level, "map contour level")
+    if level <= 0:
+        raise ValueError("map contour level must be positive")
+    is_difference = _strict_bool(is_difference, "difference-map flag")
+    header = struct.pack("<If", int(is_difference), level)
     return header + _encode_affine_grid(map_manager)
 
 
@@ -304,6 +444,7 @@ def grid_affine(map_manager: Any) -> Tuple[np.ndarray, np.ndarray]:
     Two maps on the same physical grid give the same ``(origin, steps)``, which is what lets
     one map's surface be colored by another's values (see :func:`encode_localres`).
     """
+    map_manager = _map_manager(map_manager)
     md = map_manager.map_data()
     nx, ny, nz = md.all()
     ortho = np.array(
@@ -336,12 +477,30 @@ def sample_at_sites(map_manager: Any, sites_cart: Any, *, array: Any = None) -> 
     ``array`` lets a caller pass a grid it has already materialized (and validated) rather
     than paying for a second flex->numpy copy.
     """
+    map_manager = _map_manager(map_manager)
     origin, steps = grid_affine(map_manager)
-    values = np.asarray(
-        map_manager.map_data().as_numpy_array() if array is None else array, dtype="float64")
+    map_grid = map_manager.map_data().as_numpy_array()
+    if array is None:
+        values = np.asarray(map_grid, dtype="float64")
+    else:
+        values = np.asarray(array)
+        if values.ndim != 3 or values.shape != map_grid.shape or values.dtype == bool \
+                or values.dtype.kind not in "iuf" or _has_bool_member(array):
+            raise ValueError("sampled map array must match the map manager's 3-D numeric grid")
+        values = np.asarray(values, dtype="float64")
+    if not np.isfinite(values).all():
+        raise ValueError("sampled map values must be finite")
     dims = np.array(values.shape)
 
-    sites = np.asarray(sites_cart, dtype="float64").reshape(-1, 3)
+    if isinstance(sites_cart, (str, bytes)):
+        raise ValueError("sites must be an (N, 3) numeric array")
+    sites = np.asarray(sites_cart)
+    if sites.ndim != 2 or sites.shape[1] != 3 or sites.dtype == bool \
+            or sites.dtype.kind not in "iuf" or _has_bool_member(sites_cart):
+        raise ValueError("sites must be an (N, 3) numeric array")
+    sites = sites.astype("float64", copy=False)
+    if not np.isfinite(sites).all():
+        raise ValueError("sites must contain finite coordinates")
     # steps' columns are the grid axes, so inverting maps Cartesian offsets back to indices.
     frac = np.linalg.solve(steps, (sites - origin).T)          # (3, n) fractional indices
     base = np.floor(frac).astype(np.int64)
@@ -379,6 +538,7 @@ def _encode_affine_grid(map_manager: Any) -> bytes:
     """
     import struct
 
+    map_manager = _map_manager(map_manager)
     md = map_manager.map_data()
     nx, ny, nz = md.all()
     data = np.ascontiguousarray(md.as_numpy_array(), dtype="<f4")
@@ -402,8 +562,14 @@ def encode_hotspot_concern(map_manager: Any, *, concern_knee: float = 0.5,
     """
     import struct
 
-    knee = min(1.0, max(0.0, float(concern_knee)))
-    return struct.pack("<ff", knee, float(steps_per_cell)) + _encode_affine_grid(map_manager)
+    map_manager = _map_manager(map_manager)
+    knee = _finite_number(concern_knee, "concern knee")
+    if not 0.0 <= knee <= 1.0:
+        raise ValueError("concern knee must be in [0, 1]")
+    steps = _finite_number(steps_per_cell, "cloud steps per cell")
+    if steps <= 0:
+        raise ValueError("cloud steps per cell must be positive")
+    return struct.pack("<ff", knee, steps) + _encode_affine_grid(map_manager)
 
 
 def encode_localres(
@@ -431,9 +597,38 @@ def encode_localres(
     """
     import struct
 
-    lo, hi = domain
-    colors = [int(c) & 0xFFFFFF for c in (palette or [])]
-    header = struct.pack("<fffI", float(iso_level), float(lo), float(hi), len(colors))
+    surface_map = _map_manager(surface_map, "surface map manager")
+    color_map = _map_manager(color_map, "color map manager")
+    iso_level = _finite_number(iso_level, "local-resolution iso level")
+    domain = _sequence(domain, "local-resolution domain")
+    if len(domain) != 2:
+        raise ValueError("local-resolution domain must be (low, high)")
+    lo, hi = (_finite_number(v, "local-resolution domain") for v in domain)
+    if not lo < hi:
+        raise ValueError("local-resolution domain must be increasing")
+    if palette is None:
+        palette = []
+    palette = _sequence(palette, "local-resolution palette")
+    colors = []
+    for color in palette:
+        if isinstance(color, bool):
+            raise ValueError("palette colors must be 0xRRGGBB integers")
+        try:
+            rgb = operator.index(color)
+        except TypeError as exc:
+            raise ValueError("palette colors must be 0xRRGGBB integers") from exc
+        if not 0 <= rgb <= 0xFFFFFF:
+            raise ValueError("palette colors must be 0xRRGGBB integers")
+        colors.append(int(rgb))
+    if surface_map.map_data().all() != color_map.map_data().all():
+        raise ValueError("surface and color maps must share a grid")
+    surface_origin, surface_steps = grid_affine(surface_map)
+    color_origin, color_steps = grid_affine(color_map)
+    if not (np.allclose(surface_origin, color_origin)
+            and np.allclose(surface_steps, color_steps)):
+        raise ValueError("surface and color maps must share placement")
+
+    header = struct.pack("<fffI", iso_level, lo, hi, len(colors))
     header += struct.pack("<%dI" % len(colors), *colors) if colors else b""
     return header + _encode_affine_grid(surface_map) + _encode_affine_grid(color_map)
 
@@ -467,12 +662,18 @@ def real_space_difference_map(map_data: Any, model: Any, *, d_min: float,
     from iotbx.map_model_manager import map_model_manager
     from scipy.spatial import cKDTree
 
-    mm = getattr(map_data, "map_manager", map_data)
-    model = model.deep_copy()
+    mm = _map_manager(getattr(map_data, "map_manager", map_data), "experimental map")
+    model = _model(model).deep_copy()
+    d_min = _finite_number(d_min, "resolution limit")
+    if d_min <= 0:
+        raise ValueError("resolution limit must be positive")
+    reach = _finite_number(reach, "fitting reach")
+    if reach <= 0:
+        raise ValueError("fitting reach must be positive")
     scattering = model.get_scattering_table() or "electron"
     model.setup_scattering_dictionaries(scattering_table=scattering)
     mmm = map_model_manager(map_manager=mm.deep_copy(), model=model)
-    mmm.generate_map(model=model, d_min=float(d_min), map_id="model_map",
+    mmm.generate_map(model=model, d_min=d_min, map_id="model_map",
                      scattering_table=scattering)
 
     exp = mm.map_data().as_numpy_array().astype(np.float64)
@@ -487,7 +688,7 @@ def real_space_difference_map(map_data: Any, model: Any, *, d_min: float,
             for o, n, s in zip(origin, exp.shape, spacing)]
     grid = np.meshgrid(*axes, indexing="ij")
     voxels = np.column_stack([g.ravel() for g in grid])
-    distance, _index = cKDTree(xyz).query(voxels, distance_upper_bound=float(reach))
+    distance, _index = cKDTree(xyz).query(voxels, distance_upper_bound=reach)
     near = np.isfinite(distance).reshape(exp.shape)
 
     if near.any():
@@ -532,11 +733,20 @@ def local_resolution_from_half_maps(
     """
     from iotbx.map_model_manager import map_model_manager
 
-    def _mm(x: Any) -> Any:
-        return getattr(x, "map_manager", x)  # VolumeData -> its manager, or pass a manager through
+    def _mm(x: Any, label: str) -> Any:
+        return _map_manager(getattr(x, "map_manager", x), label)
 
-    hm1, hm2 = _mm(half_map_1), _mm(half_map_2)
-    full = _mm(full_map) if full_map is not None else None
+    hm1 = _mm(half_map_1, "first half-map")
+    hm2 = _mm(half_map_2, "second half-map")
+    if hm1.map_data().all() != hm2.map_data().all():
+        raise ValueError("half-maps must share a grid")
+    if d_min is not None:
+        d_min = _finite_number(d_min, "resolution limit")
+        if d_min <= 0:
+            raise ValueError("resolution limit must be positive")
+    full = _mm(full_map, "full map") if full_map is not None else None
+    if full is not None and full.map_data().all() != hm1.map_data().all():
+        raise ValueError("full and half maps must share a grid")
     if full is None:
         full = hm1.deep_copy()
         full.set_map_data((hm1.map_data() + hm2.map_data()) * 0.5)
@@ -560,8 +770,16 @@ def map_model_manager_from_files(
     """
     from .cctbx_io import data_manager as _dm
 
-    dm = _dm(data_manager)
-    maps = [str(p) for p in (map_files or ())]
+    if model_file is not None:
+        model_file = _normalized_input_path(model_file, "model path")
+    map_files = _sequence(map_files, "map paths")
+    maps = [str(_normalized_input_path(p, "map path")) for p in map_files]
+    ignore_symmetry_conflicts = _strict_bool(
+        ignore_symmetry_conflicts, "symmetry-conflict handling")
+    dm = _require_interface(
+        _dm(data_manager),
+        ("process_real_map_file", "get_real_map", "get_map_model_manager"),
+        "data manager")
     # Preserve raw MRC ORIGIN values before get_map_model_manager shifts every map to its
     # working origin. A non-grid external origin is otherwise warned about, discarded and
     # cleared by cctbx, leaving a later user-requested density alignment without its best

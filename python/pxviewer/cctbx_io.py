@@ -101,6 +101,14 @@ def _normalized_attribute_name(name: Any, label: str = "attribute name") -> str:
     return name
 
 
+def _require_interface(value: Any, methods: Tuple[str, ...], label: str) -> Any:
+    """A duck-typed collaborator with every method the caller is about to use."""
+    if value is None or any(not callable(getattr(value, method, None))
+                            for method in methods):
+        raise ValueError(f"{label} does not provide {', '.join(methods)}")
+    return value
+
+
 def _cif_block(model: Any) -> Any:
     """The raw mmCIF block behind a cctbx model, or None (e.g. a PDB-loaded model)."""
     return getattr(model.get_model_input(), "cif_block", None)
@@ -323,7 +331,8 @@ def model_from_sites(
         )
     cif = "\n".join(out) + "\n"
 
-    dm = _dm(data_manager)
+    dm = _require_interface(
+        _dm(data_manager), ("process_model_str", "get_model"), "data manager")
     return dm.get_model(dm.process_model_str(label, cif))
 
 

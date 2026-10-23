@@ -80,6 +80,89 @@ def exercise_build_from_smiles_rejects_junk():
         ligands.build_ligand_from_smiles("", "LIG", (0, 0, 0))
 
 
+def exercise_ligand_factories_validate_their_arguments():
+    """Codes, SMILES, centers, collaborators and fit controls are strict —
+    a malformed value must not reach rdkit, cctbx or the background fit."""
+    good_center = (0.0, 0.0, 0.0)
+    for call in (
+        lambda: ligands.available(None), lambda: ligands.available(3),
+        lambda: ligands.available(True), lambda: ligands.available("bad code"),
+        lambda: ligands.ideal_atoms(None), lambda: ligands.ideal_atoms(3),
+        lambda: ligands.ideal_atoms("bad code"),
+        lambda: ligands.build_ligand_model(None, good_center),
+        lambda: ligands.build_ligand_model("GOL", None),
+        lambda: ligands.build_ligand_model("GOL", 3),
+        lambda: ligands.build_ligand_model("GOL", "0,0,0"),
+        lambda: ligands.build_ligand_model("GOL", (0, 0)),
+        lambda: ligands.build_ligand_model("GOL", (0, 0, True)),
+        lambda: ligands.build_ligand_model("GOL", (0, 0, float("nan"))),
+        lambda: ligands.build_ligand_model("GOL", good_center,
+                                           crystal_symmetry=3),
+        lambda: ligands.build_ligand_model("GOL", good_center, data_manager=3),
+        lambda: ligands.build_ligand_from_smiles(None, "LIG", good_center),
+        lambda: ligands.build_ligand_from_smiles("CCO", "TOOLONG", good_center),
+        lambda: ligands.build_ligand_from_smiles("CCO", 3, good_center),
+        lambda: ligands.build_ligand_from_smiles("CCO", "LIG", (0, 0)),
+        lambda: ligands.build_ligand_from_smiles("CCO", "LIG", good_center,
+                                                 crystal_symmetry=3),
+    ):
+        with raises(ValueError):
+            call()
+
+
+def exercise_ligand_fit_and_restraint_boundaries():
+    """The fit's numeric controls are normalized before the expensive search,
+    and generated dictionaries are parsed before restraint state changes."""
+    if not _restraints_ready():
+        print("  skipping: rdkit / monomer library not available")
+        return
+
+    model = ligands.build_ligand_model("GOL", (0, 0, 0))
+    xrs = model.get_xray_structure()
+    map_data = xrs.structure_factors(d_min=2.0).f_calc().fft_map(
+        resolution_factor=0.25).real_map_unpadded()
+    for call in (
+        lambda: ligands.coarse_orient(None, map_data),
+        lambda: ligands.coarse_orient(model, None),
+        lambda: ligands.coarse_orient(model, 3),
+        lambda: ligands.coarse_orient(model, map_data, step_deg=None),
+        lambda: ligands.coarse_orient(model, map_data, step_deg=True),
+        lambda: ligands.coarse_orient(model, map_data, step_deg=0),
+        lambda: ligands.coarse_orient(model, map_data, step_deg=1.5),
+        lambda: ligands.fit_into_density(None, map_data),
+        lambda: ligands.fit_into_density(model, None),
+        lambda: ligands.fit_into_density(model, map_data, resolution=None),
+        lambda: ligands.fit_into_density(model, map_data, resolution=True),
+        lambda: ligands.fit_into_density(model, map_data, resolution="3"),
+        lambda: ligands.fit_into_density(model, map_data, resolution=0),
+        lambda: ligands.fit_into_density(model, map_data,
+                                         number_of_trials=True),
+        lambda: ligands.fit_into_density(model, map_data,
+                                         number_of_trials=0),
+        lambda: ligands.fit_into_density(model, map_data, nproc=1.5),
+        lambda: ligands.fit_into_density(model, map_data, presearch="yes"),
+        lambda: ligands.unknown_ligands(None),
+        lambda: ligands.unknown_ligands(3),
+        lambda: ligands.restraints_from_residue(None, [0], "L01"),
+        lambda: ligands.restraints_from_residue(model, None, "L01"),
+        lambda: ligands.restraints_from_residue(model, "01", "L01"),
+        lambda: ligands.restraints_from_residue(model, [], "L01"),
+        lambda: ligands.restraints_from_residue(model, [True], "L01"),
+        lambda: ligands.restraints_from_residue(model, [-1], "L01"),
+        lambda: ligands.restraints_from_residue(model, [0, 0], "L01"),
+        lambda: ligands.restraints_from_residue(model, [0], "bad code"),
+        lambda: ligands.apply_generated_restraints(None, {"L01": "data_x\n"}),
+        lambda: ligands.apply_generated_restraints(model, None),
+        lambda: ligands.apply_generated_restraints(model, []),
+        lambda: ligands.apply_generated_restraints(model, {None: "data_x\n"}),
+        lambda: ligands.apply_generated_restraints(model, {"L01": None}),
+        lambda: ligands.apply_generated_restraints(model, {"bad code": "data_x\n"}),
+    ):
+        with raises(ValueError):
+            call()
+    assert model.get_restraint_objects() in (None, [])
+
+
 def exercise_a_smiles_ligand_carries_a_cif_with_rdkit_provenance():
     """The SMILES ligand keeps the exact restraint CIF that built it -- a geostd-style
     monomer file that reparses, and records its rdkit provenance (source SMILES, canonical

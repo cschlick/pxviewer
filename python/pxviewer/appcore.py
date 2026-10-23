@@ -54,7 +54,7 @@ from .volume import (
     _normalized_volume_opacity,
     _normalized_volume_style,
 )
-from .webapp import Webapp
+from .webapp import Webapp, _validated_endpoint
 
 # Color a model by per-atom map-model correlation (cctbx's mmtbx.maps.correlation;
 # see color_model_by_mapcc). Replaced two volume presentations of the same quantity.
@@ -432,6 +432,27 @@ class AppCore:
     def __init__(self, host: str = "127.0.0.1", port: int = 5173,
                  can_hide: bool = False, viewport=None,
                  mcp_port: "int | None" = None):
+        host, port = _validated_endpoint(host, port)
+        if not isinstance(can_hide, bool):
+            raise ValueError(f"can_hide must be a bool, got {can_hide!r}")
+        if viewport is not None and any(
+                not callable(getattr(viewport, method, None))
+                for method in ("load", "close")):
+            raise ValueError("viewport must provide load() and close()")
+        if mcp_port is not None:
+            if isinstance(mcp_port, bool):
+                raise ValueError(
+                    f"MCP port must be an integer in [1, 65535], got {mcp_port!r}")
+            try:
+                mcp_port = operator.index(mcp_port)
+            except TypeError as exc:
+                raise ValueError(
+                    f"MCP port must be an integer in [1, 65535], got {mcp_port!r}") from exc
+            if not 1 <= mcp_port <= 65535:
+                raise ValueError(
+                    f"MCP port must be in [1, 65535], got {mcp_port!r}")
+            mcp_port = int(mcp_port)
+
         # QCoreApplication, not QApplication: the core only needs the QObject
         # machinery — bridge signals and the GUI-thread invoker marshal work
         # onto the app thread through it — which needs no display. A GUI
@@ -455,7 +476,7 @@ class AppCore:
         # anything mid-frame. A software renderer (SwiftShader) segfaults even on that, so
         # hiding is refused there and the tree checkboxes are non-checkable. run_desktop sets
         # this from the GL backend (hardware only). See pxviewer.gpu and [[gpu-webgl]].
-        self._can_hide = bool(can_hide) or self._headless
+        self._can_hide = can_hide or self._headless
 
         self._webapp = Webapp(host=host, port=port)
 
@@ -701,8 +722,19 @@ class AppCore:
         import os as _os
         if _os.environ.get("PXVIEWER_MCP", "1") not in ("0", "false", "no"):
             from . import mcp_server
-            port = self._mcp_port or int(
-                _os.environ.get("PXVIEWER_MCP_PORT") or mcp_server.MCP_PORT)
+            if self._mcp_port is not None:
+                port = self._mcp_port
+            else:
+                raw_port = _os.environ.get("PXVIEWER_MCP_PORT") or mcp_server.MCP_PORT
+                try:
+                    port = int(raw_port)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"PXVIEWER_MCP_PORT must be an integer in [1, 65535], "
+                        f"got {raw_port!r}") from exc
+                if not 1 <= port <= 65535:
+                    raise ValueError(
+                        f"PXVIEWER_MCP_PORT must be in [1, 65535], got {raw_port!r}")
             mcp_server.attach(self, port=port)
 
     # -- hooks a GUI overrides ------------------------------------------------
@@ -1134,7 +1166,7 @@ class AppCore:
         """The ``map_model_manager`` a group came from, or None if it did not come from one."""
         if gid is None:
             return None
-        if not isinstance(gid, str) or not gid:
+        if not isinstance(gid, str) or not gid.strip():
             raise ValueError(f"group id must be a non-empty string or None, got {gid!r}")
         group = self._groups.get(gid)
         return group["mmm"] if group else None
@@ -3652,9 +3684,7 @@ class AppCore:
         from . import ligands
 
         fit = self._boolean(fit, "ligand fit")
-        code = (code or "").strip().upper()
-        if not code:
-            raise ValueError("enter a monomer code, e.g. GOL")
+        code = ligands._component_code(code)
         if not ligands.available(code):
             raise ValueError(f"no monomer '{code}' in the library")
         self._place_ligand(
@@ -3673,10 +3703,9 @@ class AppCore:
         from . import ligands
 
         fit = self._boolean(fit, "ligand fit")
-        smiles = (smiles or "").strip()
-        if not smiles:
-            raise ValueError("enter a SMILES string, e.g. CCO")
-        code = (code or "LIG").strip().upper()[:3] or "LIG"
+        smiles = ligands._smiles_text(smiles)
+        code = "LIG" if code is None else ligands._component_code(
+            code, max_length=3)
         self._place_ligand(
             mid, code,
             lambda position, cs: ligands.build_ligand_from_smiles(
@@ -3693,6 +3722,12 @@ class AppCore:
         from . import ligands
 
         fit = self._boolean(fit, "ligand fit")
+        code = ligands._component_code(code)
+        trials = self._integer(trials, "ligand fit trials")
+        if trials <= 0:
+            raise ValueError("ligand fit trials must be positive")
+        if not callable(builder):
+            raise ValueError("ligand builder must be callable")
         marker = self._marker_entry(mid)
         if marker is None:
             return
@@ -4619,7 +4654,17 @@ class AppCore:
         if model is None:
             raise ValueError("that object has no cctbx model")
 
-        wanted = set(codes) if codes is not None else None
+        if codes is None:
+            wanted = None
+        else:
+            if isinstance(codes, (str, bytes, Mapping)):
+                raise ValueError("ligand codes must be a sequence of strings")
+            try:
+                wanted = {ligands_mod._component_code(code) for code in codes}
+            except TypeError as exc:
+                raise ValueError("ligand codes must be a sequence of strings") from exc
+            if not wanted:
+                raise ValueError("ligand codes must not be empty")
         generated, failures = {}, []
         smiles_by_code = {}
         for found in ligands_mod.unknown_ligands(model):
@@ -4682,9 +4727,9 @@ class AppCore:
             raise ValueError("this object has no restraints to export")
         p = _normalized_output_path(coord_path, "ligand coordinate output path")
         restraints_path = str(p.with_name(p.stem + "_restraints.cif"))
-        self.write_object("model", mid, str(coord_path))  # fitted coordinates
+        self.write_object("model", mid, str(p))  # fitted coordinates
         self.save_restraints_cif(mid, restraints_path)     # restraints dictionary
-        return str(coord_path), restraints_path
+        return str(p), restraints_path
 
 
     # -- custom geometry restraint edits (phenix/cctbx geometry_restraints.edits) --------
@@ -7249,7 +7294,7 @@ class AppCore:
         """The LiveSession for a model id (or None) — used by the atoms table."""
         if mid is None:
             return None
-        if not isinstance(mid, str) or not mid:
+        if not isinstance(mid, str) or not mid.strip():
             raise ValueError(f"model id must be a non-empty string or None, got {mid!r}")
         entry = self._model_entry(mid, missing_ok=True)
         return entry["session"] if entry else None
