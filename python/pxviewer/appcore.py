@@ -1381,6 +1381,7 @@ class AppCore:
         if self._dummy is None:
             self._dummy = _dummy_session()
             self._dummy.start(host=self._host, port=0)
+            self._dummy._volume_ref_validator = self._has_volume_ref
             self._dummy.on_volume_iso(self._on_volume_iso_changed)
             self._dummy.on_localres_shown(self.bridge.localres_shown.emit)
             # So a ligand marker can be placed on a blank canvas (no model), where the
@@ -1407,6 +1408,12 @@ class AppCore:
         if entry is not None:
             return entry["session"]
         return self._models[0]["session"] if self._models else self._dummy
+
+
+    def _has_volume_ref(self, ref: str) -> bool:
+        """Whether ``ref`` names a volume currently composed into the MVSJ scene."""
+        return any(not v.get("is_resolution") and v.get("ref") == ref
+                   for v in self._volumes)
 
 
     def _write_volume_scene(self) -> Optional[str]:
@@ -1728,6 +1735,7 @@ class AppCore:
         when it connects and shown in the inline dropdown.
         """
         session.start(host=self._host, port=0)
+        session._volume_ref_validator = self._has_volume_ref
         self._model_counter += 1
         mid = f"model-{self._model_counter}"
         if rep is not None:

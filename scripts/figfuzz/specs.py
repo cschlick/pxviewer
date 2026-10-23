@@ -940,6 +940,89 @@ def corpus(data_dir, seed=0):
                       "shape": (64, 64, 64)}],
               anchor=p("1ubq.pdb"),
               expect={"models": 1, "volumes_exact": 0}),
+
+        _spec("p01-attribute-controls", "Live attribute coloring controls",
+              f"Load {p('3nir.pdb')}. Exercise session.set_attribute with a "
+              "length-N float array including NaNs, attributes(), "
+              "load_attribute_text from a temp file, and color_by with an "
+              "explicit finite domain and a subset selection. Verify the "
+              "representation spec names the attribute and domain. Wrong-"
+              "length values, unknown attributes, unreadable text files, "
+              "and malformed domains (NaN, infinite, hi <= lo) must all "
+              "fail before mutating state. Check the same honesty for "
+              "focus(distance=nan), zoom_view(nan), add_representation "
+              "opacity=nan, and primitive opacity=nan. Finish on the "
+              "working custom attribute coloring.",
+              expect={"models": 1}),
+
+        _spec("p02-attribute-cif", "Attribute CIF round trip",
+              f"Load {p('1ubq.pdb')}. Register two custom per-atom "
+              "attributes (one with NaNs), plus one supplied inline to "
+              "session.write_cif. Write an mmCIF, then read it back with "
+              "session.load_attributes and compare every value by atom "
+              "identity. Repeat a subset write/read through write_cif's "
+              "attribute list. Unknown attribute names and an unwritable "
+              "path must fail without pretending a file or attribute was "
+              "produced. The final model should be colored by one imported "
+              "attribute.",
+              expect={"models": 1}),
+
+        _spec("p03-overlay-replay", "Explicit interaction overlay lifecycle",
+              f"Load {p('zn_site.pdb')}. Use session.set_interactions with "
+              "both a kind->pairs mapping and tuple/dict forms, including "
+              "aliases; set_clashes; then show_probe_dots on the contact "
+              "and clash channels. Unknown interaction kinds, self or "
+              "out-of-range pairs, malformed dot rows, and bad channels "
+              "must fail honestly. Reload the viewport and confirm "
+              "interactions, clashes, and both dot channels replay from "
+              "session state. Clear one dot channel and confirm the other "
+              "stays; clear clashes/interactions and verify the state is "
+              "empty rather than merely hidden.",
+              expect={"models": 1}),
+
+        _spec("p04-map-window", "Live map window and real-space difference",
+              f"Load {p('1ubq.pdb')} and staged boxmap.mrc together so the "
+              "pair is manager-backed. Run compute_real_space_difference "
+              "and wait for the new difference volume to appear in the "
+              "model's group; verify it is styled as a difference map. On "
+              "the model session, stream show_map_box from the paired map "
+              "manager with explicit level, colors, and style, reload the "
+              "viewport, and verify the box is replayed. Invalid level "
+              "(NaN/<=0), style, and malformed colors must fail before "
+              "they replace the existing box. clear_map_box must clear the "
+              "replay state too.",
+              stage=[{"path": "boxmap.mrc", "kind": "diff",
+                      "shape": (48, 48, 48), "seed": 11}],
+              anchor=p("1ubq.pdb"),
+              expect={"models": 1, "volumes": 2}),
+
+        _spec("p05-selected-hide", "Hide/show selected atoms across models",
+              f"Load {p('3nir.pdb')} and {p('zn_site.pdb')}. Make real "
+              "selections on both sessions, call app.hide_selected, and "
+              "verify each model's hidden-atom state and drawn "
+              "representation changed only for its own indices. Call "
+              "show_selected and verify the state unwinds. Remove one "
+              "selected model: its selection, hidden atoms, session and "
+              "viewport references must not linger or affect the other "
+              "model. hide_selected/show_selected with no selection must "
+              "report honestly rather than corrupting model state.",
+              expect={"models": 1}),
+
+        _spec("p06-volume-file-cycle", "Map file write/read/reload lifecycle",
+              "Load staged reloadmap.mrc with app.add_map_file so the path "
+              "goes through the volume-data loader. Verify status() and "
+              "volume_appearance() agree on the new object. app.write_object "
+              "it to a .ccp4 in this directory, add that file again, and "
+              "compare the served grid against the first volume. Bad kind, "
+              "bad object id, and a misleading output extension must fail "
+              "without writing. Call session.reload_volume on the live ref "
+              "and a stale ref: the live one must update honestly and the "
+              "stale one must fail rather than queueing a viewer wait. "
+              "Remove the first volume and verify no stale replay commands "
+              "remain.",
+              stage=[{"path": "reloadmap.mrc", "kind": "blob",
+                      "shape": (48, 48, 48), "seed": 12}],
+              expect={"volumes": 1}),
     ]
     return specs
 

@@ -134,6 +134,38 @@ def exercise_a_frame_of_the_wrong_length_is_rejected():
             live.push([[0, 0, 0], [1, 1, 1]])    # 2 atoms; the topology has 4
 
 
+def exercise_nonfinite_view_controls_do_not_reach_replay_state():
+    """The wire is strict JSON: NaN/Infinity would serialize as invalid literals and
+    either poison the viewer or make the control disappear with no error."""
+    with session() as live:
+        clips = dict(live._clips)
+        positions = dict(live._volume_position)
+        localres = live._last_localres
+        with raises(ValueError):
+            live.zoom_view(float("nan"))
+        with raises(ValueError):
+            live.focus(0, distance=float("nan"))
+        with raises(ValueError):
+            live.focus(0, distance=0.0)
+        with raises(ValueError):
+            live.set_clip(float("nan"), 1.0)
+        with raises(ValueError):
+            live.set_clip(0.8, 0.2)
+        with raises(ValueError):
+            live.set_clip(0.0, 1.0, radius=float("nan"))
+        with raises(ValueError):
+            live.set_markers([{"id": "m", "position": [0, 0, float("nan")]}], 1.0)
+        with raises(ValueError):
+            live.set_volume_position("volume-9", [0, 0, float("nan")])
+        with raises(ValueError):
+            live.set_localres_iso(float("nan"))
+        with raises(ValueError):
+            live.set_localres_domain(2.0, 1.0)
+        assert live._clips == clips
+        assert live._volume_position == positions
+        assert live._last_localres is localres
+
+
 def exercise_a_pick_reaches_its_handler():
     """The browser reports what was clicked; what it means is decided in Python."""
     with session() as live:

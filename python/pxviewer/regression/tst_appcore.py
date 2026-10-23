@@ -560,7 +560,17 @@ def exercise_unknown_object_ids_fail_loudly():
         app._webapp.start()
         data = VolumeData.from_numpy(np.zeros((8, 8, 8), dtype=np.float32),
                                      name="m")
-        app._add_volume(data, "m")
+        vid = app._add_volume(data, "m")
+        app._ensure_dummy_ws()
+        control = app._dummy
+        ref = app._volume_entry(vid)["ref"]
+        control.reload_volume(ref)
+        try:
+            control.reload_volume("volume-99")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a stale volume ref was silently queued")
         for call in (lambda: app.set_volume_iso("volume-99", 3.0),
                      lambda: app.set_volume_iso("volume", 3.0),
                      lambda: app.remove_volume("volume-99")):

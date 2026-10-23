@@ -241,7 +241,10 @@ class LiveDifferenceMap:
         """
         import math
 
-        from iotbx.map_model_manager import map_model_manager
+        import numpy as np
+        from cctbx import crystal
+        from iotbx.map_manager import map_manager
+        from scitbx.array_family import flex
 
         full = self.recompute(
             model=model, sites_cart=sites_cart, xray_structure=xray_structure, map_type=map_type)
@@ -255,9 +258,33 @@ class LiveDifferenceMap:
             middle = frac[axis] * n_grid[axis]
             lower.append(int(math.floor(middle - half)))
             upper.append(int(math.ceil(middle + half)))
-        mmm = map_model_manager(map_manager=full)  # `full` is discarded, so no copy needed
-        mmm.box_all_maps_with_bounds_and_shift_origin(lower_bounds=lower, upper_bounds=upper)
-        return mmm.map_manager()
+
+        # Keep the box in the model's coordinate frame without relying on
+        # shift_cart. A map_model_manager's shift is the way back to the FILE frame;
+        # model sites in the viewer already moved into the working frame, so a map
+        # carrying only that shift streams to the browser at the wrong position.
+        # Explicit map_data().origin() is placement the affine encoder always uses.
+        data = full.map_data()
+        source_origin = np.asarray(data.origin(), dtype=np.int64)
+        source = data.as_numpy_array()
+        indices = [
+            (np.arange(lo, hi, dtype=np.int64) - source_origin[axis]) % n_grid[axis]
+            for axis, (lo, hi) in enumerate(zip(lower, upper))]
+        boxed = np.ascontiguousarray(source[np.ix_(*indices)])
+        shape = tuple(int(hi - lo) for lo, hi in zip(lower, upper))
+        grid = flex.double(boxed.reshape(-1))
+        grid.reshape(flex.grid(tuple(lower), tuple(upper)))
+        pixels = tuple(float(p) for p in full.pixel_sizes())
+        box_cell = tuple(shape[i] * pixels[i] for i in range(3)) + tuple(
+            unit_cell.parameters()[3:])
+        symmetry = crystal.symmetry(
+            unit_cell=box_cell,
+            space_group_symbol=full.crystal_symmetry().space_group().type().lookup_symbol())
+        return map_manager(
+            map_data=grid,
+            unit_cell_grid=shape,
+            unit_cell_crystal_symmetry=symmetry,
+            wrapping=False)
 
     def rescale(self) -> None:
         """Re-derive bulk solvent and overall scales — the expensive step frozen per frame.

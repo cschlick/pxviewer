@@ -378,7 +378,7 @@ def exercise_the_translation_search_leaves_its_model_untouched():
     before = model.get_sites_cart().deep_copy()
 
     found = DesktopApp._detect_map_model_shift(
-        model, source.map_manager().map_data())
+        model, source.map_manager())
 
     assert approx_equal(tuple(found), (-3.0, 2.0, -1.0), eps=0.15)
     assert approx_equal(model.get_sites_cart().rms_difference(before), 0.0)

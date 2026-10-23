@@ -14,6 +14,7 @@ fall back to a heavy-atom run (``ignore_lack_of_explicit_hydrogens``).
 from __future__ import annotations
 
 import json
+import math
 import struct
 from typing import Any, List, Tuple
 
@@ -143,7 +144,23 @@ def probe_dots_split(model: Any, *, data_manager: Any = None):
 def encode_dots(dots) -> bytes:
     """Pack dots for the wire: ``[u32 n][per dot: f32 loc xyz, f32 spike xyz, u32 rgb]``."""
     parts = [struct.pack("<I", len(dots))]
-    for (lx, ly, lz), (sx, sy, sz), (r, g, b) in dots:
-        rgb = (int(r) << 16) | (int(g) << 8) | int(b)
-        parts.append(struct.pack("<6fI", lx, ly, lz, sx, sy, sz, rgb))
+    for i, dot in enumerate(dots):
+        try:
+            loc, spike, rgb = dot
+            numbers = [float(c) for c in tuple(loc) + tuple(spike)]
+            channels = [int(c) for c in rgb]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"probe dot {i} must be (loc xyz, spike xyz, rgb), got {dot!r}") from exc
+        if len(numbers) != 6 or len(channels) != 3:
+            raise ValueError(
+                f"probe dot {i} must be (loc xyz, spike xyz, rgb), got {dot!r}")
+        if not all(math.isfinite(v) for v in numbers):
+            raise ValueError(f"probe dot {i} has a non-finite coordinate: {dot!r}")
+        if not all(0 <= c <= 255 for c in channels):
+            raise ValueError(f"probe dot {i} has an out-of-range RGB channel: {dot!r}")
+        lx, ly, lz, sx, sy, sz = numbers
+        r, g, b = channels
+        packed_rgb = (r << 16) | (g << 8) | b
+        parts.append(struct.pack("<6fI", lx, ly, lz, sx, sy, sz, packed_rgb))
     return b"".join(parts)

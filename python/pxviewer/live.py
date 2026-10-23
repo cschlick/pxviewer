@@ -68,6 +68,7 @@ import collections
 import dataclasses
 import json
 import math
+import operator
 import struct
 import threading
 import time
@@ -125,6 +126,63 @@ _TAG_LOCALRES = 7  # a second grid that colors the primary map's surface; see vo
 # probe2 dot overlay channels — independently toggleable (full surface vs clashes).
 PROBE_CONTACTS = 0
 PROBE_CLASHES = 1
+_PROBE_CHANNELS = (PROBE_CONTACTS, PROBE_CLASHES)
+
+
+def _finite_vec3(value: Any, label: str) -> List[float]:
+    """Normalize an Angstrom-space 3-vector, refusing malformed wire values."""
+    try:
+        out = [_normalized_finite(c, label) for c in value]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{label} must be a finite 3-vector, got {value!r}") from exc
+    if len(out) != 3:
+        raise ValueError(f"{label} must be a 3-vector, got {value!r}")
+    return out
+
+
+def _normalized_opacity(value: Any, label: str) -> float:
+    """A drawable alpha: finite and inside [0, 1]."""
+    opacity = _normalized_finite(value, label)
+    if not 0.0 <= opacity <= 1.0:
+        raise ValueError(f"{label} must be in [0, 1], got {value!r}")
+    return opacity
+
+
+def _normalized_wire_color(value: Any, label: str) -> str:
+    """A Mol* color the frontend can decode: an SVG name or #rgb/#rrggbb."""
+    text = str(value)
+    if text in _SVG_COLOR_NAMES:
+        return text
+    if (len(text) in (4, 7) and text.startswith("#")
+            and all(c in "0123456789abcdefABCDEF" for c in text[1:])):
+        return text.lower()
+    raise ValueError(f"{label} must be an SVG color name or #rgb/#rrggbb, got {value!r}")
+
+
+def _finite_json(value: Any, label: str) -> Any:
+    """Fail before non-finite numbers become NaN/Infinity in a control message."""
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be JSON-serializable with finite numbers") from exc
+    return value
+
+
+def _normalized_probe_channel(channel: Any) -> int:
+    """The two dot overlays are deliberately exhaustive: no ad-hoc channels."""
+    if isinstance(channel, bool):
+        raise ValueError(f"probe dot channel must be one of {_PROBE_CHANNELS}")
+    try:
+        channel = int(channel)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"probe dot channel must be one of {_PROBE_CHANNELS}, got {channel!r}") from exc
+    if channel not in _PROBE_CHANNELS:
+        raise ValueError(
+            f"probe dot channel must be one of {_PROBE_CHANNELS}, got {channel!r}")
+    return channel
+
 
 ATOM_IDENTITY_CONTRACT = """\
 pxviewer atom-identity contract
@@ -232,6 +290,29 @@ def _normalize_kind(kind: Any) -> str:
     return key
 
 
+def _atom_index(idx: Any, n_atoms: int) -> int:
+    """Normalize a positional atom index without accepting truncation or bools."""
+    if isinstance(idx, bool):
+        raise ValueError(f"atom index {idx!r} is not an integer")
+    try:
+        i = operator.index(idx)
+    except TypeError as exc:
+        raise ValueError(f"atom index {idx!r} is not an integer") from exc
+    if not 0 <= i < n_atoms:
+        raise ValueError(f"atom index {i} out of range [0, {n_atoms})")
+    return i
+
+
+def _pair_parts(pair: Any, label: str) -> tuple:
+    if isinstance(pair, (str, bytes)):
+        raise ValueError(f"{label} pair must be (a, b), got {pair!r}")
+    try:
+        a, b, *rest = pair
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} pair must be (a, b), got {pair!r}") from exc
+    return a, b, rest
+
+
 def _normalize_interactions(interactions: Any, n_atoms: int) -> List[dict]:
     """Coerce a user interaction table into a flat list of contact dicts.
 
@@ -239,37 +320,40 @@ def _normalize_interactions(interactions: Any, n_atoms: int) -> List[dict]:
     or an iterable of ``{kind, a, b, description?}`` dicts. Validates every atom
     index against ``n_atoms`` and every kind against the known set.
     """
-    def _atom(idx: Any) -> int:
-        i = int(idx)
-        if not 0 <= i < n_atoms:
-            raise ValueError(f"atom index {i} out of range [0, {n_atoms})")
-        return i
+    contacts: List[dict] = []
+    seen = set()
 
-    def _contact(kind: Any, a: Any, b: Any, description: Any = None) -> dict:
-        c = {"kind": _normalize_kind(kind), "a": _atom(a), "b": _atom(b)}
+    def _contact(kind: Any, a: Any, b: Any, description: Any = None) -> None:
+        kind = _normalize_kind(kind)
+        a = _atom_index(a, n_atoms)
+        b = _atom_index(b, n_atoms)
+        if a == b:
+            raise ValueError(f"an interaction needs two distinct atoms, got ({a}, {a})")
+        key = (kind, min(a, b), max(a, b))
+        if key in seen:
+            return
+        seen.add(key)
+        c = {"kind": kind, "a": a, "b": b}
         if description is not None:
             c["description"] = str(description)
-        return c
+        contacts.append(c)
 
     if interactions is None:
         return []
 
-    contacts: List[dict] = []
     if isinstance(interactions, dict):
         for kind, pairs in interactions.items():
             for pair in pairs:
-                a, b, *rest = pair
-                contacts.append(_contact(kind, a, b, rest[0] if rest else None))
+                a, b, rest = _pair_parts(pair, "interaction")
+                _contact(kind, a, b, rest[0] if rest else None)
         return contacts
 
     for item in interactions:
         if isinstance(item, dict):
-            contacts.append(
-                _contact(item["kind"], item["a"], item["b"], item.get("description"))
-            )
+            _contact(item["kind"], item["a"], item["b"], item.get("description"))
         else:
             kind, a, b, *rest = item
-            contacts.append(_contact(kind, a, b, rest[0] if rest else None))
+            _contact(kind, a, b, rest[0] if rest else None)
     return contacts
 
 
@@ -300,20 +384,14 @@ def _read_value_column(path: Any) -> np.ndarray:
 
 def _normalize_pairs(pairs: Any, n_atoms: int) -> List[dict]:
     """Coerce clash pairs (tuples or dicts) into validated ``{a, b}`` dicts."""
-    def _atom(idx: Any) -> int:
-        i = int(idx)
-        if not 0 <= i < n_atoms:
-            raise ValueError(f"atom index {i} out of range [0, {n_atoms})")
-        return i
-
     out: List[dict] = []
     seen: set = set()
     for pair in pairs or []:
         if isinstance(pair, dict):
-            a, b = _atom(pair["a"]), _atom(pair["b"])
+            a, b = _atom_index(pair["a"], n_atoms), _atom_index(pair["b"], n_atoms)
         else:
-            a, b, *_ = pair
-            a, b = _atom(a), _atom(b)
+            a, b, _ = _pair_parts(pair, "clash")
+            a, b = _atom_index(a, n_atoms), _atom_index(b, n_atoms)
         if a == b:
             raise ValueError(f"a clash needs two distinct atoms, got ({a}, {a})")
         key = (a, b) if a < b else (b, a)
@@ -527,6 +605,9 @@ class LiveSession:
         self._volume_negative_color: Dict[str, str] = {}
         self._volume_negative_opacity: Dict[str, float] = {}
         self._volume_negative_style: Dict[str, str] = {}
+        # App-bound sessions can validate refs against the scene's real volumes. A
+        # standalone session has no scene registry, so None keeps custom refs legal.
+        self._volume_ref_validator: Optional[Callable[[str], bool]] = None
         # The camera the page last reported, replayed to a reconnected client as a
         # camera-set — a viewport reload is a new page and would otherwise drop the
         # user's framing for a scene-wide refit.
@@ -808,7 +889,7 @@ class LiveSession:
         Deliberately not a reframe: the target and orientation are left alone, so this
         answers "closer, please" without moving what is being looked at. Thread-safe.
         """
-        factor = float(factor)
+        factor = _normalized_finite(factor, "zoom factor")
         if factor <= 0:
             raise ValueError(
                 f"zoom factor must be positive (< 1 in, > 1 out), got {factor}")
@@ -964,6 +1045,7 @@ class LiveSession:
         """
         from .probe import encode_dots
 
+        channel = _normalized_probe_channel(channel)
         dots = list(dots)
         if not dots:
             self.clear_probe_dots(channel=channel)
@@ -981,6 +1063,7 @@ class LiveSession:
         if channel is None:
             self._probe_dots_payloads.clear()
         else:
+            channel = _normalized_probe_channel(channel)
             self._probe_dots_payloads.pop(channel, None)
         message = json.dumps({"type": "dots", "action": "clear", "channel": channel})
         loop = self._send_loop()
@@ -999,18 +1082,34 @@ class LiveSession:
         """
         from .volume_io import encode_map_box
 
+        level = _normalized_finite(level, "map box contour level")
+        if level <= 0:
+            raise ValueError(f"map box contour level must be positive, got {level!r}")
+        normalized_colors = None
+        if colors is not None:
+            try:
+                positive, negative = colors
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "map box colors must be a (positive, negative) pair") from exc
+            normalized_colors = (
+                _normalized_wire_color(positive, "positive map box color"),
+                _normalized_wire_color(negative, "negative map box color"))
+        normalized_style = (_normalized_volume_style(style)
+                            if style is not None else None)
+
         payload = struct.pack("<I", _TAG_MAP) + encode_map_box(
             map_manager, level=level, is_difference=is_difference)
         style_message = None
-        if colors is not None or style is not None:
+        if normalized_colors is not None or normalized_style is not None:
             # The window's look (contour colors, surface/mesh style) — sent as a tiny
             # text message so the binary payload format stays untouched; the viewer
             # keeps it and repaints the standing window if it changed.
             body = {"type": "map_box_style"}
-            if colors is not None:
-                body["positive"], body["negative"] = str(colors[0]), str(colors[1])
-            if style is not None:
-                body["style"] = str(style)
+            if normalized_colors is not None:
+                body["positive"], body["negative"] = normalized_colors
+            if normalized_style is not None:
+                body["style"] = normalized_style
             style_message = json.dumps(body)
         self._last_map_box = payload
         self._map_box_style = style_message
@@ -1084,9 +1183,40 @@ class LiveSession:
         Remembered and re-sent to late viewers, so a reload does not repaint the old scale.
         Thread-safe.
         """
+        normalized_anchors = None
+        if anchors:
+            normalized_anchors = {}
+            for key, value in dict(anchors).items():
+                name = str(key)
+                if name not in ("yellow", "orange", "red"):
+                    raise ValueError(
+                        "hotspot anchors must be named yellow/orange/red, "
+                        f"got {key!r}")
+                stop = _normalized_finite(value, f"hotspot anchor {name}")
+                if not 0.0 <= stop <= 1.0:
+                    raise ValueError(
+                        f"hotspot anchor {name} must be in [0, 1], got {value!r}")
+                normalized_anchors[name] = stop
+        normalized_colors = None
+        if colors:
+            normalized_colors = []
+            for color, stop in colors:
+                value = _normalized_finite(stop, "hotspot color stop")
+                if not 0.0 <= value <= 1.0:
+                    raise ValueError(
+                        f"hotspot color stop must be in [0, 1], got {stop!r}")
+                try:
+                    color = int(color)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"hotspot color must be an RGB integer, got {color!r}") from exc
+                if not 0 <= color <= 0xFFFFFF:
+                    raise ValueError(
+                        f"hotspot color must be an RGB integer, got {color!r}")
+                normalized_colors.append([color, value])
         self._hotspot_anchors = {
-            "anchors": dict(anchors) if anchors else None,
-            "colors": [[int(c), float(s)] for c, s in colors] if colors else None,
+            "anchors": normalized_anchors,
+            "colors": normalized_colors,
         }
         loop = self._send_loop()
         if loop is not None:
@@ -1128,7 +1258,11 @@ class LiveSession:
         reloading client's first build uses it) because unlike the level it has no slot
         in the payload header to patch. Thread-safe.
         """
-        self._localres_downsample = max(1, int(factor))
+        factor = _normalized_finite(factor, "local-resolution downsample")
+        if factor < 1 or factor != int(factor):
+            raise ValueError(
+                f"local-resolution downsample must be an integer >= 1, got {factor!r}")
+        self._localres_downsample = int(factor)
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, json.dumps(
@@ -1159,14 +1293,15 @@ class LiveSession:
         keeps this message stateless: nothing extra to replay, no ordering against the
         payload to get wrong. Thread-safe.
         """
+        iso_level = _normalized_finite(iso_level, "local-resolution contour level")
         if self._last_localres is not None:
             patched = bytearray(self._last_localres)
-            struct.pack_into("<f", patched, 4, float(iso_level))
+            struct.pack_into("<f", patched, 4, iso_level)
             self._last_localres = bytes(patched)
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, json.dumps(
-                {"type": "localres", "action": "level", "value": float(iso_level)}))
+                {"type": "localres", "action": "level", "value": iso_level}))
 
     def set_localres_domain(self, lo: float, hi: float) -> None:
         """Re-map the localres color ramp to ``[lo, hi]`` (Angstrom), in place.
@@ -1176,15 +1311,19 @@ class LiveSession:
         the current mapping -- nothing extra to replay, no ordering to get wrong.
         Connected clients get the numbers and re-map locally. Thread-safe.
         """
+        lo = _normalized_finite(lo, "local-resolution domain low")
+        hi = _normalized_finite(hi, "local-resolution domain high")
+        if not lo < hi:
+            raise ValueError(
+                f"local-resolution domain needs low < high, got ({lo!r}, {hi!r})")
         if self._last_localres is not None:
             patched = bytearray(self._last_localres)
-            struct.pack_into("<ff", patched, 8, float(lo), float(hi))
+            struct.pack_into("<ff", patched, 8, lo, hi)
             self._last_localres = bytes(patched)
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, json.dumps(
-                {"type": "localres", "action": "domain",
-                 "lo": float(lo), "hi": float(hi)}))
+                {"type": "localres", "action": "domain", "lo": lo, "hi": hi}))
 
     def clear_localres_grid(self) -> None:
         """Remove the local-resolution coloring (see :meth:`show_localres_grid`). Thread-safe."""
@@ -1228,7 +1367,11 @@ class LiveSession:
         """Ask the viewer to re-download a volume's map file and swap the density in
         place. The camera and every appearance setting stand — unlike a viewport
         reload. For maps whose backing file was rewritten (re-phasing). Thread-safe."""
-        message = json.dumps({"type": "volume_reload", "ref": str(ref)})
+        ref = str(ref)
+        validator = self._volume_ref_validator
+        if validator is not None and not validator(ref):
+            raise ValueError(f"unknown volume ref {ref!r}")
+        message = json.dumps({"type": "volume_reload", "ref": ref})
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
@@ -1585,14 +1728,27 @@ class LiveSession:
         whole. Thread-safe.
         """
         key = None if ref is None else str(ref)
+        front = _normalized_finite(front, "clip front")
+        back = _normalized_finite(back, "clip back")
+        if not 0.0 <= front <= back <= 1.0:
+            raise ValueError(
+                f"clip slab needs 0 <= front <= back <= 1, got ({front!r}, {back!r})")
+        if radius is not None:
+            radius = _normalized_finite(radius, "clip radius")
+            if radius <= 0:
+                raise ValueError(f"clip radius must be positive, got {radius!r}")
+        if depth is not None:
+            depth = _normalized_finite(depth, "clip depth")
+            if depth <= 0:
+                raise ValueError(f"clip depth must be positive, got {depth!r}")
         clip = {
             "type": "clip", "ref": key,
-            "front": float(front), "back": float(back),
-            "radius": None if radius is None else float(radius),
-            "center": None if center is None else [float(c) for c in center],
+            "front": front, "back": back,
+            "radius": radius,
+            "center": None if center is None else _finite_vec3(center, "clip center"),
         }
         if depth is not None:
-            clip["depth"] = float(depth)
+            clip["depth"] = depth
         if clip["front"] <= 0 and clip["back"] >= 1 and clip["radius"] is None:
             self._clips.pop(key, None)  # nothing to restore
         else:
@@ -1642,9 +1798,13 @@ class LiveSession:
         ``markers`` is ``[{"id": str, "position": [x, y, z]}, ...]``. The viewer hit-tests
         against these to decide a drag is a marker move rather than a molecule tug; it does
         not read the drawn spheres. Thread-safe."""
-        payload = [{"id": str(m["id"]), "position": [float(c) for c in m["position"]]}
+        radius = _normalized_finite(radius, "marker radius")
+        if radius <= 0:
+            raise ValueError(f"marker radius must be positive, got {radius!r}")
+        payload = [{"id": str(m["id"]),
+                    "position": _finite_vec3(m["position"], "marker position")}
                    for m in markers]
-        message = json.dumps({"type": "markers", "markers": payload, "radius": float(radius)})
+        message = json.dumps({"type": "markers", "markers": payload, "radius": radius})
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
@@ -1728,9 +1888,10 @@ class LiveSession:
         ``position`` is a 3-element sequence of Angstrom offsets. Recorded and
         replayed to late clients. Thread-safe: may be called from any thread.
         """
-        x, y, z = position
-        self._volume_position[str(ref)] = [float(x), float(y), float(z)]
-        message = json.dumps({"type": "volume_position", "ref": str(ref), "position": [float(x), float(y), float(z)]})
+        position = _finite_vec3(position, "volume position")
+        self._volume_position[str(ref)] = position
+        message = json.dumps(
+            {"type": "volume_position", "ref": str(ref), "position": position})
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
@@ -1847,14 +2008,16 @@ class LiveSession:
         text. Returns a :class:`Primitive` whose ``id`` removes it later and whose
         ``value``/``degrees`` is the current angle computed in Python.
         """
-        return self._add_primitive("angle", [a, b, c], {"opacity": float(opacity), "label": bool(label)}, id)
+        opacity = _normalized_opacity(opacity, "angle opacity")
+        return self._add_primitive("angle", [a, b, c], {"opacity": opacity, "label": bool(label)}, id)
 
     def add_dihedral(
         self, a: Any, b: Any, c: Any, d: Any, *, opacity: float = 0.35, label: bool = True, id: Optional[str] = None
     ) -> Primitive:
         """Draw a dihedral (torsion) between four atom groups. See :meth:`add_angle`."""
+        opacity = _normalized_opacity(opacity, "dihedral opacity")
         return self._add_primitive(
-            "dihedral", [a, b, c, d], {"opacity": float(opacity), "label": bool(label)}, id
+            "dihedral", [a, b, c, d], {"opacity": opacity, "label": bool(label)}, id
         )
 
     def add_label(self, a: Any, text: str, *, id: Optional[str] = None) -> Primitive:
@@ -2057,6 +2220,18 @@ class LiveSession:
             if lo == hi:
                 hi = lo + 1.0
             domain = (lo, hi)
+        else:
+            try:
+                lo, hi = domain
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"color domain must be a (low, high) pair, got {domain!r}") from exc
+            lo = _normalized_finite(lo, "color domain low")
+            hi = _normalized_finite(hi, "color domain high")
+            if not lo < hi:
+                raise ValueError(
+                    f"color domain needs low < high, got ({lo!r}, {hi!r})")
+            domain = (lo, hi)
 
         # The per-atom values go over the wire as a compact binary message (f32,
         # NaN = missing), keyed so the representation JSON can stay small — this is
@@ -2123,7 +2298,10 @@ class LiveSession:
         sel = self._as_selection(atoms)
         message: dict = {"type": "focus", "atoms": _encode_index_set(sel.indices)}
         if distance is not None:
-            message["distance"] = float(distance)
+            distance = _normalized_finite(distance, "focus distance")
+            if distance <= 0:
+                raise ValueError(f"focus distance must be positive, got {distance!r}")
+            message["distance"] = distance
         elif frame:
             message["frame"] = True
         self._send_control(message)
@@ -2283,7 +2461,7 @@ class LiveSession:
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(
-                self._broadcast_text, json.dumps(message))
+                self._broadcast_text, json.dumps(message, allow_nan=False))
 
     def _next_primitive_id(self, kind: str) -> str:
         with self._lock:
@@ -2323,9 +2501,9 @@ class LiveSession:
         if on is not None:
             spec["on"] = _encode_index_set(self._as_selection(on).indices)
         if opacity is not None:
-            spec["opacity"] = float(opacity)
+            spec["opacity"] = _normalized_opacity(opacity, "representation opacity")
         if params:
-            spec["params"] = params
+            spec["params"] = _finite_json(params, "representation params")
         return spec
 
     def _send_representations(self) -> None:
@@ -2372,6 +2550,7 @@ class LiveSession:
         for group in groups:
             if not group:
                 raise ValueError(f"each {kind} vertex needs at least one atom")
+        options = _finite_json(dict(options), f"{kind} options")
         pid = primitive_id if primitive_id is not None else self._next_primitive_id(kind)
         message = {
             "type": "primitive",

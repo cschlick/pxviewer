@@ -12,7 +12,7 @@ import contextlib
 import os
 import sys
 
-from libtbx.test_utils import approx_equal
+from libtbx.test_utils import approx_equal, raises
 
 from pxviewer.regression.tst_utils import (_exercise_selected, have, skip,
     tmp_dir)
@@ -244,6 +244,32 @@ def exercise_a_live_session_streams_and_replays_the_map_box():
             asyncio.run(scenario())
         finally:
             session.stop()
+
+
+def exercise_a_map_box_rejects_bad_controls_without_losing_the_box():
+    """The box is replayed to every later viewport, so a rejected restyle must not
+    replace good state with a malformed wire command."""
+    from pxviewer import LiveSession
+
+    with engine() as (engine_obj, model):
+        moved, center = displaced(model)
+        box = engine_obj.recompute_local(center, radius=5.0, xray_structure=moved)
+        live = LiveSession.from_sites([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
+        try:
+            live.show_map_box(box, level=3.0, colors=("green", "red"), style="mesh")
+            payload, style = live._last_map_box, live._map_box_style
+            for call in (
+                    lambda: live.show_map_box(box, level=float("nan")),
+                    lambda: live.show_map_box(box, level=0.0),
+                    lambda: live.show_map_box(box, style="nonsense"),
+                    lambda: live.show_map_box(box, colors=("green",)),
+                    lambda: live.show_map_box(box, colors=("green", "not-a-color"))):
+                with raises(ValueError):
+                    call()
+            assert live._last_map_box == payload
+            assert live._map_box_style == style
+        finally:
+            live.stop()
 
 
 def run():

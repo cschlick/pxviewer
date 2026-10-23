@@ -68,13 +68,18 @@ def exercise_interactions_accept_tuple_and_dict_forms():
 def exercise_interactions_reject_a_bad_index_or_kind():
     """Either would reach the viewer and draw nothing, with nothing said about why."""
     with session() as live:
-        with raises(ValueError) as e:
-            live.set_interactions({"hydrogen-bond": [(0, 999)]})
-        assert "out of range" in str(e.value)
-
-        with raises(ValueError) as e:
-            live.set_interactions([("not-a-bond", 0, 1)])
-        assert "unknown interaction kind" in str(e.value)
+        live.set_interactions({"hydrogen-bond": [(0, 1)]})
+        before = list(live._interactions_contacts)
+        for payload in (
+            {"hydrogen-bond": [(0, 999)]},
+            {"hydrogen-bond": [(0, 0)]},
+            {"hydrogen-bond": ["12"]},
+            [("not-a-bond", 0, 1)],
+            [("hydrogen-bond", 0, 1.9)],
+        ):
+            with raises(ValueError):
+                live.set_interactions(payload)
+        assert live._interactions_contacts == before
 
 
 def exercise_clearing_interactions_reaches_the_client():
@@ -147,6 +152,12 @@ def exercise_clashes_are_validated_and_deduped():
             live.set_clashes([(1, 1)])
         assert "two distinct atoms" in str(e.value)
 
+        before = list(live._clashes)
+        for payload in (["12"], [(0, 1.9)]):
+            with raises(ValueError):
+                live.set_clashes(payload)
+        assert live._clashes == before
+
 
 def exercise_clashes_reach_the_client_and_can_be_cleared():
     with session() as live:
@@ -175,6 +186,33 @@ def exercise_clashes_are_replayed_to_a_late_client():
 
 
 # -- probe dots ---------------------------------------------------------------
+
+
+def exercise_invalid_probe_dots_and_channels_are_rejected():
+    """A malformed dot is binary garbage the page cannot name; a new channel would be
+    an overlay nothing knows how to clear."""
+    with session() as live:
+        with raises(ValueError):
+            live.show_probe_dots([((float("nan"), 0, 0), (0, 0, 0), (0, 255, 0))])
+        with raises(ValueError):
+            live.show_probe_dots([((0, 0, 0), (0, 0, 0), (300, 0, 0))])
+        with raises(ValueError):
+            live.show_probe_dots([((0, 0, 0), (0, 0, 0), (0, 255, 0))], channel=7)
+        with raises(ValueError):
+            live.clear_probe_dots(channel=7)
+        assert live._probe_dots_payloads == {}
+
+
+def exercise_nonfinite_primitive_opacity_is_rejected():
+    """The option becomes a primitive's replay state, so validate before storing it."""
+    with session() as live:
+        before = dict(live._primitives)
+        for opacity in (float("nan"), -0.1, 1.1):
+            with raises(ValueError):
+                live.add_angle(0, 1, 2, opacity=opacity)
+            with raises(ValueError):
+                live.add_dihedral(0, 1, 2, 3, opacity=opacity)
+        assert live._primitives == before
 
 
 def exercise_probe_dot_channels_are_independent():

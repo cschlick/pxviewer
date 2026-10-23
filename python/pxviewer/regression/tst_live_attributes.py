@@ -157,6 +157,30 @@ def exercise_the_domain_is_taken_from_the_finite_values():
         assert live._representations[rid]["attribute"]["domain"] == [10.0, 40.0]
 
 
+def exercise_a_bad_domain_does_not_replace_the_representations():
+    """A domain goes straight into JSON; NaN/Infinity or a reversed range would be
+    silently dropped by the browser after this session had already recorded it."""
+    with session() as live:
+        live.color_by([0.0, 1.0, 2.0, 3.0], domain=(0, 3))
+        before = dict(live._representations)
+        for domain in ((3, 0), (float("nan"), 1), (0, float("inf")), (0, 1, 2)):
+            with raises(ValueError):
+                live.color_by([0.0, 1.0, 2.0, 3.0], domain=domain)
+        assert live._representations == before
+
+
+def exercise_nonfinite_representation_controls_are_rejected():
+    with session() as live:
+        live.add_representation("spacefill", opacity=0.5)
+        before = dict(live._representations)
+        for opacity in (float("nan"), float("inf"), -0.1, 1.1):
+            with raises(ValueError):
+                live.add_representation("spacefill", opacity=opacity)
+        with raises(ValueError):
+            live.add_representation("spacefill", params={"size": float("nan")})
+        assert live._representations == before
+
+
 def exercise_a_missing_value_survives_as_nan():
     """nan means "not computed for this atom" -- Q-score leaves it on every hydrogen --
     and the theme draws those in its missing color. Encoding it as a number would paint
