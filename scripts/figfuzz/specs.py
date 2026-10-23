@@ -1278,6 +1278,64 @@ def corpus(data_dir, seed=0):
               "types must fail before kernel work, jobs, or filesystem "
               "writes; valid calls must report honest scene state.",
               expect={"models": 1}),
+
+        _spec("u01-view-document-boundaries", "Saved-view file boundaries",
+              f"Load {p('zn_site.pdb')}. Exercise viewstate.save_view and "
+              "load_view with valid and malformed paths/documents. Non-path "
+              "values, directories, missing parents, non-boolean bundle_data, "
+              "bad JSON, wrong format/version and malformed object lists must "
+              "fail before creating files or replacing the current scene; a "
+              "valid saved view must still round-trip.",
+              expect={"models": 1}),
+
+        _spec("u02-attribute-io-boundaries", "Attribute and CIF boundaries",
+              f"Load {p('zn_site.pdb')}. Exercise session.set_attribute, "
+              "load_attribute_text, write_cif and color_by with valid and "
+              "malformed names, values, paths and attribute payloads. "
+              "Coercible strings/booleans, wrong lengths, missing files, "
+              "directories and malformed mappings must fail before registry "
+              "or filesystem mutation; valid attributes must color and "
+              "round-trip.",
+              expect={"models": 1}),
+
+        _spec("u03-hotspot-import-boundaries", "Hotspot import controls",
+              f"Load {p('zn_site.pdb')}. Exercise open_hotspot_volume, "
+              "set_hotspot_field_metric, show_hotspot_field and "
+              "set_hotspot_threshold/opacity with malformed paths, model ids, "
+              "styles, metrics and numeric thresholds. Invalid calls must "
+              "fail before concern/hotspot/model state changes or viewer "
+              "commands; a valid imported field must still switch metric "
+              "and style honestly.",
+              expect={"models": 1}),
+
+        _spec("u04-job-demo-boundaries", "Background and demo arguments",
+              f"Load {p('zn_site.pdb')}. Exercise run_background, "
+              "invoke_on_gui, stop_perf_capture, load_model_demo, "
+              "load_ligand_fitting_demo, load_real_space_refinement_demo and "
+              "fetch_map_model_pair with malformed work, callbacks, names, "
+              "identifiers, flags, numeric limits and displacements. Bad "
+              "arguments must fail before busy state, threads, jobs or scene "
+              "mutation; valid work must report job_state honestly.",
+              expect={"models": 1}),
+
+        _spec("u05-session-factory-boundaries", "Session construction boundaries",
+              f"Load {p('zn_site.pdb')}. Exercise LiveSession.from_model_file, "
+              "from_sites, add_label and session_for/model/session accessors "
+              "with malformed paths, sites, labels, text and ids. Bad "
+              "arguments must raise typed errors before session/primitive "
+              "state changes; valid factories and labels still work.",
+              expect={"models": 1}),
+
+        _spec("u06-object-lifecycle-boundaries", "Removal and lookup boundaries",
+              f"Load {p('zn_site.pdb')} and staged pairmap.mrc. Exercise "
+              "remove_model, remove_volume, remove_reflections, remove_group, "
+              "set_active_model, session_for, model_mmm, map_for_model and "
+              "reflections_for_model with malformed or stale ids. Bad calls "
+              "must fail without silently no-oping or mutating registries; "
+              "valid removals and lookups must keep status/group truth.",
+              stage=[{"path": "pairmap.mrc", "kind": "blob",
+                      "shape": (32, 32, 32), "seed": 17}],
+              expect={"models": 1, "volumes": 1}),
     ]
     return specs
 

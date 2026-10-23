@@ -108,6 +108,16 @@ def exercise_label_has_no_value():
     assert p.value is None
 
 
+def exercise_label_text_is_text_not_str_coercion():
+    s = session()
+    s.add_label(2, "kept")
+    before = dict(s._primitives)
+    for text in (None, 3, True, "", ["x"], {"x": 1}):
+        with raises(ValueError):
+            s.add_label(2, text)
+    assert s._primitives == before
+
+
 def exercise_a_group_measures_from_its_centroid():
     # atom 0 to the centroid of {2, 3}, which is the midpoint (1, 1, 0.5).
     p = session().add_distance(0, [2, 3])

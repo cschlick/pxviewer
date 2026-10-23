@@ -202,6 +202,48 @@ def exercise_representation_ids_are_real_and_unique():
         assert rid not in live._representations
 
 
+def exercise_malformed_attributes_do_not_register_or_write():
+    """A path is a path, not a file descriptor; a name is a CIF tag suffix, not
+    anything ``str()`` can print; and values are 1-D numeric rows aligned to atoms."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    with session() as live:
+        before = dict(live._attributes)
+        for name in (None, 3, True, "", " ", "bad name", "bad\x00name"):
+            with raises(ValueError):
+                live.set_attribute(name, [0.0, 1.0, 2.0, 3.0])
+        for values in (
+            None, 3, True, "score", [True] * 4, ["0"] * 4,
+            np.zeros((2, 2)), np.zeros(4, dtype=object),
+        ):
+            with raises(ValueError):
+                live.set_attribute("score", values)
+        assert live._attributes == before
+
+        live.set_attribute("score", [0.0, 1.0, float("nan"), 3.0])
+        for path in (None, 3, True, "", "missing.txt", Path("."), "has\0nul.txt"):
+            with raises(ValueError):
+                live.load_attribute_text("other", path)
+            with raises(ValueError):
+                live.load_attributes(path)
+        assert set(live._attributes) == {"score"}
+
+        with tempfile.TemporaryDirectory() as work:
+            out = os.path.join(work, "out.cif")
+            live.write_cif(out, attributes=["score"])
+            assert os.path.getsize(out) > 0
+            for path in (None, 3, True, "", work,
+                         os.path.join(work, "missing", "out.cif"), "has\0nul"):
+                with raises(ValueError):
+                    live.write_cif(path)
+            for attributes in ("score", [None], {"bad name": [0.0] * 4},
+                               {"score": "missing"}, {"score": [True] * 4}):
+                with raises(ValueError):
+                    live.write_cif(out, attributes=attributes)
+
+
 def exercise_a_missing_value_survives_as_nan():
     """nan means "not computed for this atom" -- Q-score leaves it on every hydrogen --
     and the theme draws those in its missing color. Encoding it as a number would paint

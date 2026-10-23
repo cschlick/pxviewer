@@ -86,7 +86,12 @@ from .volume import (
     _normalized_volume_opacity,
     _normalized_volume_style,
 )
-from .cctbx_io import ModelData
+from .cctbx_io import (
+    ModelData,
+    _normalized_attribute_name,
+    _normalized_input_path,
+    _normalized_output_path,
+)
 
 __all__ = ["LiveSession", "Selection", "Primitive", "ComponentExpression", "ATOM_IDENTITY_CONTRACT"]
 
@@ -211,6 +216,21 @@ def _strict_bool(value: Any, label: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{label} must be a bool, got {value!r}")
     return value
+
+
+def _normalized_attribute_values(values: Any, n_atoms: int, name: Any = "attribute") -> np.ndarray:
+    """A one-dimensional numeric per-atom array; ``nan`` remains allowed."""
+    try:
+        raw = np.asarray(values)
+    except Exception as exc:
+        raise ValueError(f"{name!r} must be a one-dimensional numeric array") from exc
+    if raw.ndim != 1 or raw.dtype == bool or raw.dtype.kind not in "iuf":
+        raise ValueError(f"{name!r} must be a one-dimensional numeric array")
+    arr = raw.astype(float, copy=False)
+    if arr.shape[0] != n_atoms:
+        raise ValueError(
+            f"{name!r} has {arr.shape[0]} values but the structure has {n_atoms} atoms")
+    return arr
 
 
 def _wire_atom_index(value: Any, n_atoms: int, label: str) -> int:
@@ -1040,6 +1060,10 @@ class LiveSession:
         model is retained, so selection uses cctbx's own machinery and polymer
         models render as cartoon.
         """
+        required = ("get_model_input", "get_hierarchy", "get_sites_cart")
+        if model is None or any(not callable(getattr(model, name, None))
+                                for name in required):
+            raise ValueError("from_cctbx_model needs an mmtbx model manager")
         return cls(ModelData.from_model(model))
 
     @classmethod
@@ -2534,7 +2558,9 @@ class LiveSession:
 
     def add_label(self, a: Any, text: str, *, id: Optional[str] = None) -> Primitive:
         """Draw a floating text label at an atom group's position."""
-        return self._add_primitive("label", [a], {"text": str(text)}, id)
+        if not isinstance(text, str) or not text:
+            raise ValueError(f"label text must be a non-empty string, got {text!r}")
+        return self._add_primitive("label", [a], {"text": text}, id)
 
     def remove_primitive(self, primitive_id: str) -> None:
         """Remove a primitive (angle/distance/dihedral/label) by its id. Thread-safe."""
@@ -2633,12 +2659,9 @@ class LiveSession:
         ``bfactor`` and ``occupancy`` are always available from the topology and
         need not be registered.
         """
-        arr = np.asarray(values, dtype=float).reshape(-1)
-        if arr.shape[0] != self._n_atoms:
-            raise ValueError(
-                f"attribute {name!r} has {arr.shape[0]} values but the structure has {self._n_atoms} atoms"
-            )
-        self._attributes[str(name)] = arr
+        name = _normalized_attribute_name(name)
+        self._attributes[name] = _normalized_attribute_values(
+            values, self._n_atoms, name)
 
     def attributes(self) -> List[str]:
         """The attributes available to :meth:`color_by` (registered + built-in)."""
@@ -2661,6 +2684,7 @@ class LiveSession:
             raise ValueError("load_attributes needs a model-backed session")
         from . import cctbx_io
 
+        path = _normalized_input_path(path, "attribute CIF path")
         loaded = cctbx_io.attributes_from_cif(path, self._data.model)
         for name, values in loaded.items():
             self.set_attribute(name, values)
@@ -2675,13 +2699,11 @@ class LiveSession:
         mmCIF column when you just have a column of numbers in atom order. Returns
         the attribute name.
         """
+        name = _normalized_attribute_name(name)
+        path = _normalized_input_path(path, "attribute text path")
         values = _read_value_column(path)
-        if values.shape[0] != self._n_atoms:
-            raise ValueError(
-                f"{path} has {values.shape[0]} values but the structure has {self._n_atoms} atoms"
-            )
         self.set_attribute(name, values)
-        return str(name)
+        return name
 
     def write_cif(self, path: Any, *, attributes: Any = None) -> None:
         """Write the model, plus per-atom attributes, to an mmCIF file.
@@ -2695,12 +2717,17 @@ class LiveSession:
             raise ValueError("write_cif needs a model-backed session")
         from . import cctbx_io
 
+        path = _normalized_output_path(path, "attribute CIF path")
         if attributes is None:
-            resolved = {n: self._resolve_attribute(n) for n in self._attributes}
-        elif isinstance(attributes, dict):
-            resolved = {str(n): self._resolve_attribute(v) for n, v in attributes.items()}
+            selected = {(_normalized_attribute_name(n)): n for n in self._attributes}
+        elif isinstance(attributes, Mapping):
+            selected = {_normalized_attribute_name(n): v for n, v in attributes.items()}
         else:
-            resolved = {str(n): self._resolve_attribute(n) for n in attributes}
+            if isinstance(attributes, (str, bytes)) or not hasattr(attributes, "__iter__"):
+                raise ValueError("attributes must be a name sequence or mapping")
+            selected = {_normalized_attribute_name(n): n for n in attributes}
+        resolved = {name: self._resolve_attribute(value)
+                    for name, value in selected.items()}
         cctbx_io.write_model_with_attributes(self._data.model, resolved, path)
 
     def _resolve_attribute(self, attribute: Any) -> np.ndarray:
@@ -2720,10 +2747,7 @@ class LiveSession:
                 f"unknown attribute {attribute!r}; register it with set_attribute() "
                 f"or use 'bfactor' / 'occupancy'"
             )
-        arr = np.asarray(attribute, dtype=float).reshape(-1)
-        if arr.shape[0] != self._n_atoms:
-            raise ValueError(f"attribute has {arr.shape[0]} values but the structure has {self._n_atoms} atoms")
-        return arr
+        return _normalized_attribute_values(attribute, self._n_atoms)
 
     def color_by(
         self,

@@ -28,8 +28,15 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional
+
+from .cctbx_io import (
+    _normalized_filesystem_path,
+    _normalized_input_path,
+    _normalized_output_path,
+)
 
 VIEW_FORMAT = "pxviewer-view"
 VIEW_VERSION = 1
@@ -59,9 +66,14 @@ def save_view(app, path, *, bundle_data: bool = True) -> dict:
     directly so a view captures *everything* the scene knows, not just what a
     pane last touched.
     """
-    path = Path(path)
+    if not isinstance(bundle_data, bool):
+        raise ValueError(f"bundle_data must be a bool, got {bundle_data!r}")
+    path = _normalized_filesystem_path(path, "view path")
+    if path.is_dir():
+        raise ValueError(f"view path is a directory: {path}")
     if not str(path).endswith(".json"):
         path = path.with_suffix(VIEW_SUFFIX)
+    path = _normalized_output_path(path, "view path")
     data_dir = _data_dir(path)
     objects = []
     for entry in app._models:
@@ -86,7 +98,7 @@ def save_view(app, path, *, bundle_data: bool = True) -> dict:
         "format": VIEW_FORMAT,
         "version": VIEW_VERSION,
         "saved": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "bundle_data": bool(bundle_data),
+        "bundle_data": bundle_data,
         "camera": camera,
         "background": background,
         "active": app._active_model_id,
@@ -95,7 +107,6 @@ def save_view(app, path, *, bundle_data: bool = True) -> dict:
         # drops them loses part of what it was saved to show (figfuzz l04).
         "markers": [dict(m) for m in app._markers],
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(doc, indent=2))
     return doc
 
@@ -248,6 +259,49 @@ def _volume_data(app, entry, path, data_dir, bundle_data) -> Optional[str]:
 
 # -- load ----------------------------------------------------------------------
 
+def _validated_view_document(doc, path: Path) -> dict:
+    """Reject malformed view state before a restore can clear the scene."""
+    if not isinstance(doc, Mapping):
+        raise ValueError(f"{path.name} is not a pxviewer view document")
+    if doc.get("format") != VIEW_FORMAT:
+        raise ValueError(f"{path.name} is not a pxviewer view file")
+    version = doc.get("version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        raise ValueError(f"{path.name} has no valid view version")
+    if version > VIEW_VERSION:
+        raise ValueError(
+            f"{path.name} is a newer view format (version {version})")
+    objects = doc.get("objects")
+    if not isinstance(objects, list):
+        raise ValueError(f"{path.name} has a malformed objects list")
+    for i, spec in enumerate(objects):
+        if not isinstance(spec, Mapping):
+            raise ValueError(f"{path.name} object {i} is not an object specification")
+        if not isinstance(spec.get("id"), str) or not spec["id"]:
+            raise ValueError(f"{path.name} object {i} has no valid id")
+        if not isinstance(spec.get("kind"), str) or not spec["kind"]:
+            raise ValueError(f"{path.name} object {i} has no valid kind")
+        source = spec.get("source")
+        if source is not None and not isinstance(source, Mapping):
+            raise ValueError(f"{path.name} object {i} has a malformed source")
+        data = spec.get("data")
+        if data is not None:
+            if not isinstance(data, str) or not data or "\0" in data:
+                raise ValueError(f"{path.name} object {i} has a malformed data path")
+            rel = Path(data)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"{path.name} object {i} data path escapes the view")
+    markers = doc.get("markers")
+    if markers is not None:
+        if (not isinstance(markers, list)
+                or any(not isinstance(m, Mapping) for m in markers)):
+            raise ValueError(f"{path.name} has a malformed markers list")
+    active = doc.get("active")
+    if active is not None and not isinstance(active, str):
+        raise ValueError(f"{path.name} has a malformed active object id")
+    return dict(doc)
+
+
 def load_view(app, path) -> dict:
     """Restore a saved view into ``app``. Returns ``{spec_id: new_id}``.
 
@@ -255,19 +309,15 @@ def load_view(app, path) -> dict:
     and missing data raises on the object that names it, leaving the rest of
     the view to restore around it.
     """
-    path = Path(path)
+    path = _normalized_filesystem_path(path, "view path")
     if not path.is_file() and not str(path).endswith(".json"):
         # save_view('scene') writes 'scene.pxview.json' — take the bare name too
         # rather than a FileNotFoundError on a path save accepted (figfuzz n05).
         suffixed = path.with_suffix(VIEW_SUFFIX)
         if suffixed.is_file():
             path = suffixed
-    doc = json.loads(path.read_text())
-    if doc.get("format") != VIEW_FORMAT:
-        raise ValueError(f"{path.name} is not a pxviewer view file")
-    if int(doc.get("version") or 0) > VIEW_VERSION:
-        raise ValueError(
-            f"{path.name} is a newer view format (version {doc['version']})")
+    path = _normalized_input_path(path, "view path")
+    doc = _validated_view_document(json.loads(path.read_text()), path)
 
     app.stop_demo()
     id_map = {}

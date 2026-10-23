@@ -135,6 +135,36 @@ def exercise_a_manifest_imports_without_running_analysis():
             dispose(app)
 
 
+def exercise_import_preflight_preserves_an_imported_field():
+    """A bad style, path, model id or threshold is refused before the import
+    clears the concern already on screen."""
+    with tmp_dir() as work:
+        manifest = write_manifest(work)
+        app, mid = _app_with_model()
+        try:
+            app.open_hotspot_volume(manifest, mid)
+            entry = app._model_entry(mid)
+            before = (entry.get("concern"), entry.get("concern_metric"),
+                      entry.get("hotspot_cloud"), app._hotspot_knee)
+            for call in (
+                lambda: app.open_hotspot_volume(manifest, mid, style="nonsense"),
+                lambda: app.open_hotspot_volume(None, mid),
+                lambda: app.open_hotspot_volume(manifest, "model-99"),
+                lambda: app.set_hotspot_threshold(mid, float("nan")),
+                lambda: app.set_hotspot_threshold(mid, -0.1),
+                lambda: app.set_hotspot_threshold(mid, 1.1),
+                lambda: app.set_hotspot_threshold("", 0.5),
+                lambda: app.set_hotspot_field_metric(None, mid),
+            ):
+                with raises(ValueError):
+                    call()
+            after = (entry.get("concern"), entry.get("concern_metric"),
+                     entry.get("hotspot_cloud"), app._hotspot_knee)
+            assert after == before
+        finally:
+            dispose(app)
+
+
 def exercise_importing_concern_drops_a_computed_score():
     """The two scales must never be on screen together.
 

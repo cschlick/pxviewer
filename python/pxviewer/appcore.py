@@ -866,6 +866,13 @@ class AppCore:
         Not for the silent background work (restraint warm-up) or the continuous interactive
         loops (tug), which the user did not ask for and should not see a spinner for.
         """
+        if not callable(work):
+            raise ValueError(f"background work must be callable, got {work!r}")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"background job name must be a non-empty string, got {name!r}")
+        if not isinstance(label, str) or not label:
+            raise ValueError(f"background job label must be a non-empty string, got {label!r}")
+
         def wrapped() -> None:
             try:
                 work()
@@ -2518,7 +2525,9 @@ class AppCore:
         from . import concern
         from .volume_io import VolumeData
 
-        entry = self._model_entry(mid or self._active_model_id)
+        if style not in ("cloud", "contour"):
+            raise ValueError("hotspot field style must be 'cloud' or 'contour'")
+        entry = self._model_entry(self._active_model_id if mid is None else mid)
         if entry is None:
             raise ValueError("load a model first")
         imported = concern.read_fields(path, VolumeData)
@@ -2611,7 +2620,9 @@ class AppCore:
         Validation tab), so no UI drives this — a field-picker dropdown was shipped
         and removed as redundant concept surface.
         """
-        entry = self._model_entry(mid or self._active_model_id)
+        if not isinstance(metric, str) or not metric:
+            raise ValueError(f"hotspot field metric must be a non-empty string, got {metric!r}")
+        entry = self._model_entry(self._active_model_id if mid is None else mid)
         if entry is None:
             raise ValueError("load a model first")
         imported = entry.get("concern")
@@ -2666,7 +2677,7 @@ class AppCore:
         a fixed domain, so a color means the same thing in every structure and metric.
         """
         on = self._boolean(on, "hotspot field visibility")
-        entry = self._model_entry(mid or self._active_model_id)
+        entry = self._model_entry(self._active_model_id if mid is None else mid)
         if entry is None:
             raise ValueError("load a model first")
         if style not in ("cloud", "contour"):
@@ -2764,19 +2775,16 @@ class AppCore:
         format differs: the cloud's opacity knee is a fraction of the streamed grid, and the
         legacy grid is streamed pre-divided by the severity cap.
         """
-        entry = self._model_entry(mid or self._active_model_id)
+        entry = self._model_entry(self._active_model_id if mid is None else mid)
         if entry is None:
-            return
+            raise ValueError("load a model first")
         from . import concern, hotspots
 
         imported = entry.get("concern")
-        level = float(level)
-        if not math.isfinite(level):
-            raise ValueError("hotspot threshold must be finite")
-        if imported is not None:
-            level = min(1.0, max(0.0, level))
-        else:
-            level = min(hotspots.SEVERITY_CAP, max(0.0, level))
+        level = _normalized_finite(level, "hotspot threshold")
+        cap = 1.0 if imported is not None else hotspots.SEVERITY_CAP
+        if not 0.0 <= level <= cap:
+            raise ValueError(f"hotspot threshold must be in [0, {cap:g}], got {level!r}")
         self._hotspot_knee = level
         if entry.get("hotspot_cloud"):
             entry["session"].set_hotspot_opacity(
@@ -4489,6 +4497,8 @@ class AppCore:
         import json as _json
         import tempfile
 
+        if on_saved is not None and not callable(on_saved):
+            raise ValueError(f"performance callback must be callable or None, got {on_saved!r}")
         run_js = getattr(self._viewport, "run_javascript", None)
         if run_js is None:
             self._status("performance capture needs a live viewport")
@@ -5872,6 +5882,8 @@ class AppCore:
 
     def remove_model(self, mid: str) -> None:
         """Unload a model: stop its session and drop it from the viewport."""
+        if mid is None:
+            raise ValueError("model id must be a non-empty string, got None")
         entry = self._model_entry(mid)
         if entry is None:
             return
@@ -5904,9 +5916,9 @@ class AppCore:
             self._rebind_kernel_session()
         self._prune_group(entry["group"])
         self._reload_viewport()
-        self._emit_loaded_changed()
         if dropped:
             self._emit_scene_selection()
+        self._emit_loaded_changed()
 
 
     # -- volumes --
@@ -6105,6 +6117,8 @@ class AppCore:
 
 
     def remove_volume(self, vid: str) -> None:
+        if vid is None:
+            raise ValueError("volume id must be a non-empty string, got None")
         entry = self._volume_entry(vid)
         if entry is None:
             return
@@ -6297,12 +6311,10 @@ class AppCore:
                 raise ValueError(f"pdb_id must be a PDB accession, got {pdb_id!r}")
             pdb_id = pdb_id.strip().lower()
         if emdb_number is not None:
-            if isinstance(emdb_number, bool):
+            if not isinstance(emdb_number, str) or not emdb_number.strip():
                 raise ValueError(
                     f"emdb_number must be an EMDB accession, got {emdb_number!r}")
-            emdb_number = str(emdb_number).strip()
-            if not emdb_number:
-                raise ValueError("emdb_number must be an EMDB accession")
+            emdb_number = emdb_number.strip()
         if not (pdb_id or emdb_number):
             raise ValueError("a PDB id or EMDB number is needed for local resolution")
         target = (self._normalized_work_dir(work_dir, "resolution work directory")
@@ -6865,12 +6877,10 @@ class AppCore:
                 raise ValueError(f"pdb_id must be a PDB accession, got {pdb_id!r}")
             pdb_id = pdb_id.strip().lower()
         if emdb_number is not None:
-            if isinstance(emdb_number, bool):
+            if not isinstance(emdb_number, str) or not emdb_number.strip():
                 raise ValueError(
                     f"emdb_number must be an EMDB accession, got {emdb_number!r}")
-            emdb_number = str(emdb_number).strip()
-            if not emdb_number:
-                raise ValueError("emdb_number must be an EMDB accession")
+            emdb_number = emdb_number.strip()
         if any(e in ("model", "reflections") for e in entities) and not pdb_id:
             raise ValueError("a PDB id is needed for the model or reflections")
         if "map" in entities and not (emdb_number or pdb_id):
@@ -6925,6 +6935,8 @@ class AppCore:
 
     def remove_reflections(self, rid: str) -> None:
         """Unload a reflection file. Nothing is drawn from it, so nothing to reload."""
+        if rid is None:
+            raise ValueError("reflections id must be a non-empty string, got None")
         entry = self._reflection_entry(rid)
         if entry is None:
             return
@@ -7235,7 +7247,11 @@ class AppCore:
 
     def session_for(self, mid: Optional[str]):
         """The LiveSession for a model id (or None) — used by the atoms table."""
-        entry = self._model_entry(mid, missing_ok=True) if mid else None
+        if mid is None:
+            return None
+        if not isinstance(mid, str) or not mid:
+            raise ValueError(f"model id must be a non-empty string or None, got {mid!r}")
+        entry = self._model_entry(mid, missing_ok=True)
         return entry["session"] if entry else None
 
 
@@ -7277,6 +7293,8 @@ class AppCore:
         """Run ``fn`` on the Qt thread; returns a ``Future`` for its result."""
         from concurrent.futures import Future
 
+        if not callable(fn):
+            raise ValueError(f"GUI work must be callable, got {fn!r}")
         fut = Future()
         self._gui_invoker.run_job.emit((fn, fut))
         return fut
@@ -7358,6 +7376,7 @@ class AppCore:
         through cctbx's map_manager. To load a map + model *as a group*, use
         :meth:`load_files` with both paths.
         """
+        path = _normalized_input_path(path, "input path")
         kind = file_kind(path)
         if kind == "volume":
             return self._load_volume_file(path)
@@ -7369,7 +7388,15 @@ class AppCore:
     def load_files(self, paths) -> str:
         """Load one or more files. A single file loads individually; several are
         handed to cctbx as one ``map_model_manager`` and shown as a group."""
-        paths = [str(p) for p in paths]
+        if isinstance(paths, (str, bytes, Mapping)):
+            raise ValueError("load_files expects a collection of filesystem paths")
+        try:
+            supplied = list(paths)
+        except TypeError as exc:
+            raise ValueError("load_files expects a collection of filesystem paths") from exc
+        if not supplied:
+            raise ValueError("load_files needs at least one path")
+        paths = [_normalized_input_path(p, "input path") for p in supplied]
         if len(paths) == 1:
             return self.load_file(paths[0])
         return self._load_group(paths)
@@ -7938,6 +7965,9 @@ class AppCore:
         import os
         import tempfile
 
+        d_min = _normalized_finite(d_min, "demo resolution limit")
+        if d_min <= 0:
+            raise ValueError(f"demo resolution limit must be positive, got {d_min!r}")
         self.stop_demo()
         self._reset_interactions()
 
@@ -7987,6 +8017,12 @@ class AppCore:
         perception (ball-and-stick renders as noise). The tutorial fetches a real
         deposited pair and displaces one segment rigidly instead
         (fetch_map_model_pair)."""
+        d_min = _normalized_finite(d_min, "demo resolution limit")
+        if d_min <= 0:
+            raise ValueError(f"demo resolution limit must be positive, got {d_min!r}")
+        shake = _normalized_finite(shake, "demo shake distance")
+        if shake < 0:
+            raise ValueError(f"demo shake distance must be non-negative, got {shake!r}")
         self.stop_demo()
         self._reset_interactions()
 
@@ -8041,6 +8077,30 @@ class AppCore:
         density.)
         """
         from . import fetch as fetchmod
+        from .live import _finite_vec3, _normalized_wire_color
+
+        if not isinstance(pdb_id, str) or not pdb_id.strip():
+            raise ValueError(f"pdb_id must be a PDB accession, got {pdb_id!r}")
+        pdb_id = pdb_id.strip().lower()
+        if emdb_number is not None:
+            if not isinstance(emdb_number, str) or not emdb_number.strip():
+                raise ValueError(
+                    f"emdb_number must be an EMDB accession, got {emdb_number!r}")
+            emdb_number = emdb_number.strip()
+        if displace is not None:
+            try:
+                selection, delta = displace
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "displace must be (selection, (dx, dy, dz))") from exc
+            if not isinstance(selection, str) or not selection.strip():
+                raise ValueError("displace selection must be a non-empty cctbx selection")
+            displace = (selection, tuple(_finite_vec3(delta, "displace delta")))
+        if map_opacity is not None:
+            map_opacity = _normalized_volume_opacity(map_opacity)
+        if map_color is not None:
+            map_color = _normalized_wire_color(map_color, "map color")
+        reuse_existing = self._boolean(reuse_existing, "map/model cache reuse")
 
         target = self._work_dir
 
@@ -8111,6 +8171,11 @@ class AppCore:
 
     def load_model_demo(self, name: str, *, fps: float = 30.0) -> None:
         """Stream an animated model demo into the viewport."""
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"demo name must be a non-empty string, got {name!r}")
+        fps = _normalized_finite(fps, "demo frame rate")
+        if fps <= 0:
+            raise ValueError(f"demo frame rate must be positive, got {fps!r}")
         demo = DEMOS.get(name)
         if demo is None:
             raise ValueError(f"unknown demo '{name}'. Available: {', '.join(DEMOS)}")

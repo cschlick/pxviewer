@@ -17,9 +17,11 @@ and the rest of the package works without cctbx installed.
 from __future__ import annotations
 
 import itertools
+import os
 import re
 import threading
 import warnings
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -53,6 +55,50 @@ _STANDARD_ATOM_SITE = frozenset({
     "Cartn_x_esd", "Cartn_y_esd", "Cartn_z_esd", "occupancy_esd", "B_iso_or_equiv_esd",
     "calc_flag", "footnote_id", "footnote", "U_iso_or_equiv", "B_equiv_geom_mean",
 })
+
+
+def _normalized_filesystem_path(path: Any, label: str) -> Path:
+    """A path supplied by an API caller — never a file descriptor or coercion."""
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a filesystem path, got {path!r}") from exc
+    if not isinstance(raw, str):
+        raise ValueError(f"{label} must be a text filesystem path, got {path!r}")
+    if not raw:
+        raise ValueError(f"{label} must not be empty")
+    if "\0" in raw:
+        raise ValueError(f"{label} contains an embedded NUL byte")
+    return Path(raw).expanduser()
+
+
+def _normalized_input_path(path: Any, label: str) -> Path:
+    """A caller-supplied file that must exist before parsing starts."""
+    target = _normalized_filesystem_path(path, label)
+    if not target.is_file():
+        raise ValueError(f"{label} is not an existing file: {target}")
+    return target
+
+
+def _normalized_output_path(path: Any, label: str) -> Path:
+    """A caller-supplied file that can be opened without an ``open`` surprise."""
+    target = _normalized_filesystem_path(path, label)
+    if not target.name:
+        raise ValueError(f"{label} needs a file name")
+    if target.is_dir():
+        raise ValueError(f"{label} is a directory: {target}")
+    if not target.parent.is_dir():
+        raise ValueError(f"{label} directory does not exist: {target.parent}")
+    return target
+
+
+def _normalized_attribute_name(name: Any, label: str = "attribute name") -> str:
+    """A custom ``_atom_site`` suffix: text, nonempty and whitespace-free."""
+    if not isinstance(name, str):
+        raise ValueError(f"{label} must be a non-empty string, got {name!r}")
+    if not name or name != name.strip() or any(c.isspace() for c in name) or "\0" in name:
+        raise ValueError(f"{label} must be a non-empty CIF-safe name, got {name!r}")
+    return name
 
 
 def _cif_block(model: Any) -> Any:
@@ -148,6 +194,17 @@ def write_model_with_attributes(model: Any, attributes: dict, path: str | Path) 
     import iotbx.cif
     from cctbx.array_family import flex
 
+    path = _normalized_output_path(path, "attribute CIF path")
+    if not isinstance(attributes, Mapping):
+        raise ValueError("attributes must be a mapping of names to value arrays")
+    resolved = {}
+    for name, values in attributes.items():
+        name = _normalized_attribute_name(name)
+        raw = np.asarray(values)
+        if raw.ndim != 1 or raw.dtype == bool or raw.dtype.kind not in "iuf":
+            raise ValueError(f"attribute {name!r} must be a one-dimensional numeric array")
+        resolved[name] = raw.astype(float, copy=False)
+
     # The hierarchy's mmCIF, not model_as_mmcif(): that computes geometry
     # statistics whenever restraints exist — every minimized model here has
     # them — and clashscore shells to the molprobity Probe binary, which we
@@ -159,8 +216,7 @@ def write_model_with_attributes(model: Any, attributes: dict, path: str | Path) 
     block = cif_model[block_name]
     loop = block.get_loop("_atom_site")
     n = loop.n_rows()
-    for name, values in attributes.items():
-        arr = np.asarray(values, dtype=float).reshape(-1)
+    for name, arr in resolved.items():
         if arr.shape[0] != n:
             raise ValueError(f"attribute {name!r} has {arr.shape[0]} values but the model has {n} atoms")
         col = flex.std_string(["." if not np.isfinite(v) else "%.6g" % v for v in arr])
@@ -168,20 +224,47 @@ def write_model_with_attributes(model: Any, attributes: dict, path: str | Path) 
     block.add_loop(loop)
     out = iotbx.cif.model.cif()
     out[block_name] = block
-    with open(path, "w") as f:
-        f.write(str(out))
+    path.write_text(str(out))
 
 
-def _column(value: Any, n: int, default: Any) -> List[Any]:
-    """Broadcast a scalar to length ``n``, or pass a per-atom sequence through."""
+def _label_column(value: Any, n: int, default: str, label: str) -> List[str]:
+    """A scalar or per-atom sequence of CIF-safe text labels."""
     if value is None:
         return [default] * n
-    if isinstance(value, str) or not hasattr(value, "__len__"):
-        return [value] * n
-    seq = list(value)
-    if len(seq) != n:
-        raise ValueError(f"column length {len(seq)} does not match {n} atoms")
-    return seq
+    if isinstance(value, str):
+        values = [value] * n
+    else:
+        try:
+            values = list(value)
+        except TypeError as exc:
+            raise ValueError(f"{label} must be text or a sequence of {n} text labels") from exc
+        if len(values) != n:
+            raise ValueError(f"{label} length {len(values)} does not match {n} atoms")
+    for item in values:
+        if (not isinstance(item, str) or not item or item != item.strip()
+                or any(c.isspace() for c in item) or "\0" in item):
+            raise ValueError(f"{label} values must be non-empty CIF-safe text, got {item!r}")
+    return values
+
+
+def _resseq_column(value: Any, n: int) -> List[int]:
+    """A scalar or per-atom sequence of residue sequence integers."""
+    if value is None:
+        return list(range(1, n + 1))
+    values = [value] * n if isinstance(value, (int, np.integer)) and not isinstance(value, bool) else None
+    if values is None:
+        try:
+            values = list(value)
+        except TypeError as exc:
+            raise ValueError(f"resseqs must be an integer or a sequence of {n} integers") from exc
+        if len(values) != n:
+            raise ValueError(f"resseqs length {len(values)} does not match {n} atoms")
+    out = []
+    for item in values:
+        if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+            raise ValueError(f"resseqs values must be integers, got {item!r}")
+        out.append(int(item))
+    return out
 
 
 def model_from_sites(
@@ -205,15 +288,24 @@ def model_from_sites(
     ``UNL`` (unknown ligand) residue so cctbx treats synthetic points as
     non-polymer rather than protein.
     """
-    sites = np.asarray(sites, dtype=float).reshape(-1, 3)
+    raw = np.asarray(sites)
+    if raw.ndim != 2 or raw.shape[1] != 3 or raw.dtype == bool or raw.dtype.kind not in "iuf":
+        raise ValueError("sites must be a non-empty (N, 3) numeric array")
+    if raw.shape[0] == 0:
+        raise ValueError("sites must contain at least one atom")
+    sites = raw.astype(float, copy=False)
+    if not np.isfinite(sites).all():
+        raise ValueError("sites must be finite Angstrom coordinates")
+    if (not isinstance(label, str) or not label or label != label.strip()
+            or any(c.isspace() for c in label) or "\0" in label):
+        raise ValueError(f"label must be a non-empty CIF-safe name, got {label!r}")
+
     n = sites.shape[0]
-    elements = _column(elements, n, "C")
-    names = list(elements) if names is None else _column(names, n, "C")
-    chains = _column(chains, n, "A")
-    resnames = _column(resnames, n, "UNL")
-    resseqs = _column(resseqs, n, None)
-    if resseqs[0] is None:
-        resseqs = list(range(1, n + 1))
+    elements = _label_column(elements, n, "C", "elements")
+    names = list(elements) if names is None else _label_column(names, n, "C", "names")
+    chains = _label_column(chains, n, "A", "chains")
+    resnames = _label_column(resnames, n, "UNL", "resnames")
+    resseqs = _resseq_column(resseqs, n)
 
     cols = [
         "group_PDB", "id", "type_symbol", "label_atom_id", "label_alt_id",
@@ -226,8 +318,8 @@ def model_from_sites(
         x, y, z = sites[i]
         out.append(
             "ATOM %d %s %s . %s %s 1 %d %.3f %.3f %.3f 1.00 0.00 %d %s 1"
-            % (i + 1, elements[i], names[i], resnames[i], chains[i], int(resseqs[i]),
-               x, y, z, int(resseqs[i]), chains[i])
+            % (i + 1, elements[i], names[i], resnames[i], chains[i], resseqs[i],
+               x, y, z, resseqs[i], chains[i])
         )
     cif = "\n".join(out) + "\n"
 
@@ -274,6 +366,7 @@ def read_model(path: str | Path, *, data_manager: Any = None) -> Any:
     Reads through ``data_manager`` when given, so the caller keeps the file and the
     model it produced (see :func:`data_manager`).
     """
+    path = _normalized_input_path(path, "model path")
     dm = _dm(data_manager)
     dm.process_model_file(str(path))
     return dm.get_model(str(path))
@@ -741,7 +834,7 @@ def load_model(path: str | Path, *, data_manager: Any = None) -> ModelData:
     whose 30 ``_struct_ncs_oper`` records produce half a capsid (120 subunits)
     while ``_pdbx_struct_assembly`` declares the complete 240-subunit shell.
     """
-    path = str(path)
+    path = str(_normalized_input_path(path, "model path"))
     plan = _assembly_plan(path)
     dm = _dm(data_manager)
     if plan is not None:

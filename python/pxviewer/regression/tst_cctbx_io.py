@@ -370,6 +370,43 @@ def exercise_mmcif_biological_assembly_is_expanded():
         assert len(session.select_by(selection="chain B").indices) == 1
 
 
+def exercise_model_from_sites_validates_before_generating_cif():
+    """Malformed geometry or labels used to fall out as IndexError, a generated
+    CIF formatting error, or cctbx's vague file error. They are API errors now."""
+    good = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    for sites in (
+        None, 3, True, "", [], np.zeros((0, 3)), np.zeros(6),
+        np.zeros((2, 2)), np.zeros((2, 3), dtype=object),
+        np.array([[True] * 3] * 2), [[0, 0, 0], [1, 0, float("nan")]],
+        [[0, 0, 0], [1, 0, float("inf")]],
+    ):
+        with raises(ValueError):
+            model_from_sites(sites)
+        with raises(ValueError):
+            LiveSession.from_sites(sites)
+
+    for kwargs in (
+        {"label": None}, {"label": 3}, {"label": ""}, {"label": "bad label"},
+        {"label": "bad\0label"},
+        {"elements": 3}, {"elements": ["C"]}, {"elements": ["C", ""]},
+        {"names": ["CA", None]}, {"chains": ["A", " "]},
+        {"resnames": ["ALA", "bad res"]},
+        {"resseqs": "12"}, {"resseqs": [1.2, 2]}, {"resseqs": [1, True]},
+        {"resseqs": [1]},
+    ):
+        with raises(ValueError):
+            model_from_sites(good, **kwargs)
+        with raises(ValueError):
+            LiveSession.from_sites(good, **kwargs)
+
+    for model in (None, 3, True, "model", object()):
+        with raises(ValueError):
+            LiveSession.from_cctbx_model(model)
+    for path in (None, 3, True, "", "missing.pdb", os.getcwd(), "has\0nul.pdb"):
+        with raises(ValueError):
+            LiveSession.from_model_file(path)
+
+
 def exercise_model_from_sites_roundtrips_coords_and_labels():
     sites = np.array([[0, 0, 0], [1.4, 0, 0], [2.8, 0, 0]], dtype=float)
     model = model_from_sites(sites, chains=["A", "A", "B"], resseqs=[1, 2, 3])

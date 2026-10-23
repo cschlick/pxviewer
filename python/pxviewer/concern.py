@@ -32,6 +32,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .cctbx_io import _normalized_input_path
+
 #: Concern is bounded, and displayed on exactly this domain everywhere.
 DOMAIN = (0.0, 1.0)
 
@@ -226,7 +228,7 @@ def read_fields(path: Any, volume_cls: Any) -> ConcernImport:
     the two can be read against each other. A missing percentile map is not an error; it is
     optional analysis, and the primary display never consults it.
     """
-    path = Path(path)
+    path = _normalized_input_path(path, "hotspot field path")
     payload: dict = {}
     if path.suffix.lower() == ".json":
         pairs, payload = _pairs_from_manifest(path)

@@ -6762,8 +6762,13 @@ class ControlsWindow:
         if kind == "model":
             # Activating rebuilds the tree, and this signal runs inside the tree's own
             # selection handling — rebuilding here would free the item Qt is still using
-            # (see _on_tree_item_clicked). Defer past the signal.
-            QTimer.singleShot(0, lambda: self._desktop.set_active_model(ident))
+            # (see _on_tree_item_clicked). Defer past the signal. The item can be gone
+            # by then (a queued unload), so check rather than letting the callback race.
+            def activate(mid=ident):
+                if self._desktop._model_entry(mid, missing_ok=True) is not None:
+                    self._desktop.set_active_model(mid)
+
+            QTimer.singleShot(0, activate)
 
     def _make_type_combo(self, mid, types, hidden, *, interactions=False):
         """The model's authoritative Show menu: structure types plus Mol* interactions."""
@@ -6946,7 +6951,7 @@ class ControlsWindow:
                 # unfocused Space continues from here rather than an older pick.
                 chain, resid = self._component_model.row_label(rows[-1])
                 desktop._focused_residue = (chain.strip(), resid.strip())
-        else:
+        elif entry is not None:
             desktop.highlight_atoms_in(mid, atoms)
             desktop.focus_atoms_in(mid, atoms)
 
@@ -6967,7 +6972,7 @@ class ControlsWindow:
             focus, context = self._selection_flags()
             self._desktop._select_fragment(mid, session, entry, atoms,
                                            focus=focus, context=context)
-        else:
+        elif entry is not None:
             self._desktop.highlight_atoms_in(mid, atoms)
             self._desktop.focus_atoms_in(mid, atoms)
 

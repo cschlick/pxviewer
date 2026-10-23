@@ -1410,6 +1410,172 @@ def exercise_picks_on_a_hidden_model_are_refused():
         app.stop()
 
 
+def exercise_saved_view_boundaries_are_transactional():
+    """A view is a document, not a loose JSON value: malformed top-level shape,
+    object entries, markers or paths fail before the current scene is torn down."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    from libtbx.test_utils import raises
+
+    from pxviewer import viewstate
+    from pxviewer.appcore import AppCore
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(data_path("zn_site.pdb")))
+        before = ([m["id"] for m in app._models], len(app._volumes),
+                  app._active_model_id)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for bundle_data in ("yes", 1, 0, None):
+                with raises(ValueError):
+                    viewstate.save_view(app, root / "bad", bundle_data=bundle_data)
+            for path in (None, 3, True, "", root, root / "missing" / "view",
+                         str(root / "has\0nul")):
+                with raises(ValueError):
+                    viewstate.save_view(app, path)
+            assert not (root / "missing").exists()
+
+            good = root / "scene"
+            doc = viewstate.save_view(app, good, bundle_data=False)
+            assert doc["bundle_data"] is False
+            good = root / "scene.pxview.json"
+            assert good.is_file()
+
+            def write_doc(name, value):
+                target = root / name
+                target.write_text(json.dumps(value))
+                return target
+
+            malformed = [
+                None, [], "oops", {"format": "other", "version": 1, "objects": []},
+                {"format": "pxviewer-view", "version": "1", "objects": []},
+                {"format": "pxviewer-view", "version": 1, "objects": "oops"},
+                {"format": "pxviewer-view", "version": 1, "objects": {"id": "m"}},
+                {"format": "pxviewer-view", "version": 1, "objects": ["oops"]},
+                {"format": "pxviewer-view", "version": 1,
+                 "objects": [{"id": "m"}]},
+                {"format": "pxviewer-view", "version": 1,
+                 "objects": [{"id": "m", "kind": "model", "data": "../x.cif"}]},
+                {"format": "pxviewer-view", "version": 1, "objects": [],
+                 "markers": ["oops"]},
+                {"format": "pxviewer-view", "version": 1, "objects": [],
+                 "active": 3},
+            ]
+            for i, value in enumerate(malformed):
+                with raises(ValueError):
+                    viewstate.load_view(app, write_doc(f"bad-{i}.json", value))
+                state = ([m["id"] for m in app._models], len(app._volumes),
+                         app._active_model_id)
+                assert state == before
+            for path in (None, 3, True, "", root, root / "missing.json",
+                         str(root / "has\0nul")):
+                with raises(ValueError):
+                    viewstate.load_view(app, path)
+            assert ([m["id"] for m in app._models], len(app._volumes),
+                    app._active_model_id) == before
+    finally:
+        app.stop()
+
+
+def exercise_job_and_demo_calls_validate_before_starting_work():
+    """A malformed job or demo request cannot stop an existing demo, enter busy
+    state, enqueue GUI work, or add an error record."""
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+
+    app = AppCore(port=0)
+    try:
+        jobs = app.job_state()
+        objects = (len(app._models), len(app._volumes), len(app._reflections))
+        for call in (
+            lambda: app.run_background(None, name="x", label="x"),
+            lambda: app.run_background(lambda: None, name="", label="x"),
+            lambda: app.run_background(lambda: None, name="x", label=None),
+            lambda: app.invoke_on_gui(3),
+            lambda: app.stop_perf_capture(3),
+            lambda: app.load_model_demo(None),
+            lambda: app.load_model_demo("wave", fps=0),
+            lambda: app.load_model_demo("wave", fps=float("nan")),
+            lambda: app.load_ligand_fitting_demo(d_min=0),
+            lambda: app.load_ligand_fitting_demo(d_min="2"),
+            lambda: app.load_real_space_refinement_demo(d_min=float("inf")),
+            lambda: app.load_real_space_refinement_demo(shake=-1),
+            lambda: app.fetch_map_model_pair(pdb_id=None),
+            lambda: app.fetch_map_model_pair(pdb_id=""),
+            lambda: app.fetch_map_model_pair(pdb_id="1ubq", emdb_number=3),
+            lambda: app.fetch_map_model_pair(
+                pdb_id="1ubq", displace=("resseq 1", [0, 0, float("nan")])),
+            lambda: app.fetch_map_model_pair(
+                pdb_id="1ubq", displace=("resseq 1", [0, 0])),
+            lambda: app.fetch_map_model_pair(pdb_id="1ubq", map_opacity="half"),
+            lambda: app.fetch_map_model_pair(pdb_id="1ubq", map_color="not a color"),
+            lambda: app.fetch_map_model_pair(pdb_id="1ubq", reuse_existing="yes"),
+        ):
+            with raises(ValueError):
+                call()
+        assert app.job_state() == jobs
+        assert (len(app._models), len(app._volumes),
+                len(app._reflections)) == objects
+    finally:
+        app.stop()
+
+
+def exercise_load_and_remove_calls_validate_their_objects_first():
+    """``None`` is not a remove-all, and a path collection is not a string,
+    integer or coercion-by-``str`` bag. Every member is checked before cctbx
+    or the scene sees the call."""
+    import tempfile
+    from pathlib import Path
+
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        sample = str(sample_structure_path())
+        app.load_file(sample)
+        before = (len(app._models), len(app._volumes), len(app._reflections),
+                  app._active_model_id, app.job_state())
+        with tempfile.TemporaryDirectory() as work:
+            bad_loads = [
+                lambda: app.load_file(None), lambda: app.load_file(3),
+                lambda: app.load_file(True), lambda: app.load_file(""),
+                lambda: app.load_file(str(Path(work) / "missing.pdb")),
+                lambda: app.load_file(work),
+                lambda: app.load_file("has\0nul.pdb"),
+                lambda: app.load_files(None), lambda: app.load_files(3),
+                lambda: app.load_files(True), lambda: app.load_files(sample),
+                lambda: app.load_files([]),
+                lambda: app.load_files([None]),
+                lambda: app.load_files([sample, None]),
+                lambda: app.load_files([sample, str(Path(work) / "missing.pdb")]),
+            ]
+            for call in bad_loads:
+                with raises(ValueError):
+                    call()
+        for call in (
+            lambda: app.remove_model(None), lambda: app.remove_volume(None),
+            lambda: app.remove_reflections(None), lambda: app.session_for(3),
+            lambda: app.session_for(""),
+        ):
+            with raises(ValueError):
+                call()
+        state = (len(app._models), len(app._volumes), len(app._reflections),
+                 app._active_model_id, app.job_state())
+        assert state == before
+        assert app.session_for("model-99") is None
+    finally:
+        app.stop()
+
+
 def run():
     for name, fn in sorted(globals().items()):
         if name.startswith("exercise") and _exercise_selected(name):
