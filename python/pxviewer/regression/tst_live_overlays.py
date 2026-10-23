@@ -196,10 +196,12 @@ def exercise_invalid_probe_dots_and_channels_are_rejected():
             live.show_probe_dots([((float("nan"), 0, 0), (0, 0, 0), (0, 255, 0))])
         with raises(ValueError):
             live.show_probe_dots([((0, 0, 0), (0, 0, 0), (300, 0, 0))])
-        with raises(ValueError):
-            live.show_probe_dots([((0, 0, 0), (0, 0, 0), (0, 255, 0))], channel=7)
-        with raises(ValueError):
-            live.clear_probe_dots(channel=7)
+        for channel in (7, "1", 0.9, True):
+            with raises(ValueError):
+                live.show_probe_dots(
+                    [((0, 0, 0), (0, 0, 0), (0, 255, 0))], channel=channel)
+            with raises(ValueError):
+                live.clear_probe_dots(channel=channel)
         assert live._probe_dots_payloads == {}
 
 
@@ -239,6 +241,117 @@ def exercise_probe_dot_channels_are_independent():
         assert set(live._probe_dots_payloads) == {PROBE_CONTACTS}
         live.clear_probe_dots()                                  # every channel
         assert live._probe_dots_payloads == {}
+
+
+def exercise_markup_payloads_are_validated_before_the_wire():
+    """Validation markup is a schema, not whatever JSON-ish object a caller had:
+    malformed channels, kinds, colors, geometry and display flags must fail
+    before a corrupt overlay becomes replay state."""
+    valid = [{"kind": "dots", "name": "dots", "color": [0, 255, 0],
+              "points": [[0, 1, 2]]}]
+    with session() as live:
+        assert live.show_markup(10, valid) == 1
+        for channel in (True, 10.5, -1, "10"):
+            with raises(ValueError):
+                live.show_markup(channel, valid)
+        for primitives in (
+            valid[0], "dots", 1,
+            [{"kind": "nonsense", "name": "x", "color": [0, 0, 0]}],
+            [{"kind": "dots", "name": "x", "color": "green", "points": []}],
+            [{"kind": "dots", "name": "x", "color": [0, 255, 0],
+              "points": [[0, 1, float("nan")]]}],
+            [{"kind": "dots", "name": "x", "color": [0, 255, 0],
+              "points": [[0, 1]]}],
+            [{"kind": "vectors", "name": "x", "color": [0, 255, 0],
+              "segments": ["not a segment"]}],
+            [{"kind": "balls", "name": "x", "color": [0, 255, 0],
+              "balls": [[[0, 0, 0], -1]]}],
+            [{"kind": "triangles", "name": "x", "color": [0, 255, 0],
+              "triangles": [[[0, 0, 0], [1, 0, 0]]]}],
+            [{"kind": "dots", "name": "x", "color": [0, 255, 0],
+              "points": [], "alpha": 2}],
+            [{"kind": "vectors", "name": "x", "color": [0, 255, 0],
+              "segments": [], "width": "wide", "off": "yes"}],
+        ):
+            with raises(ValueError):
+                live.show_markup(10, primitives)
+        assert live.show_markup(10, []) == 0
+
+
+def exercise_rejected_representations_do_not_clear_or_advance_state():
+    """A replace operation still has to validate first: a bad rep spec must not
+    erase the standing stack or consume the next representation/attribute id."""
+    with session() as live:
+        live.add_representation("ball_and_stick", id="base")
+        before = (
+            dict(live._representations), live._representation_counter,
+            live._attribute_counter, dict(live._attribute_payloads))
+        calls = (
+            lambda: live.set_representation("nonsense"),
+            lambda: live.set_representation("spacefill", id=1),
+            lambda: live.set_representation("spacefill", id="base"),
+            lambda: live.set_representation("spacefill", color=1),
+            lambda: live.set_representation("spacefill", color_value="not-a-color"),
+            lambda: live.set_representation(
+                "spacefill", carbon_color="not-a-color"),
+            lambda: live.set_representation("spacefill", on=[0.9]),
+            lambda: live.set_representation("spacefill", opacity=2),
+            lambda: live.set_representation(
+                "spacefill", params={"clip": float("nan")}),
+            lambda: live.add_representation("nonsense"),
+            lambda: live.color_by("bfactor", type="nonsense"),
+            lambda: live.color_by("bfactor", on=[0.9]),
+            lambda: live.color_by("bfactor", id="base"),
+            lambda: live.color_by("bfactor", palette=object()),
+            lambda: live.color_by("bfactor", domain=(1, 1)),
+        )
+        for call in calls:
+            with raises((TypeError, ValueError)):
+                call()
+        assert (
+            dict(live._representations), live._representation_counter,
+            live._attribute_counter, dict(live._attribute_payloads)) == before
+
+
+def exercise_boolean_controls_do_not_accept_truthy_values():
+    """Every public flag is a real bool: a truthy string or 1 must not mutate a
+    mode, replay state, representation stack, or primitive registry."""
+    with session() as live:
+        state = (
+            live._structure_visible, dict(live._volume_visibility),
+            dict(live._volume_negative_hidden), live._computed_interactions_visible,
+            live._localres_visible, live._tug_mode, live._focus_surroundings,
+            dict(live._representations), dict(live._primitives),
+            live._attribute_counter)
+        calls = (
+            lambda: live.set_structure_visible("false"),
+            lambda: live.set_volume_visible("volume-1", "false"),
+            lambda: live.set_volume_negative_visible("volume-1", "false"),
+            lambda: live.set_computed_interactions("yes"),
+            lambda: live.set_localres_visible("yes"),
+            lambda: live.set_tug_mode("yes"),
+            lambda: live.set_focus_surroundings("yes"),
+            lambda: live.set_marker_mode("yes"),
+            lambda: live.select([0], highlight="yes"),
+            lambda: live.select([0], focus="yes"),
+            lambda: live.focus([0], frame="yes"),
+            lambda: live.orient_camera(
+                [0, 0, 0], [0, 1, 0], [0, 0, -1], 10, clip="yes"),
+            lambda: live.add_distance(0, 1, label="yes"),
+            lambda: live.add_angle(0, 1, 2, label="yes"),
+            lambda: live.add_dihedral(0, 1, 2, 3, label="yes"),
+            lambda: live.color_by([0, 1, 2, 3], replace="no"),
+            lambda: live.show_map_box(object(), is_difference="yes"),
+        )
+        for call in calls:
+            with raises(ValueError):
+                call()
+        assert (
+            live._structure_visible, dict(live._volume_visibility),
+            dict(live._volume_negative_hidden), live._computed_interactions_visible,
+            live._localres_visible, live._tug_mode, live._focus_surroundings,
+            dict(live._representations), dict(live._primitives),
+            live._attribute_counter) == state
 
 
 def run():

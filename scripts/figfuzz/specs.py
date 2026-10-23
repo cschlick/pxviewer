@@ -1150,6 +1150,73 @@ def corpus(data_dir, seed=0):
               "representation or primitive id must fail instead of quietly "
               "sending a no-op removal as if it succeeded.",
               expect={"models": 1}),
+
+        _spec("s01-boolean-controls", "Boolean mode controls",
+              f"Load {p('zn_site.pdb')} and staged wheelmap.mrc. Exercise "
+              "session.set_tug_mode, set_focus_surroundings, set_marker_mode, "
+              "set_computed_interactions, set_structure_visible, volume "
+              "visibility and negative-visibility controls, localres "
+              "visibility, and the AppCore booleans for model/volume "
+              "visibility and drag/update-map/live-difference modes. Genuine "
+              "booleans must toggle and replay. Strings, numbers, None and "
+              "other non-bool values must fail before changing replay or "
+              "object state — never become truthy/falsy coercions.",
+              stage=[{"path": "wheelmap.mrc", "kind": "blob",
+                      "shape": (32, 32, 32), "seed": 15}],
+              expect={"models": 1, "volumes": 1}),
+
+        _spec("s02-live-wire-events", "Client event truthfulness",
+              f"Load {p('3nir.pdb')}. Register LiveSession selection, "
+              "measurement, pick, tug, and marker handlers, then feed "
+              "_on_message malformed mouse-selection, measure, pick, tug, "
+              "and marker JSON events. Bad atom indices (bool/float/string/"
+              "out-of-range), non-list payloads, missing kinds, malformed "
+              "targets, and malformed marker positions/ids must not update "
+              "mouse_selection, fire handlers, or alter replay state. Valid "
+              "events must still reach the handlers and preserve click order.",
+              expect={"models": 1}),
+
+        _spec("s03-markup-payloads", "Validation markup wire payloads",
+              f"Load {p('zn_site.pdb')}. Exercise session.show_markup and "
+              "clear_markup with valid kinemage primitive dicts on separate "
+              "channels, then malformed channel ids, non-sequence primitives, "
+              "unknown primitive kinds, missing geometry keys, malformed "
+              "colors, and non-finite coordinates. Every malformed payload "
+              "must fail before a wire/replay mutation; channel isolation and "
+              "valid payloads must survive.",
+              expect={"models": 1}),
+
+        _spec("s04-selection-boundaries", "Selection call boundaries",
+              f"Load {p('1ubq.pdb')}. Exercise select_by_expression, "
+              "select_object, select_picked_atom, toggle_picked_residue, "
+              "highlight_atoms_in, focus_atoms_in, and clear_selection. Valid "
+              "calls select/focus and report honest counts/expressions. "
+              "Non-string expressions, malformed object ids, malformed flag "
+              "values, bool/fractional atom indices, and malformed index "
+              "sequences must fail or no-op explicitly without changing "
+              "selection, active model, camera, or clip state.",
+              expect={"models": 1, "selection_nonempty": True}),
+
+        _spec("s05-load-call-boundaries", "Load call shapes and grouping",
+              f"Load {p('zn_site.pdb')} normally, then exercise load_file and "
+              "load_files with valid model/map paths. Strings passed where a "
+              "path list belongs, empty lists, None, unsupported suffixes, "
+              "nonexistent paths, multiple models in one group, and malformed "
+              "path entries must fail before partial loading or group/state "
+              "mutation. A valid model+map load_files call must still form "
+              "one manager-backed group.",
+              stage=[{"path": "groupmap.mrc", "kind": "blob",
+                      "shape": (32, 32, 32), "seed": 16}],
+              expect={"models": 2, "volumes": 1}),
+
+        _spec("s06-request-paths", "Query timeouts and output paths",
+              f"Load {p('3nir.pdb')}. Exercise session.ping, camera_state and "
+              "screenshot timeouts plus app.save_screenshot output paths. "
+              "Non-numeric, boolean, negative, NaN or infinite timeouts must "
+              "fail before queueing a viewer request. A missing/empty or "
+              "directory screenshot path must fail before starting a job; a "
+              "valid PNG path must save bytes and report success honestly.",
+              expect={"models": 1}),
     ]
     return specs
 

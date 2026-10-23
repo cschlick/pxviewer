@@ -338,7 +338,7 @@ def exercise_stale_drag_targets_are_dropped_but_not_the_last_one():
     """The pointer outruns cctbx, so every target but the newest is somewhere it has
     already left. Only *runs* of targets collapse: an end between them is a different
     thing being said, and the target before a release is where the user let go."""
-    from pxviewer.desktop import _collapse_moves
+    from pxviewer.appcore import _collapse_moves
 
     drag = [("begin", "m", 1, None), ("move", "m", 1, "a"), ("move", "m", 1, "b"),
             ("move", "m", 1, "c"), ("end", "m", 1, None)]

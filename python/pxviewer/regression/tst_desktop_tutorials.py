@@ -492,11 +492,15 @@ def exercise_a_click_and_a_typed_selection_are_one_pipeline():
         # "Click" a CA of residue 29 in the NON-active model, through the session's
         # real message path, exactly as the viewer reports it.
         atoms = session.model.get_hierarchy().atoms()
+        def picked_atom(index):
+            return {"id": index, "name": "C", "resname": "UNL",
+                    "resseq": 1, "chain": "A", "altloc": "",
+                    "index": index, "repr": "ball-and-stick"}
         idx = next(i for i, a in enumerate(atoms)
                    if a.parent().parent().resseq_as_int() == 29
                    and a.name.strip() == "CA")
         session._on_message(json.dumps(
-            {"type": "pick", "empty": False, "atom": {"index": idx}}))
+            {"type": "pick", "empty": False, "atom": picked_atom(idx)}))
         process_events()
 
         assert app._active_model_id == first             # the panel followed
@@ -534,7 +538,8 @@ def exercise_a_click_and_a_typed_selection_are_one_pipeline():
                     if a.parent().parent().resseq_as_int() == 5
                     and a.name.strip() == "CA")
         session._on_message(json.dumps(
-            {"type": "pick", "empty": False, "atom": {"index": idx2}, "shift": True}))
+            {"type": "pick", "empty": False, "atom": picked_atom(idx2),
+             "shift": True}))
         process_events()
         both = sorted(set(expected)
                       | {a.i_seq for a in atoms[idx2].parent().parent().atoms()})
@@ -548,11 +553,13 @@ def exercise_a_click_and_a_typed_selection_are_one_pipeline():
         # Shift-clicking a residue already selected removes it; emptying the
         # selection this way clears everything, like an empty expression.
         session._on_message(json.dumps(
-            {"type": "pick", "empty": False, "atom": {"index": idx2}, "shift": True}))
+            {"type": "pick", "empty": False, "atom": picked_atom(idx2),
+             "shift": True}))
         process_events()
         assert sorted(app._scene_selection.get(first, [])) == expected
         session._on_message(json.dumps(
-            {"type": "pick", "empty": False, "atom": {"index": idx}, "shift": True}))
+            {"type": "pick", "empty": False, "atom": picked_atom(idx),
+             "shift": True}))
         process_events()
         assert not app._scene_selection.get(first)
         assert controls._select_expr.text() == ""
@@ -567,7 +574,7 @@ def exercise_a_click_and_a_typed_selection_are_one_pipeline():
         # Pick mode owns its clicks: the same pick only points the panel.
         app.enable_mouse_selection()
         app.session_for(second)._on_message(json.dumps(
-            {"type": "pick", "empty": False, "atom": {"index": 0}}))
+            {"type": "pick", "empty": False, "atom": picked_atom(0)}))
         process_events()
         assert app._active_model_id == second
         assert not app._scene_selection.get(second), (

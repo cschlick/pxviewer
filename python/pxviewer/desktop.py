@@ -7045,9 +7045,6 @@ class DesktopApp(AppCore):
         self._viewport = ViewportWindow()
         self._controls = ControlsWindow(self)
 
-        self._viewport = ViewportWindow()
-        self._controls = ControlsWindow(self)
-
         # One coherent window: the viewport fills it, the controls ride in a dock on the
         # right. Wayland forbids a client from positioning its own top-level windows, so
         # two side-by-side windows cannot be arranged — but a single maximized window with

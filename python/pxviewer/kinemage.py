@@ -50,9 +50,7 @@ _LIST_KINDS = {
 }
 
 _COLOR_RE = re.compile(r"color=\s*(\w+)")
-_ALPHA_RE = re.compile(r"alpha=\s*([\d.]+)")  # a list-level opacity, e.g. CaBLAM's wheels
 _NAME_RE = re.compile(r"^@\w+list\s*\{([^}]*)\}")  # the list's name: @vectorlist {name} …
-_WIDTH_RE = re.compile(r"width=\s*(\d+)")  # a vectorlist's line width, when it sets one
 _OFF_RE = re.compile(r"\boff\b")  # a list hidden by default, e.g. CaBLAM's disfavored fan
 _POINT_RE = re.compile(r"\{[^}]*\}([^{]*)")  # capture the text after each {label}
 
@@ -61,6 +59,8 @@ def _parse_point(chunk: str):
     """Parse the text after one ``{label}`` into (flags, xyz, radius, color). xyz is
     None if the chunk has no coordinate triple; color is None unless the point names
     one (a per-point color overrides the list's, e.g. CaBLAM's score-coded wheels)."""
+    import math
+
     flags = set()
     radius = None
     color = None
@@ -69,8 +69,10 @@ def _parse_point(chunk: str):
         if tok.startswith("r="):
             try:
                 radius = float(tok[2:])
-            except ValueError:
-                pass
+            except ValueError as exc:
+                raise ValueError(f"kinemage ball radius is not a number: {tok!r}") from exc
+            if not math.isfinite(radius) or radius <= 0:
+                raise ValueError(f"kinemage ball radius must be positive: {tok!r}")
         elif tok.startswith("width="):
             continue
         elif tok in _FLAGS:
@@ -81,7 +83,11 @@ def _parse_point(chunk: str):
             except ValueError:
                 if tok.lower() in _KIN_COLORS:
                     color = _KIN_COLORS[tok.lower()]
-    xyz = tuple(coords[-3:]) if len(coords) >= 3 else None
+    if coords and len(coords) != 3:
+        raise ValueError(f"kinemage point needs three coordinates, got {coords!r}")
+    if any(not math.isfinite(c) for c in coords):
+        raise ValueError(f"kinemage coordinates must be finite, got {coords!r}")
+    xyz = tuple(coords) if coords else None
     return flags, xyz, radius, color
 
 
@@ -137,6 +143,10 @@ def _triangles(points) -> dict:
 
 def parse_kinemage(text: str) -> List[dict]:
     """Parse kinemage ``text`` into a list of drawable primitive dicts."""
+    import math
+
+    if not isinstance(text, str):
+        raise ValueError(f"kinemage markup must be text, got {text!r}")
     prims: List[dict] = []
     kind = None
     name = ""
@@ -196,10 +206,32 @@ def parse_kinemage(text: str) -> List[dict]:
                 color = _KIN_COLORS.get(m.group(1).lower(), _DEFAULT_COLOR) if m else _DEFAULT_COLOR
                 m = _NAME_RE.match(line)
                 name = m.group(1) if m else ""
-                m = _WIDTH_RE.search(line)
-                width = int(m.group(1)) if m else None
-                m = _ALPHA_RE.search(line)
-                alpha = float(m.group(1)) if m else None
+                width = None
+                if "width=" in line:
+                    m = re.search(r"width=\s*([^\s]+)", line)
+                    if m is None:
+                        raise ValueError(f"kinemage width is missing a value: {line!r}")
+                    try:
+                        width = int(m.group(1))
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"kinemage width must be a positive integer: {m.group(1)!r}"
+                        ) from exc
+                    if width <= 0:
+                        raise ValueError("kinemage width must be positive")
+                alpha = None
+                if "alpha=" in line:
+                    m = re.search(r"alpha=\s*([^\s]+)", line)
+                    if m is None:
+                        raise ValueError(f"kinemage alpha is missing a value: {line!r}")
+                    try:
+                        alpha = float(m.group(1))
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"kinemage alpha must be a number in [0, 1]: {m.group(1)!r}"
+                        ) from exc
+                    if not math.isfinite(alpha) or not 0 <= alpha <= 1:
+                        raise ValueError("kinemage alpha must be in [0, 1]")
                 off = bool(_OFF_RE.search(line))
             else:  # @subgroup / @group / @master etc. end the current list
                 flush()

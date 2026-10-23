@@ -4,6 +4,8 @@ from __future__ import absolute_import, division, print_function
 
 import sys
 
+from libtbx.test_utils import raises
+
 from pxviewer.kinemage import parse_kinemage
 from pxviewer.regression.tst_utils import _exercise_selected
 
@@ -93,6 +95,24 @@ def exercise_unknown_color_and_empty():
         "@vectorlist {v} color= chartreuse\n{a} P 0 0 0 {b} 1 1 1") == [
         {"kind": "vectors", "name": "v", "color": [255, 255, 255], "width": None,
          "segments": [[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]]}]
+
+
+def exercise_malformed_markup_is_rejected_not_silently_drawn():
+    """The parser is an input boundary too: a NaN coordinate or bad display value
+    must not become a wire payload the mesh code drops without saying why."""
+    for text in (
+        None,
+        "@dotlist {x}\n{a} 0 1 nan",
+        "@dotlist {x}\n{a} 0 1 2 3",
+        "@balllist {x}\n{a} r=nan 0 1 2",
+        "@balllist {x}\n{a} r=-1 0 1 2",
+        "@vectorlist {x} alpha=nan\n{a} P 0 0 0 {b} 1 1 1",
+        "@vectorlist {x} alpha=2\n{a} P 0 0 0 {b} 1 1 1",
+        "@vectorlist {x} width=wide\n{a} P 0 0 0 {b} 1 1 1",
+        "@vectorlist {x} width=0\n{a} P 0 0 0 {b} 1 1 1",
+    ):
+        with raises(ValueError):
+            parse_kinemage(text)
 
 
 def run():

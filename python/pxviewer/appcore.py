@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, List, Optional
@@ -1936,6 +1937,7 @@ class AppCore:
         case-insensitively. A label the model does not actually contain
         raises — storing it would report atoms hidden that do not exist
         (figfuzz j05)."""
+        hidden = self._boolean(hidden, "structure-type visibility")
         entry = self._model_entry(mid)
         present = {k.lower(): k for k in self._type_groups(entry)}
         key = present.get(str(label).strip().lower())
@@ -1944,7 +1946,7 @@ class AppCore:
                 f"no structure type {label!r} on {mid} — has "
                 f"{', '.join(present.values()) or 'nothing'}")
         types = entry.setdefault("hidden_types", set())
-        if (key in types) == bool(hidden):
+        if (key in types) == hidden:
             return
         types.add(key) if hidden else types.discard(key)
         self._apply_model_rep(entry)
@@ -2434,7 +2436,8 @@ class AppCore:
         a table that quietly disagrees with the checkbox. The shared analysis is kept: it caches
         each probe pass under its own key, and the Ramachandran/rotamer runs are unaffected.
         """
-        self._hotspot_hydrogens = bool(on)
+        on = self._boolean(on, "hotspot hydrogen mode")
+        self._hotspot_hydrogens = on
         for entry in self._models:
             entry.pop("hotspots", None)
         self._status("clashes will use hydrogens (slower, MolProbity's definition)" if on
@@ -2622,6 +2625,7 @@ class AppCore:
         time. Both styles read the *same* absolute field: hue and opacity follow the value, on
         a fixed domain, so a color means the same thing in every structure and metric.
         """
+        on = self._boolean(on, "hotspot field visibility")
         entry = self._model_entry(mid or self._active_model_id)
         if entry is None:
             raise ValueError("load a model first")
@@ -2768,12 +2772,13 @@ class AppCore:
 
     def set_model_interactions(self, mid: str, visible: bool) -> None:
         """Show/hide the computed non-covalent interactions overlay for a model."""
+        visible = self._boolean(visible, "model interactions visibility")
         entry = self._model_entry(mid)
-        if entry is None or entry.get("interactions", False) == bool(visible):
+        if entry is None or entry.get("interactions", False) == visible:
             return
-        entry["interactions"] = bool(visible)
+        entry["interactions"] = visible
         try:
-            entry["session"].set_computed_interactions(bool(visible))
+            entry["session"].set_computed_interactions(visible)
         except Exception:  # pragma: no cover - defensive
             pass
 
@@ -2798,6 +2803,18 @@ class AppCore:
             raise IndexError(
                 f"atom index {index} is out of range for a {n_atoms}-atom model")
         return index
+
+
+    @classmethod
+    def _atom_indices(cls, values: Any, n_atoms: int) -> list:
+        """Normalize an atom-index iterable before any selection call is made."""
+        if isinstance(values, (str, bytes, Mapping)):
+            raise ValueError("atom indices must be a sequence of integers")
+        try:
+            values = list(values)
+        except TypeError as exc:
+            raise ValueError("atom indices must be a sequence of integers") from exc
+        return [cls._atom_index(value, n_atoms) for value in values]
 
 
     @staticmethod
@@ -2835,7 +2852,7 @@ class AppCore:
                 atoms = list(self._scene_selection.get(self._active_model_id, []))
         else:
             n_atoms = len(session.model.get_sites_cart())
-            atoms = [self._atom_index(a, n_atoms) for a in atoms]
+            atoms = self._atom_indices(atoms, n_atoms)
         if len(atoms) != need:
             hint = ("" if atoms else
                     " — session.select()/highlight() only draw; select with "
@@ -2963,6 +2980,7 @@ class AppCore:
         showing redraws whichever models hold cached dots for it."""
         from .live import PROBE_CLASHES, PROBE_CONTACTS
 
+        visible = self._boolean(visible, "probe channel visibility")
         if isinstance(channel, bool):
             raise ValueError(f"probe channel {channel!r} is not an integer")
         try:
@@ -2997,6 +3015,8 @@ class AppCore:
         lazy steps (reduce2, probe) are not re-entrant — two concurrent checks would
         race to hydrogenate the same model.
         """
+        clashes = self._boolean(clashes, "validation clashes")
+        hotspots = self._boolean(hotspots, "validation hotspots")
         entry = self._model_entry(self._active_model_id)
         if entry is None:
             raise ValueError("load a model first")
@@ -3091,6 +3111,7 @@ class AppCore:
         validator draws on its own channel (:func:`validation.channel_for`)."""
         from . import validation
 
+        visible = self._boolean(visible, "validation marker visibility")
         entry = self._model_entry(self._active_model_id)
         if entry is None:
             return
@@ -3119,15 +3140,16 @@ class AppCore:
         since it is the only thing that knows where the atoms actually belong. Takes
         effect on the next drag — a drag already running keeps what it started with.
         """
-        self._tug_into_density = bool(enabled)
+        self._tug_into_density = self._boolean(enabled, "tug into density")
 
 
     def set_tug_diagnostics(self, enabled: bool) -> None:
         """Per-gesture reporting in the status line: grabs that found no atom, and
         grab-to-first-motion latency with the zone-build cost — so a session where
         drags feel dead can say WHERE the time goes. Persisted."""
-        self._tug_diagnostics = bool(enabled)
-        self._settings.setValue("drag/diagnostics", "true" if enabled else "false")
+        self._tug_diagnostics = self._boolean(enabled, "tug diagnostics")
+        self._settings.setValue(
+            "drag/diagnostics", "true" if self._tug_diagnostics else "false")
 
 
     def set_tug_strength(self, strength: float) -> None:
@@ -3163,7 +3185,7 @@ class AppCore:
         moves under it and the neighborhood keeps settling even when the pointer is
         still, which is what lets it flow into density rather than only bend. Next drag.
         """
-        self._tug_continuous = bool(enabled)
+        self._tug_continuous = self._boolean(enabled, "continuous tug")
 
 
     def set_tug_scope(self, *, mode: Optional[str] = None,
@@ -3207,8 +3229,9 @@ class AppCore:
         pane — which is the old behavior, kept for anyone fitting a long way from the data
         who does not want the recompute between pulls.
         """
-        self._maps_after_drag = bool(enabled)
-        if not enabled and self._drag_map_timer is not None:
+        self._maps_after_drag = self._boolean(
+            enabled, "update maps after drag")
+        if not self._maps_after_drag and self._drag_map_timer is not None:
             self._drag_map_timer.stop()  # a pending re-phase is no longer wanted
 
 
@@ -3222,8 +3245,8 @@ class AppCore:
         the whole-structure maps stay put until **Recompute**. Needs reflections phased
         against the model (Make maps first). Takes effect on the next drag.
         """
-        self._live_diff = bool(enabled)
-        if not enabled:
+        self._live_diff = self._boolean(enabled, "live difference map")
+        if not self._live_diff:
             self._clear_live_diff()
 
 
@@ -3542,10 +3565,11 @@ class AppCore:
     def set_marker_visible(self, mid: str, visible: bool) -> None:
         """Hide or show a placed marker — it stays in the Objects list, just
         undrawn, until :meth:`remove_marker`."""
+        visible = self._boolean(visible, "marker visibility")
         entry = self._marker_entry(mid)
-        if entry is None or entry["visible"] == bool(visible):
+        if entry is None or entry["visible"] == visible:
             return
-        entry["visible"] = bool(visible)
+        entry["visible"] = visible
         self._draw_markers()
         self._emit_loaded_changed()
 
@@ -3579,6 +3603,7 @@ class AppCore:
         (the fit takes seconds); adds its result on the GUI thread."""
         from . import ligands
 
+        fit = self._boolean(fit, "ligand fit")
         code = (code or "").strip().upper()
         if not code:
             raise ValueError("enter a monomer code, e.g. GOL")
@@ -3599,6 +3624,7 @@ class AppCore:
         object is filed under."""
         from . import ligands
 
+        fit = self._boolean(fit, "ligand fit")
         smiles = (smiles or "").strip()
         if not smiles:
             raise ValueError("enter a SMILES string, e.g. CCO")
@@ -3618,6 +3644,7 @@ class AppCore:
         off the GUI thread, the add marshalled back onto it."""
         from . import ligands
 
+        fit = self._boolean(fit, "ligand fit")
         marker = self._marker_entry(mid)
         if marker is None:
             return
@@ -4158,6 +4185,7 @@ class AppCore:
         :meth:`stop_minimization` or by starting a drag. That keeps a steady window to
         stop it or hand the model to a drag, and keeps the running indicator honest.
         """
+        use_map = self._boolean(use_map, "map-guided minimization")
         entry = self._model_entry(self._active_model_id)
         if entry is None:
             raise ValueError("load a model first")
@@ -4972,6 +5000,9 @@ class AppCore:
 
     def set_volume_color(self, vid: str, color: str) -> None:
         """Set a volume's color live."""
+        from .live import _normalized_wire_color
+
+        color = _normalized_wire_color(color, "volume color")
         self._volume_command(vid, "color", color,
                              lambda c, ref, v: c.set_volume_color(ref, v))
 
@@ -4984,6 +5015,9 @@ class AppCore:
         is recomposed for it: a live command can only reach a node the composed
         scene already has.
         """
+        from .live import _normalized_wire_color
+
+        color = _normalized_wire_color(color, "negative volume color")
         entry = self._volume_entry(vid)
         if entry is None or entry.get("negative_color") == color:
             return
@@ -5081,16 +5115,17 @@ class AppCore:
         Independent of the map's own visibility: "just the green one" is a reading of a
         difference map, not a half-hidden object, so it survives the map being toggled.
         """
+        visible = self._boolean(visible, "negative contour visibility")
         entry = self._volume_entry(vid)
         if entry is None or not entry.get("negative_color"):
             return
-        if entry.get("negative_visible", True) == bool(visible):
+        if entry.get("negative_visible", True) == visible:
             return
-        entry["negative_visible"] = bool(visible)
+        entry["negative_visible"] = visible
         control = self._control_session()
         if control is not None:
             try:
-                control.set_volume_negative_visible(entry["ref"], bool(visible))
+                control.set_volume_negative_visible(entry["ref"], visible)
             except Exception:  # pragma: no cover - defensive
                 pass
         # The contour has a row of its own, so its eye has to follow it -- the same
@@ -5105,10 +5140,26 @@ class AppCore:
         on a round trip and runs on a background thread. Any connected session can take
         it — the scene is the page's, not one model's.
         """
+        try:
+            raw_path = os.fspath(path)
+            if not isinstance(raw_path, str):
+                raise TypeError
+            if "\0" in raw_path:
+                raise ValueError
+            target = Path(raw_path)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"screenshot path must be a filesystem path, got {path!r}") from exc
+        if not target.name:
+            raise ValueError("screenshot path needs a file name")
+        if target.exists() and target.is_dir():
+            raise ValueError(f"screenshot path is a directory: {target}")
+        if not target.parent.is_dir():
+            raise ValueError(f"screenshot directory does not exist: {target.parent}")
         session = self._control_session()
         if session is None:
             raise ValueError("nothing is loaded to photograph")
-        name = Path(path).name
+        name = target.name
 
         def work():
             try:
@@ -5120,7 +5171,7 @@ class AppCore:
                 self._status("screenshot failed: the viewport did not answer")
                 return
             try:
-                Path(path).write_bytes(png)
+                target.write_bytes(png)
             except OSError as exc:
                 self._status(f"could not write {name}: {exc}")
                 return
@@ -5259,6 +5310,7 @@ class AppCore:
         from .live import LiveSession
 
         rep = LiveSession._normalize_repr_type(rep)
+        shown = self._boolean(shown, "default representation flag")
         reps = list(self._default_model_reps)
         if shown and rep not in reps:
             reps.append(rep)
@@ -5274,8 +5326,9 @@ class AppCore:
 
     def set_default_model_show(self, label: str, shown: bool) -> None:
         """Persist a structure-type or Mol* interaction default for new models."""
+        shown = self._boolean(shown, "default model visibility")
         if label == "Mol* interactions":
-            self._default_model_interactions = bool(shown)
+            self._default_model_interactions = shown
             self._settings.setValue(
                 "defaults/molstar_interactions", "true" if shown else "false")
             self._settings.sync()
@@ -5779,13 +5832,14 @@ class AppCore:
         non-checkable and a click flashes why. That restriction predates the real diagnosis
         and is probably now unnecessary, but it has not been re-tested on software rendering.
         Maps hide the same way."""
+        visible = self._boolean(visible, "model visibility")
         entry = self._model_entry(mid)
-        if entry is None or entry["visible"] == bool(visible):
+        if entry is None or entry["visible"] == visible:
             return
         if not self._can_hide:
             return  # software: hiding any drawn object segfaults; the model stays shown
-        entry["visible"] = bool(visible)
-        entry["session"].set_structure_visible(bool(visible))  # a render skip, in place
+        entry["visible"] = visible
+        entry["session"].set_structure_visible(visible)  # a render skip, in place
         self._emit_loaded_changed()
 
 
@@ -5990,20 +6044,21 @@ class AppCore:
 
         Still refused on **software** WebGL (its checkbox is non-checkable, a click flashes
         why) — a restriction kept only because it has not been re-tested since."""
+        visible = self._boolean(visible, "volume visibility")
         entry = self._volume_entry(vid)
-        if entry is None or entry["visible"] == bool(visible):
+        if entry is None or entry["visible"] == visible:
             return
         if not self._can_hide:
             return  # software: hiding a map's isosurface segfaults; it stays shown
-        entry["visible"] = bool(visible)
+        entry["visible"] = visible
         control = self._control_session()
         if control is not None:
             if entry.get("color_by_resolution"):
                 # The colored surface is this map's representation: the one checkbox
                 # hides and shows it. The plain contour stays parked regardless.
-                control.set_localres_visible(bool(visible))
+                control.set_localres_visible(visible)
             else:
-                control.set_volume_visible(entry["ref"], bool(visible))  # a render skip
+                control.set_volume_visible(entry["ref"], visible)  # a render skip
         self._emit_loaded_changed()
 
 
@@ -6338,6 +6393,7 @@ class AppCore:
         """Toggle coloring a full map by its pinned resolution map. A plain appearance
         option — on streams the value-colored surface (and hides the uniform isosurface it
         stands in for); off restores the ordinary contour."""
+        on = self._boolean(on, "local-resolution coloring")
         full = self._volume_entry(full_vid)
         if full is None:
             return
@@ -8052,16 +8108,18 @@ class AppCore:
 
     def set_computed_interactions(self, visible: bool) -> None:
         """Show or hide Mol*'s computed interaction overlay on the loaded structure."""
-        self._computed_interactions_visible = bool(visible)
+        self._computed_interactions_visible = self._boolean(
+            visible, "computed interactions visibility")
         if self._session is not None:
             self._session.set_computed_interactions(self._computed_interactions_visible)
 
 
     def set_focus_surroundings(self, enabled: bool) -> None:
         """Toggle Mol*'s native click-focus ball-and-stick neighborhood scene-wide."""
-        self._focus_surroundings = bool(enabled)
+        self._focus_surroundings = self._boolean(enabled, "focus surroundings")
         self._settings.setValue(
-            "defaults/focus_surroundings", "true" if enabled else "false")
+            "defaults/focus_surroundings",
+            "true" if self._focus_surroundings else "false")
         self._settings.sync()
         effective = self._focus_surroundings and not self._selection_enabled
         for model in self._models:
@@ -8108,8 +8166,8 @@ class AppCore:
 
     def set_tug_enabled(self, enabled: bool) -> None:
         """Explicitly arm or disarm coordinate-changing atom drags scene-wide."""
-        self._tug_enabled = bool(enabled)
-        if enabled:
+        self._tug_enabled = self._boolean(enabled, "tug mode")
+        if self._tug_enabled:
             self.disable_mouse_selection()
         for model in self._models:
             try:
@@ -8117,7 +8175,7 @@ class AppCore:
             except Exception:  # pragma: no cover - defensive
                 pass
         self._status("Refine drag enabled — drag an atom to pull and minimize"
-                     if enabled else "Refine drag disabled")
+                     if self._tug_enabled else "Refine drag disabled")
 
 
     def _selection_flags(self) -> tuple:
@@ -8192,20 +8250,25 @@ class AppCore:
 
     def highlight_atoms_in(self, mid: Optional[str], indices) -> None:
         """Highlight atoms in one model's viewer (table -> viewer selection sync)."""
-        session = self.session_for(mid)
-        if session is None:
+        if mid is None:
             return
-        n_atoms = len(session.model.get_sites_cart())
-        session.highlight([self._atom_index(i, n_atoms) for i in indices])
+        entry = self._model_entry(mid, missing_ok=True)
+        if entry is None:
+            raise ValueError(f"no model {mid!r}")
+        session = entry["session"]
+        indices = self._atom_indices(indices, len(session.model.get_sites_cart()))
+        session.highlight(indices)
 
 
     def focus_atoms_in(self, mid: Optional[str], indices) -> None:
         """Aim the viewer camera at atoms in one model (table selection -> focus)."""
-        session = self.session_for(mid)
-        if session is None:
+        if mid is None:
             return
-        n_atoms = len(session.model.get_sites_cart())
-        indices = [self._atom_index(i, n_atoms) for i in indices]
+        entry = self._model_entry(mid, missing_ok=True)
+        if entry is None:
+            raise ValueError(f"no model {mid!r}")
+        session = entry["session"]
+        indices = self._atom_indices(indices, len(session.model.get_sites_cart()))
         if indices:
             session.focus(indices)
 
@@ -8371,6 +8434,9 @@ class AppCore:
             raise ValueError(f"residue chain id {chain!r} is not a string")
         if not isinstance(resid, str):
             raise ValueError(f"residue id {resid!r} is not a string")
+        focus = self._boolean(focus, "residue focus")
+        clip = self._boolean(clip, "residue clip")
+        context = self._boolean(context, "residue context")
         entry = self._model_entry(self._active_model_id)
         if entry is None:
             return None
@@ -8388,6 +8454,14 @@ class AppCore:
         self._select_fragment(entry["id"], entry["session"], entry, list(atoms),
                               focus=focus, clip=clip, context=context)
         return f"chain {key[0]} and resid {key[1]}"
+
+
+    @staticmethod
+    def _boolean(value: Any, label: str) -> bool:
+        """A control flag is a bool, not a truthy string or 0/1."""
+        if not isinstance(value, bool):
+            raise ValueError(f"{label} must be a bool, got {value!r}")
+        return value
 
 
     @staticmethod
@@ -8640,7 +8714,13 @@ class AppCore:
         into the scene selection so the atoms table + count reflect them. Returns
         the number of atoms selected. An empty string clears the model's selection.
         """
-        text = (text or "").strip()
+        if not isinstance(text, str):
+            raise ValueError(
+                f"selection expression must be a string, got {text!r}")
+        focus = self._boolean(focus, "selection focus")
+        clip = self._boolean(clip, "selection clip")
+        context = self._boolean(context, "selection context")
+        text = text.strip()
         mid = self._active_model_id
         session = self.active_model_session()
         if session is None or getattr(session, "model", None) is None:
@@ -8684,6 +8764,9 @@ class AppCore:
         this", however it was indicated. Returns the equivalent selection
         expression (for the selection box), or ``None`` when the index names no
         atom."""
+        focus = self._boolean(focus, "pick focus")
+        clip = self._boolean(clip, "pick clip")
+        context = self._boolean(context, "pick context")
         entry = self._model_entry(mid)
         if entry is not None and not entry["visible"]:
             # A pick on a hidden model is impossible — the page only reports
@@ -8727,6 +8810,8 @@ class AppCore:
         selection box ('' when emptied or no longer expressible as whole residues),
         or ``None`` when the index names no atom.
         """
+        clip = self._boolean(clip, "pick clip")
+        context = self._boolean(context, "pick context")
         entry = self._model_entry(mid)
         if entry is not None and not entry["visible"]:
             return None  # impossible pick — hidden models draw nothing

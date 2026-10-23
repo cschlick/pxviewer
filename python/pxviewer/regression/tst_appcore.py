@@ -336,6 +336,116 @@ def exercise_picks_and_measurements_validate_indices_and_modes():
         app.stop()
 
 
+def exercise_selection_and_control_boundaries_are_strict():
+    """Truthiness is not input validation: a string 'false' is a malformed flag,
+    not a request to hide anything; a malformed expression/index sequence fails
+    before selection state or persisted controls move."""
+    import tempfile
+    from pathlib import Path
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(sample_structure_path())
+        mid = app._models[0]["id"]
+        app.set_active_model(mid)
+        app.select_by_expression("chain A and resseq 1", focus=False,
+                                 clip=False, context=False)
+        before = (
+            app._active_model_id, dict(app._scene_selection),
+            app._computed_interactions_visible, app._focus_surroundings,
+            app._tug_enabled, app._tug_into_density, app._tug_diagnostics,
+            app._tug_continuous, app._maps_after_drag, app._live_diff,
+            getattr(app, "_hotspot_hydrogens", False),
+            app._default_model_interactions,
+            list(app._default_model_reps), set(app._default_shown_types))
+        jobs_before = app.job_state()
+        calls = [
+            lambda: app.set_model_visible(mid, "false"),
+            lambda: app.set_model_interactions(mid, "yes"),
+            lambda: app.set_computed_interactions("yes"),
+            lambda: app.set_focus_surroundings("yes"),
+            lambda: app.set_tug_enabled("yes"),
+            lambda: app.set_tug_into_density("yes"),
+            lambda: app.set_tug_diagnostics("yes"),
+            lambda: app.set_tug_continuous("yes"),
+            lambda: app.set_update_maps_after_drag("yes"),
+            lambda: app.set_live_difference_map("yes"),
+            lambda: app.set_hotspot_hydrogens("yes"),
+            lambda: app.set_validation_markers("rama", "yes"),
+            lambda: app.set_marker_visible("marker-1", "yes"),
+            lambda: app.set_volume_visible("volume-1", "no"),
+            lambda: app.set_volume_negative_visible("volume-1", "no"),
+            lambda: app.set_default_model_representation("cartoon", "yes"),
+            lambda: app.set_default_model_show("Protein", "no"),
+            lambda: app.set_model_type_hidden(mid, "Protein", "no"),
+            lambda: app.show_hotspot_field(mid, on="yes"),
+            lambda: app.set_probe_channel(0, "yes"),
+            lambda: app.fit_ligand_at_marker("marker-1", "GOL", fit="yes"),
+            lambda: app.fit_ligand_from_smiles_at_marker(
+                "marker-1", "CCO", "LIG", fit="yes"),
+            lambda: app.set_color_by_resolution("volume-1", "yes"),
+            lambda: app.run_validation(clashes="yes"),
+            lambda: app.minimize_model(use_map="yes"),
+            lambda: app.select_by_expression(None),
+            lambda: app.select_by_expression(1),
+            lambda: app.select_by_expression(
+                "chain A and resseq 1", focus="yes"),
+            lambda: app.select_picked_atom(mid, 0, focus="yes"),
+            lambda: app.toggle_picked_residue(mid, 0, clip="yes"),
+            lambda: app.focus_residue("A", "1", context="yes"),
+            lambda: app.measure_selection("distance", atoms="12"),
+            lambda: app.highlight_atoms_in("model", [0]),
+            lambda: app.highlight_atoms_in("model-99", [0]),
+            lambda: app.highlight_atoms_in(mid, None),
+            lambda: app.highlight_atoms_in(mid, [0.9]),
+            lambda: app.focus_atoms_in(mid, "01"),
+            lambda: app.focus_atoms_in(mid, [True]),
+        ]
+        for call in calls:
+            try:
+                call()
+            except (ValueError, TypeError, IndexError):
+                pass
+            else:
+                raise AssertionError("a malformed selection/control was accepted")
+        assert (
+            app._active_model_id, dict(app._scene_selection),
+            app._computed_interactions_visible, app._focus_surroundings,
+            app._tug_enabled, app._tug_into_density, app._tug_diagnostics,
+            app._tug_continuous, app._maps_after_drag, app._live_diff,
+            getattr(app, "_hotspot_hydrogens", False),
+            app._default_model_interactions,
+            list(app._default_model_reps), set(app._default_shown_types)) == before
+        assert app.job_state() == jobs_before
+
+        # An empty string is still the explicit clear operation — but only a
+        # string may request it.
+        assert app.select_by_expression(
+            "", focus=False, clip=False, context=False) == 0
+        assert app._scene_selection.get(mid) is None
+        app.highlight_atoms_in(mid, [0])
+        app.focus_atoms_in(mid, [0])
+
+        jobs = app.job_state()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for path in (None, "", b"shot.png", "shot\0.png", directory,
+                         directory / "missing" / "shot.png"):
+                try:
+                    app.save_screenshot(path)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("a bad screenshot path started a job")
+        assert app.job_state() == jobs
+    finally:
+        app.stop()
+
+
 def _scene_text(app):
     return (app._webapp.volume_dir
             / app._write_volume_scene().lstrip("/")).read_text()

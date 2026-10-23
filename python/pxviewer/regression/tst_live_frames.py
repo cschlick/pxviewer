@@ -132,6 +132,12 @@ def exercise_a_frame_of_the_wrong_length_is_rejected():
     with session() as live:
         with raises(ValueError):
             live.push([[0, 0, 0], [1, 1, 1]])    # 2 atoms; the topology has 4
+        original = live._data.coords.copy()
+        for changed in ("1", 1, [True], [0.9], [-1], [live._n_atoms]):
+            with raises(ValueError):
+                live.push(grid(4), changed=changed)
+        assert live._frame_index == 0 and live._last_frame is None
+        assert np.array_equal(live._data.coords, original)
 
 
 def exercise_nonfinite_view_controls_do_not_reach_replay_state():
@@ -242,7 +248,8 @@ def exercise_a_pick_reaches_its_handler():
                 # conformations the other five fields are identical for both conformers
                 # of an atom, so without it a pick does not say which one was clicked.
                 atom = {"id": 2, "name": "C", "resname": "UNL",
-                        "resseq": 1, "chain": "A", "altloc": "B"}
+                        "resseq": 1, "chain": "A", "altloc": "B",
+                        "index": 2, "repr": "ball-and-stick"}
                 await ws.send(json.dumps(
                     {"type": "pick", "empty": False, "atom": atom}))
                 # The handler runs on the session's own loop, so it is not ordered
@@ -252,6 +259,99 @@ def exercise_a_pick_reaches_its_handler():
         run_client(scenario)
         assert received[0]["id"] == 2
         assert received[0]["altloc"] == "B"
+
+
+def exercise_malformed_client_events_do_not_mutate_or_fire():
+    """The socket's event schema is a boundary, not a suggestion: a malformed
+    client message must not clear a selection, draw a primitive, tug an atom, or
+    reach a callback as a misleading ``None``."""
+    with session() as live:
+        picked, selected, measured, tugged = [], [], [], []
+        live.on_pick(picked.append)
+        live.on_selection(selected.append)
+        live.on_measurement(measured.append)
+        live.on_tug(lambda action, atom, target: tugged.append(
+            (action, atom, target)))
+        live._on_message(json.dumps(
+            {"type": "mouse-selection", "indices": [1, 0, 1]}))
+        assert live._mouse_selection_indices == [0, 1]
+        assert selected[-1].order == [1, 0]
+
+        valid_atom = {"id": 1, "name": "C", "resname": "UNL", "resseq": 1,
+                      "chain": "A", "altloc": "", "index": 1,
+                      "repr": "ball-and-stick"}
+        malformed = [
+            ["not", "an", "event"],
+            {"type": "pick", "empty": "no", "atom": valid_atom},
+            {"type": "pick", "empty": False, "shift": "yes", "atom": valid_atom},
+            {"type": "pick", "empty": False, "atom": None},
+            {"type": "pick", "empty": False, "atom": "atom"},
+            {"type": "pick", "empty": False,
+             "atom": dict(valid_atom, index=True)},
+            {"type": "pick", "empty": False,
+             "atom": dict(valid_atom, index=1.9)},
+            {"type": "pick", "empty": False,
+             "atom": dict(valid_atom, index=99)},
+            {"type": "pick", "empty": False,
+             "atom": {k: v for k, v in valid_atom.items() if k != "repr"}},
+            {"type": "mouse-selection", "indices": "01"},
+            {"type": "mouse-selection", "indices": None},
+            {"type": "mouse-selection", "indices": [0, "x"]},
+            {"type": "mouse-selection", "indices": [0, 1.9]},
+            {"type": "mouse-selection", "indices": [0, True]},
+            {"type": "mouse-selection", "indices": [0, 99]},
+            {"type": "measure", "kind": "distance", "atoms": "01"},
+            {"type": "measure", "kind": "distance", "atoms": [0, "1"]},
+            {"type": "measure", "kind": "distance", "atoms": [0, 1.9]},
+            {"type": "measure", "kind": "distance", "atoms": [0, True]},
+            {"type": "measure", "kind": "distance", "atoms": [0, 99]},
+            {"type": "measure", "kind": "nonsense", "atoms": [0, 1]},
+            {"type": "tug", "action": "begin", "atom": True},
+            {"type": "tug", "action": "begin", "atom": 1.9},
+            {"type": "tug", "action": "begin", "atom": 99},
+            {"type": "tug", "action": "move", "atom": 1,
+             "target": [0, 1, float("nan")]},
+            {"type": "tug", "action": "move", "atom": 1},
+            {"type": "volume-iso-changed", "ref": "volume-1",
+             "value": float("nan")},
+        ]
+        for event in malformed:
+            live._on_message(json.dumps(event))
+        assert live._mouse_selection_indices == [0, 1]
+        assert len(selected) == 1
+        assert picked == [] and measured == [] and tugged == []
+
+        live._on_message(json.dumps(
+            {"type": "pick", "empty": True, "shift": False}))
+        assert picked == [None]
+        live._on_message(json.dumps(
+            {"type": "tug", "action": "move", "atom": 1, "target": [1, 2, 3]}))
+        assert tugged == [("move", 1, [1.0, 2.0, 3.0])]
+
+
+def exercise_request_timeouts_are_validated_before_pending_slots():
+    """A bad timeout must fail before a request id is registered — otherwise an
+    accepted ``True``/``nan`` leaves a stale pending slot for a later response to
+    answer."""
+    with session() as live:
+        before = dict(live._pending)
+        for timeout in ("1", True, -1, float("nan"), float("inf")):
+            with raises(ValueError):
+                live.ping(timeout=timeout)
+            with raises(ValueError):
+                live.camera_state(timeout=timeout)
+            with raises(ValueError):
+                live.screenshot(timeout=timeout)
+            with raises(ValueError):
+                live.background_color(timeout=timeout)
+            with raises(ValueError):
+                live.wait_for_client(timeout=timeout)
+            with raises(ValueError):
+                live.wait_for_selection(timeout=timeout)
+        assert live._pending == before
+        assert live.ping(timeout=0) is None
+        assert live.wait_for_client(timeout=0) is False
+        assert live.wait_for_selection(timeout=0) is None
 
 
 def run():
