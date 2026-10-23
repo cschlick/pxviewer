@@ -26,6 +26,9 @@ they are missing a term, not rescaled. See :func:`score`.
 
 from __future__ import annotations
 
+import math
+import operator
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -79,9 +82,69 @@ DOMAIN = (0.0, 2.0)
 WARM = ["#FFD400", "#F46D43", "#B2182B"]
 
 
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return number
+
+
+def _positive_finite(value: Any, label: str) -> float:
+    number = _finite_number(value, label)
+    if number <= 0:
+        raise ValueError(f"{label} must be positive, got {value!r}")
+    return number
+
+
+def _nonnegative_finite(value: Any, label: str) -> float:
+    number = _finite_number(value, label)
+    if number < 0:
+        raise ValueError(f"{label} must be non-negative, got {value!r}")
+    return number
+
+
+def _strict_integer(value: Any, label: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    if number < minimum:
+        raise ValueError(f"{label} must be at least {minimum}, got {value!r}")
+    return number
+
+
+def _model_atom_count(model: Any) -> int:
+    try:
+        n_atoms = model.get_number_of_atoms()
+    except Exception as exc:
+        raise ValueError(f"model must be a cctbx model, got {model!r}") from exc
+    return _strict_integer(n_atoms, "model atom count")
+
+
+def _atom_values(values: Any, n_atoms: int, label: str = "values") -> np.ndarray:
+    try:
+        array = np.asarray(values, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a one-dimensional numeric array") from exc
+    if array.ndim != 1 or len(array) != n_atoms:
+        raise ValueError(
+            f"{label} must be a one-dimensional value per atom ({n_atoms}), "
+            f"got shape {array.shape!r}")
+    if not np.isfinite(array).all():
+        raise ValueError(f"{label} must contain only finite values")
+    return array
+
+
 def severity_color(value: float) -> str:
     """Return the fixed-scale color for a constant-valued severity contour."""
-    value = min(2.0, max(1.0, float(value)))
+    value = min(2.0, max(1.0, _finite_number(value, "severity")))
     position = (value - 1.0) * 2.0
     index = min(1, int(position))
     fraction = position - index
@@ -109,7 +172,12 @@ def hotspot_palette(background: Optional[str] = None) -> List[str]:
     Without a background (the query timed out, no viewer connected) it falls back to white,
     which reads as faded against the usual near-white viewport.
     """
-    clean = background if (isinstance(background, str) and background.startswith("#")) else _DEFAULT_CLEAN
+    if (background is None or not isinstance(background, str)
+            or not background.startswith("#")):
+        clean = _DEFAULT_CLEAN
+    else:
+        from .volume import _normalized_volume_color
+        clean = _normalized_volume_color(background, "background")
     return [clean, clean] + WARM  # 5 stops over (0,2): bg@0, bg@1 (the cut), then warm to 2
 
 #: Backwards-compatible default palette (green->red) is gone; call :func:`hotspot_palette`.
@@ -277,6 +345,9 @@ def clash_severity(model: Any, n_atoms: int, *, data_manager: Any = None,
 
 def fit_severity(mmm: Any, n_atoms: int, kind: str) -> np.ndarray:
     """Per-atom map-fit severity, from Q-score or from local map-model correlation."""
+    n_atoms = _strict_integer(n_atoms, "atom count")
+    if not isinstance(kind, str):
+        raise ValueError(f"fit kind must be one of {FIT_CHOICES}, got {kind!r}")
     if kind == "qscore":
         from .qscore import per_atom_qscore
 
@@ -317,9 +388,27 @@ def combine(components: Dict[str, np.ndarray], *, p: float = P_NORM) -> np.ndarr
     carry different numbers of applicable metrics (a carbonyl O has no rotamer term at all),
     and what lets the map term be dropped entirely without moving the scale.
     """
-    if not components:
-        raise ValueError("no components to combine")
-    stacked = np.vstack([np.asarray(v, dtype=float) for v in components.values()])
+    if not isinstance(components, Mapping) or not components:
+        raise ValueError("components must be a non-empty mapping of severity arrays")
+    p = _positive_finite(p, "p")
+    arrays = []
+    expected = None
+    for name, values in components.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"component name must be non-empty text, got {name!r}")
+        try:
+            array = np.asarray(values, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"component {name!r} must be a numeric array") from exc
+        if array.ndim != 1 or not np.isfinite(array).all():
+            raise ValueError(
+                f"component {name!r} must be a one-dimensional finite array")
+        if expected is None:
+            expected = len(array)
+        elif len(array) != expected:
+            raise ValueError("component arrays must all have the same length")
+        arrays.append(array)
+    stacked = np.vstack(arrays)
     return np.clip((stacked ** p).sum(axis=0) ** (1.0 / p), 0.0, SEVERITY_CAP)
 
 
@@ -346,12 +435,15 @@ def score(model: Any, *, mmm: Any = None, fit: str = "qscore", p: float = P_NORM
     an order of magnitude more clashes — at several times the cost. Only the clash component
     changes; every other severity, and the scale itself, is identical either way.
     """
-    if fit not in FIT_CHOICES:
+    if not isinstance(fit, str) or fit not in FIT_CHOICES:
         raise ValueError(f"fit must be one of {FIT_CHOICES}, not {fit!r}")
+    p = _positive_finite(p, "p")
+    if not isinstance(use_hydrogens, bool):
+        raise ValueError(f"use_hydrogens must be a bool, got {use_hydrogens!r}")
+    n_atoms = _model_atom_count(model)
     from .analysis import for_model
 
     analysis = for_model(model, analysis, data_manager=data_manager)
-    n_atoms = model.get_number_of_atoms()
     components: Dict[str, np.ndarray] = {}
     missing: List[str] = []
 
@@ -396,13 +488,17 @@ def residue_broadcast(model: Any, values: np.ndarray, *, reduce=max) -> np.ndarr
 
     Used for display only; the per-atom field is what the table and the components report.
     """
-    values = np.asarray(values, dtype=float)
+    if not callable(reduce):
+        raise ValueError(f"reduce must be callable, got {reduce!r}")
+    n_atoms = _model_atom_count(model)
+    values = _atom_values(values, n_atoms)
     out = values.copy()
     by_residue: Dict[tuple, List[int]] = {}
     for i, atom in enumerate(model.get_hierarchy().atoms_with_labels()):
         by_residue.setdefault((atom.chain_id, atom.resid(), atom.altloc), []).append(i)
     for indices in by_residue.values():
-        worst = reduce(values[i] for i in indices)
+        worst = _finite_number(
+            reduce([values[i] for i in indices]), "residue reduction")
         for i in indices:
             out[i] = worst
     return out
@@ -473,9 +569,14 @@ def severity_field(model: Any, values: np.ndarray, *, spacing: float = FIELD_SPA
     the one place the field says something the per-atom coloring does not; read the shell as
     "there is work in here", and the table for which residue it is.
     """
-    values = np.asarray(values, dtype=float)
+    n_atoms = _model_atom_count(model)
+    values = _atom_values(values, n_atoms)
+    spacing = _positive_finite(spacing, "spacing")
+    sigma = _positive_finite(sigma, "sigma")
+    p = _positive_finite(p, "p")
+    floor = _nonnegative_finite(floor, "floor")
     xyz = model.get_hierarchy().atoms().extract_xyz().as_numpy_array()
-    hot = np.flatnonzero(np.nan_to_num(values) > floor)
+    hot = np.flatnonzero(values > floor)
 
     # Half a voxel diagonal: the furthest an atom can be from the nearest grid point.
     plateau = spacing * np.sqrt(3.0) / 2.0
@@ -545,14 +646,42 @@ def encode_severity_box(field: np.ndarray, spacing: Any, origin, *,
     """
     import struct
 
-    arr = np.ascontiguousarray(field, dtype="float64")
+    try:
+        arr = np.ascontiguousarray(field, dtype="float64")
+    except (TypeError, ValueError) as exc:
+        raise ValueError("field must be a three-dimensional numeric array") from exc
+    if arr.ndim != 3 or not np.isfinite(arr).all():
+        raise ValueError(
+            f"field must be a finite three-dimensional array, got shape {arr.shape!r}")
     nx, ny, nz = arr.shape
-    normalized = np.clip(arr / cap, 0.0, 1.0).astype("<f4")
-    sx, sy, sz = ((float(spacing),) * 3 if np.isscalar(spacing)
-                  else tuple(float(v) for v in spacing))
-    ox, oy, oz = (float(o) * s for o, s in zip(origin, (sx, sy, sz)))
+    if not all((nx, ny, nz)):
+        raise ValueError("field must not have an empty axis")
+    cap = _positive_finite(cap, "cap")
+    cut = _nonnegative_finite(cut, "cut")
+    if cut > cap:
+        raise ValueError(f"cut must not exceed cap, got {cut!r} > {cap!r}")
+    steps_per_cell = _positive_finite(steps_per_cell, "steps_per_cell")
+    if np.isscalar(spacing):
+        spacing_values = (spacing,) * 3
+    else:
+        try:
+            spacing_values = tuple(spacing)
+        except TypeError as exc:
+            raise ValueError("spacing must be a positive scalar or a 3-vector") from exc
+    if len(spacing_values) != 3:
+        raise ValueError("spacing must be a positive scalar or a 3-vector")
+    sx, sy, sz = (_positive_finite(v, "spacing") for v in spacing_values)
+    try:
+        origin_values = tuple(origin)
+    except TypeError as exc:
+        raise ValueError("origin must be a finite 3-vector") from exc
+    if len(origin_values) != 3:
+        raise ValueError("origin must be a finite 3-vector")
+    ox, oy, oz = (_finite_number(o, "origin") * s
+                  for o, s in zip(origin_values, (sx, sy, sz)))
 
-    header = struct.pack("<ff", float(cut) / cap, float(steps_per_cell))
+    normalized = np.clip(arr / cap, 0.0, 1.0).astype("<f4")
+    header = struct.pack("<ff", cut / cap, steps_per_cell)
     header += struct.pack("<iii", int(nx), int(ny), int(nz))
     header += struct.pack("<fff", ox, oy, oz)
     # Axis-aligned steps: the field grid is orthogonal by construction.
@@ -569,6 +698,9 @@ def residue_columns(hotspots: Hotspots) -> List[str]:
     components are what say what is actually wrong. A severity with no visible provenance is
     the thing that gets screenshotted and refined against.
     """
+    if (not isinstance(hotspots, Hotspots)
+            or not isinstance(hotspots.components, Mapping)):
+        raise ValueError(f"hotspots must be a Hotspots result, got {hotspots!r}")
     return ["chain", "resid", "res", "severity"] + [
         COMPONENT_TITLES[k] for k in hotspots.components]
 
@@ -580,6 +712,16 @@ def residue_rows(model: Any, hotspots: Hotspots, *, limit: int = 200) -> List[li
     four backbone atoms, so summing would count one phi/psi four times, and it would rank a
     TRP above a GLY for no reason but size.
     """
+    if not isinstance(hotspots, Hotspots):
+        raise ValueError(f"hotspots must be a Hotspots result, got {hotspots!r}")
+    limit = _strict_integer(limit, "limit")
+    n_atoms = _model_atom_count(model)
+    values = _atom_values(hotspots.values, n_atoms, "hotspots.values")
+    if not isinstance(hotspots.components, Mapping):
+        raise ValueError("hotspots.components must be a mapping")
+    components = {
+        name: _atom_values(values, n_atoms, f"component {name!r}")
+        for name, values in hotspots.components.items()}
     hierarchy = model.get_hierarchy()
     by_residue: Dict[tuple, List[int]] = {}
     for i, atom in enumerate(hierarchy.atoms_with_labels()):
@@ -588,11 +730,11 @@ def residue_rows(model: Any, hotspots: Hotspots, *, limit: int = 200) -> List[li
 
     scored = []
     for key, indices in by_residue.items():
-        value = max(float(hotspots.values[i]) for i in indices)
+        value = max(float(values[i]) for i in indices)
         if value <= 0:
             continue  # clean; nothing to work on
         parts = [max(float(component[i]) for i in indices)
-                 for component in hotspots.components.values()]
+                 for component in components.values()]
         scored.append((value, key, parts))
 
     scored.sort(key=lambda item: item[0], reverse=True)

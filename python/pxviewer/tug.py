@@ -19,6 +19,9 @@ using the same restraint as the tug itself.
 
 from __future__ import annotations
 
+import math
+import operator
+from collections.abc import Mapping
 from typing import Any, List, Optional
 
 import numpy as np
@@ -66,11 +69,96 @@ JIGGLE_AMPLITUDE = 0.03
 JIGGLE_STEPS = 10
 
 
+def _strict_integer(value: Any, label: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    if number < minimum:
+        raise ValueError(f"{label} must be at least {minimum}, got {value!r}")
+    return number
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return number
+
+
+def _positive_finite(value: Any, label: str) -> float:
+    number = _finite_number(value, label)
+    if number <= 0:
+        raise ValueError(f"{label} must be positive, got {value!r}")
+    return number
+
+
+def _finite_vec3(value: Any, label: str) -> tuple:
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}")
+    try:
+        values = tuple(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}") from exc
+    if len(values) != 3:
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}")
+    return tuple(_finite_number(v, label) for v in values)
+
+
+def _validated_map_grid(map_data: Any) -> Any:
+    if map_data is None:
+        return None
+    try:
+        shape = tuple(map_data.all())
+    except Exception as exc:
+        raise ValueError(f"map_data must be a finite 3-D grid, got {map_data!r}") from exc
+    if len(shape) != 3 or any(
+            _strict_integer(v, "map grid axis", minimum=1) < 1 for v in shape):
+        raise ValueError(f"map_data must be a finite 3-D grid, got {map_data!r}")
+    try:
+        stats = map_data.as_1d().min_max_mean()
+        finite = math.isfinite(float(stats.min)) and math.isfinite(float(stats.max))
+    except Exception as exc:
+        raise ValueError(f"map_data must be a finite 3-D grid, got {map_data!r}") from exc
+    if not finite:
+        raise ValueError("map_data must contain only finite density values")
+    return map_data
+
+
+def _atom_indices(values: Any, n_atoms: int, label: str) -> List[int]:
+    if values is None:
+        return []
+    if isinstance(values, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence of atom indices")
+    try:
+        items = list(values)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of atom indices") from exc
+    indices = [_strict_integer(v, label) for v in items]
+    bad = [i for i in indices if i >= n_atoms]
+    if bad:
+        raise ValueError(f"{label} contains atom indices outside the model: {bad!r}")
+    return indices
+
+
 def flex_vec3(array):
     """An (N, 3) numpy array as a cctbx flex.vec3_double."""
     from cctbx.array_family import flex
 
-    return flex.vec3_double(np.ascontiguousarray(array, dtype=float))
+    try:
+        values = np.ascontiguousarray(array, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("array must be an (N, 3) finite numeric array") from exc
+    if values.ndim != 2 or values.shape[1] != 3 or not np.isfinite(values).all():
+        raise ValueError(f"array must be an (N, 3) finite numeric array, got {values.shape!r}")
+    return flex.vec3_double(values)
 
 
 class Tug:
@@ -114,27 +202,50 @@ class Tug:
         """
         from cctbx.array_family import flex
 
+        if not isinstance(mode, str) or mode not in ("sphere", "residues", "selection"):
+            raise ValueError(f"mode must be sphere, residues or selection, got {mode!r}")
+        radius = _positive_finite(radius, "radius")
+        flank = _strict_integer(flank, "flank")
+        pull_sigma = _positive_finite(pull_sigma, "pull_sigma")
+        map_weight = _finite_number(map_weight, "map_weight")
+        if map_weight < 0:
+            raise ValueError(f"map_weight must be non-negative, got {map_weight!r}")
+        steps = _strict_integer(steps, "steps", minimum=1)
+        map_data = _validated_map_grid(map_data)
+        atom = _strict_integer(atom, "atom")
+        try:
+            full_sites = model.get_sites_cart()
+            sites = full_sites.as_numpy_array()
+        except Exception as exc:
+            raise ValueError(f"model must be a cctbx model, got {model!r}") from exc
+        if sites.ndim != 2 or sites.shape[1] != 3 or not np.isfinite(sites).all():
+            raise ValueError("model must contain finite Cartesian sites")
+        if atom >= len(sites):
+            raise ValueError(f"no atom {atom} in this model")
+        selection_indices = (_atom_indices(selection, len(sites), "selection")
+                             if mode == "selection" else None)
+
         self.model = model
-        self.atom = int(atom)
+        self.atom = atom
         self.map_data = map_data
-        self.pull_sigma = float(pull_sigma)  # the pull restraint's sigma; smaller pulls harder
-        self.map_weight = float(map_weight)
-        self.steps = int(steps)
+        self.pull_sigma = pull_sigma  # the pull restraint's sigma; smaller pulls harder
+        self.map_weight = map_weight
+        self.steps = steps
 
         # Only if they are not already built: processing costs seconds and rebuilds
         # what is already there, which at the start of every drag is a freeze.
         if not model.restraints_manager_available():
             from . import edits
             edits.build_restraints(model)  # honors user restraint edits on the model
+        # Restraint processing can replace the model's coordinate container;
+        # the pre-validation sites only proved the atom/selection range.
         self._full_sites = model.get_sites_cart()
         sites = self._full_sites.as_numpy_array()
-        if not 0 <= self.atom < len(sites):
-            raise ValueError(f"no atom {atom} in this model")
 
         if mode == "selection":
-            zone = _selection_zone(model, self.atom, selection or [], len(sites))
+            zone = _selection_zone(model, self.atom, selection_indices, len(sites))
         elif mode == "residues":
-            zone = _residue_zone(model, self.atom, int(flank), len(sites))
+            zone = _residue_zone(model, self.atom, flank, len(sites))
         else:
             zone = _zone_selection(model, sites, self.atom, radius)
         self._zone = flex.bool(zone.tolist())
@@ -160,13 +271,14 @@ class Tug:
         the new atom. Milliseconds, against the occasional >1 s cold build. Returns
         False when ``atom`` is outside this zone — build a fresh Tug instead. Call
         only on a finished Tug (finish() removed the old reference restraints)."""
-        hits = np.flatnonzero(self._indices == int(atom))
+        atom = _strict_integer(atom, "atom")
+        hits = np.flatnonzero(self._indices == atom)
         if not len(hits):
             return False
-        self.atom = int(atom)
+        self.atom = atom
         self._local = int(hits[0])
         if pull_sigma is not None:
-            self.pull_sigma = float(pull_sigma)
+            self.pull_sigma = _positive_finite(pull_sigma, "pull_sigma")
         self._full_sites = self.model.get_sites_cart()
         self._sites = self._full_sites.select(self._zone)
         # A clean slate of reference restraints at the CURRENT positions.
@@ -180,7 +292,7 @@ class Tug:
     def set_target(self, target) -> None:
         """Aim the pull at ``target`` without stepping. Paired with :meth:`step` for a
         free-running drag, where the target moves under a minimizer that never stops."""
-        self._tug(target)
+        self._tug(_finite_vec3(target, "target"))
 
     def step(self, jiggle: float = 0.0, steps: Optional[int] = None) -> np.ndarray:
         """One burst of minimizer steps toward the current target. Returns all sites.
@@ -194,6 +306,11 @@ class Tug:
         to shake is enough to break geometry, and the minimizer only pulls back what it
         can reach in a burst.
         """
+        jiggle = _finite_number(jiggle, "jiggle")
+        if jiggle < 0:
+            raise ValueError(f"jiggle must be non-negative, got {jiggle!r}")
+        if steps is not None:
+            steps = _strict_integer(steps, "steps", minimum=1)
         if jiggle > 0:
             noise = np.random.normal(0.0, jiggle, (self._sites.size(), 3))
             self._sites = self._sites + flex_vec3(noise)
@@ -216,6 +333,10 @@ class Tug:
         fling visibly settles rather than freezing mid-motion. ``on_frame`` receives each
         intermediate conformation (the whole model's sites), for streaming the wind-down.
         """
+        if on_frame is not None and not callable(on_frame):
+            raise ValueError(f"on_frame must be callable, got {on_frame!r}")
+        max_iterations = _strict_integer(
+            max_iterations, "max_iterations", minimum=1)
         import scitbx.lbfgs
         from cctbx import geometry_restraints
         from mmtbx.refinement import geometry_minimization
@@ -343,7 +464,8 @@ class Tug:
         from cctbx import geometry_restraints
         from mmtbx.refinement import geometry_minimization
 
-        n = self.steps if steps is None else int(steps)
+        n = (self.steps if steps is None
+             else _strict_integer(steps, "steps", minimum=1))
 
         if self.map_data is not None:
             from cctbx.maptbx import real_space_refinement_simple
@@ -381,6 +503,16 @@ def _zone_selection(model: Any, sites: np.ndarray, atom: int, radius: float) -> 
     Whole ones: half a residue in the zone would have its own bonds cut by ``grm.select``
     and would come apart.
     """
+    try:
+        sites = np.asarray(sites, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sites must be an (N, 3) finite array") from exc
+    if sites.ndim != 2 or sites.shape[1] != 3 or not np.isfinite(sites).all():
+        raise ValueError(f"sites must be an (N, 3) finite array, got {sites.shape!r}")
+    atom = _strict_integer(atom, "atom")
+    if atom >= len(sites):
+        raise ValueError(f"no atom {atom} in this model")
+    radius = _positive_finite(radius, "radius")
     near = np.linalg.norm(sites - sites[atom], axis=1) < radius
     zone = np.zeros(len(sites), dtype=bool)
     for residue in model.get_hierarchy().residue_groups():
@@ -400,6 +532,11 @@ def _residue_zone(model: Any, atom: int, flank: int, n_atoms: int) -> np.ndarray
     reused for a later block — its waters, say — is a separate block and does not extend
     the stretch into it).
     """
+    atom = _strict_integer(atom, "atom")
+    flank = _strict_integer(flank, "flank")
+    n_atoms = _strict_integer(n_atoms, "atom count")
+    if atom >= n_atoms:
+        raise ValueError(f"no atom {atom} in this model")
     zone = np.zeros(n_atoms, dtype=bool)
     for m in model.get_hierarchy().models():
         for chain in m.chains():
@@ -422,8 +559,12 @@ def _selection_zone(model: Any, atom: int, selection: Any, n_atoms: int) -> np.n
     on any handle, even one just outside the picked set, without the pull having nothing to
     act on.
     """
-    want = set(int(i) for i in selection)
-    want.add(int(atom))
+    atom = _strict_integer(atom, "atom")
+    n_atoms = _strict_integer(n_atoms, "atom count")
+    if atom >= n_atoms:
+        raise ValueError(f"no atom {atom} in this model")
+    want = set(_atom_indices(selection, n_atoms, "selection"))
+    want.add(atom)
     zone = np.zeros(n_atoms, dtype=bool)
     for residue in model.get_hierarchy().residue_groups():
         iseqs = np.asarray(residue.atoms().extract_i_seq(), dtype=int)

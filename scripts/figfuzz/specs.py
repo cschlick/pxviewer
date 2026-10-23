@@ -1544,6 +1544,53 @@ def corpus(data_dir, seed=0):
               "sessions. Bad inputs must fail before file access, subprocesses "
               "or state mutation; valid helpers still behave.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("z01-scene-url-boundaries", "Standalone scene URL boundaries",
+              "Exercise api.create_view/create_example_view and "
+              "mvs_builder.create_example_view with malformed URL values, "
+              "titles, formats and component documents. Bad inputs must fail "
+              "before composing MolViewSpec state or returning a misleading "
+              "MVSJ document; valid builders stay byte-compatible.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("z02-hotspot-field-boundaries", "Hotspot field boundaries",
+              "Exercise hotspots severity colors/palettes, combine/score, "
+              "residue_broadcast, severity_field, encode_severity_box and "
+              "residue_rows with malformed values, models, norms, spacing, "
+              "origins and limits. Bad inputs must fail before arrays, bytes "
+              "or misleading rows; valid calibrated output stays exact.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("z03-tug-zone-boundaries", "Tug zone boundaries",
+              "Exercise tug.Tug and its zone helpers with malformed models, "
+              "atom indices, modes, radii, flanks, selections, targets, "
+              "weights, sigmas, steps, jiggles and callbacks. Bad inputs must "
+              "fail before restraint or coordinate mutation; valid zones and "
+              "moves still update honestly.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("z04-validation-rollup-boundaries", "Validation rollup boundaries",
+              "Exercise validation_events per_atom/per_atom_field/"
+              "outlier_atoms/restrict/summarize/check_field_agreement with "
+              "malformed events, atom counts, metrics, transforms, fills, "
+              "indices, sampled fields, sites and limits. Bad inputs must fail "
+              "before arrays or silent metric loss; valid aggregates stay exact.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("z05-tutorial-schema-boundaries", "Tutorial schema boundaries",
+              "Exercise tutorial.Step/Tutorial and loader helpers with "
+              "malformed titles, text, steps, callbacks and sample names. Bad "
+              "inputs must fail before coach state, callbacks or file lookup; "
+              "valid tutorial factories still produce usable steps.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("z06-viewstate-payload-boundaries", "Saved-view payload boundaries",
+              "Exercise viewstate document validation and restore helpers with "
+              "malformed object kinds/sources/data paths, markers, nested "
+              "selection/representation indices, truthy flags and unbounded "
+              "runs. Bad documents must fail before teardown, registry or "
+              "wire mutation; valid views still restore exactly.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

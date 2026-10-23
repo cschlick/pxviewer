@@ -16,13 +16,24 @@ means adding another walkthrough is just another list. The coach widget lives in
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any, Callable, List, Optional
+
+
+def _nonempty_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{label} must be non-empty text, got {value!r}")
+    return value
 
 
 class Step:
     def __init__(self, text: str, *, done: Optional[Callable[[Any], bool]] = None,
                  target: Optional[Callable[[Any], Any]] = None) -> None:
-        self.text = text
+        self.text = _nonempty_text(text, "step text")
+        if done is not None and not callable(done):
+            raise ValueError(f"done must be callable, got {done!r}")
+        if target is not None and not callable(target):
+            raise ValueError(f"target must be callable, got {target!r}")
         self.done = done        # (cw) -> bool; when True the step reads Next, not Skip
         self.target = target    # (cw) -> QWidget the "Show me where" button flashes
 
@@ -41,8 +52,16 @@ class Tutorial:
 
     def __init__(self, title: str, steps: List[Step],
                  loader: Optional[Callable[[Any], None]] = None) -> None:
-        self.title = title
-        self.steps = steps
+        self.title = _nonempty_text(title, "tutorial title")
+        if (not isinstance(steps, Sequence)
+                or isinstance(steps, (str, bytes, bytearray, Mapping))
+                or not steps):
+            raise ValueError("steps must be a non-empty sequence of Step objects")
+        if any(not isinstance(step, Step) for step in steps):
+            raise ValueError("steps must be a non-empty sequence of Step objects")
+        if loader is not None and not callable(loader):
+            raise ValueError(f"loader must be callable, got {loader!r}")
+        self.steps = list(steps)
         self.loader = loader
 
 
@@ -50,10 +69,14 @@ def _load_bundled(desktop: Any, filename: str) -> None:
     """Load one of the bundled sample structures by name."""
     from .loader import sample_structure_path
 
+    filename = _nonempty_text(filename, "sample filename")
+    load_file = getattr(desktop, "load_file", None)
+    if not callable(load_file):
+        raise ValueError("desktop must provide a load_file(path) method")
     path = sample_structure_path(filename)
     if path is None:
         raise FileNotFoundError("the bundled sample %s is missing" % filename)
-    desktop.load_file(str(path))
+    load_file(str(path))
 
 
 #: The worked example: p53 bound to the nucleosome, a 4.2 A cryo-EM reconstruction whose
@@ -74,7 +97,10 @@ def _fetch_local_resolution(desktop: Any) -> None:
     step waits on :func:`_resolution_ready` instead, so the walkthrough is honest about
     what it is waiting for.
     """
-    desktop.fetch_and_compute_resolution(
+    fetch = getattr(desktop, "fetch_and_compute_resolution", None)
+    if not callable(fetch):
+        raise ValueError("desktop must provide fetch_and_compute_resolution()")
+    fetch(
         pdb_id=LOCAL_RESOLUTION_PDB_ID, emdb_number=LOCAL_RESOLUTION_EMDB,
         with_model=True, color=True, reuse_existing=True)
 

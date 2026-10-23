@@ -27,9 +27,11 @@ focuses would move it — it goes last).
 from __future__ import annotations
 
 import json
+import math
+import operator
 import time
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from .cctbx_io import (
@@ -259,6 +261,236 @@ def _volume_data(app, entry, path, data_dir, bundle_data) -> Optional[str]:
 
 # -- load ----------------------------------------------------------------------
 
+def _strict_index(value, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an atom index, got {value!r}")
+    try:
+        index = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an atom index, got {value!r}") from exc
+    if index < 0:
+        raise ValueError(f"{label} must be an atom index, got {value!r}")
+    return index
+
+
+def _finite_number(value, label: str) -> float:
+    if isinstance(value, (bool, str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return number
+
+
+def _finite_vec3(value, label: str) -> None:
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}")
+    try:
+        values = tuple(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}") from exc
+    if len(values) != 3:
+        raise ValueError(f"{label} must be a finite 3-vector, got {value!r}")
+    for item in values:
+        _finite_number(item, label)
+
+
+def _optional_bool(value, label: str) -> None:
+    if value is not None and not isinstance(value, bool):
+        raise ValueError(f"{label} must be a bool, got {value!r}")
+
+
+def _optional_text(value, label: str, *, required: bool = False) -> None:
+    if value is None and not required:
+        return
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{label} must be non-empty text, got {value!r}")
+
+
+def _mapping_sequence(value, label: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence of mappings")
+    try:
+        rows = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of mappings") from exc
+    if any(not isinstance(row, Mapping) for row in rows):
+        raise ValueError(f"{label} must be a sequence of mappings")
+
+
+def _index_sequence(value, label: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence of atom indices")
+    try:
+        rows = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of atom indices") from exc
+    for row in rows:
+        _strict_index(row, label)
+
+
+def _encoded_index_set(value, label: str) -> None:
+    if value is None:
+        return
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be an encoded index mapping")
+    for key in ("runs", "list"):
+        encoded = value.get(key)
+        if encoded is None:
+            continue
+        if isinstance(encoded, (str, bytes, bytearray, Mapping)):
+            raise ValueError(f"{label}.{key} must be a sequence")
+        try:
+            rows = list(encoded)
+        except TypeError as exc:
+            raise ValueError(f"{label}.{key} must be a sequence") from exc
+        if key == "list":
+            for row in rows:
+                _strict_index(row, f"{label}.list")
+        else:
+            for row in rows:
+                if isinstance(row, (str, bytes, bytearray, Mapping)):
+                    raise ValueError(f"{label}.runs must contain index pairs")
+                try:
+                    pair = tuple(row)
+                except TypeError as exc:
+                    raise ValueError(
+                        f"{label}.runs must contain index pairs") from exc
+                if len(pair) != 2:
+                    raise ValueError(f"{label}.runs must contain index pairs")
+                start, end = (_strict_index(v, f"{label}.runs") for v in pair)
+                if start > end:
+                    raise ValueError(f"{label}.runs must be ascending index pairs")
+
+
+def _validated_marker(marker: Mapping, label: str) -> None:
+    _optional_text(marker.get("id"), f"{label}.id", required=True)
+    _optional_text(marker.get("name"), f"{label}.name", required=True)
+    _finite_vec3(marker.get("position"), f"{label}.position")
+    atom = marker.get("atom")
+    if atom is not None:
+        _strict_index(atom, f"{label}.atom")
+    if not isinstance(marker.get("visible"), bool):
+        raise ValueError(f"{label}.visible must be a bool")
+
+
+def _validated_camera(camera, label: str) -> None:
+    if not isinstance(camera, Mapping):
+        raise ValueError(f"{label} must be a camera state mapping")
+    for key in ("target", "position", "up"):
+        _finite_vec3(camera.get(key), f"{label}.{key}")
+    radius = _finite_number(camera.get("radius"), f"{label}.radius")
+    fov = _finite_number(camera.get("fov"), f"{label}.fov")
+    if radius <= 0 or fov <= 0:
+        raise ValueError(f"{label} radius and fov must be positive")
+
+
+def _validated_saved_color(color, label: str, *, extras=()) -> None:
+    if color is None:
+        return
+    if isinstance(color, str) and color in extras:
+        return
+    from .volume import _normalized_volume_color
+    _normalized_volume_color(color, label)
+
+
+_MODEL_COLOR_THEMES = frozenset({
+    "element-symbol", "chain-id", "secondary-structure", "residue-name",
+    "hydrophobicity", "bfactor", "occupancy", "qscore", "mapcc", "hotspot"})
+
+
+def _validated_object_spec(spec: Mapping, label: str) -> None:
+    kind = spec.get("kind")
+    if kind not in ("model", "volume"):
+        raise ValueError(f"{label} kind must be model or volume, got {kind!r}")
+    _optional_text(spec.get("id"), f"{label}.id", required=True)
+    _optional_text(spec.get("name"), f"{label}.name")
+    _optional_text(spec.get("group"), f"{label}.group")
+    source = spec.get("source")
+    if source is not None:
+        if not isinstance(source, Mapping):
+            raise ValueError(f"{label} has a malformed source")
+        _optional_text(source.get("kind"), f"{label}.source.kind")
+        if source.get("kind") == "file":
+            _optional_text(source.get("path"), f"{label}.source.path", required=True)
+        else:
+            _optional_text(source.get("path"), f"{label}.source.path")
+        if source.get("fetched") is not None and not isinstance(
+                source["fetched"], Mapping):
+            raise ValueError(f"{label}.source.fetched must be a mapping")
+    data = spec.get("data")
+    if data is not None:
+        _optional_text(data, f"{label}.data", required=True)
+        if "\\" in data:
+            raise ValueError(f"{label}.data path escapes the view")
+        rel = PurePosixPath(data)
+        if rel.is_absolute() or ".." in rel.parts:
+            raise ValueError(f"{label}.data path escapes the view")
+    for key in ("visible", "interactions", "context", "negative_visible",
+                "is_resolution", "color_by_resolution"):
+        _optional_bool(spec.get(key), f"{label}.{key}")
+    clip = spec.get("clip")
+    if clip is not None:
+        if isinstance(clip, (str, bytes, bytearray, Mapping)):
+            raise ValueError(f"{label}.clip must be two finite numbers")
+        try:
+            values = tuple(clip)
+        except TypeError as exc:
+            raise ValueError(f"{label}.clip must be two finite numbers") from exc
+        if len(values) != 2:
+            raise ValueError(f"{label}.clip must be two finite numbers")
+        for value in values:
+            _finite_number(value, f"{label}.clip")
+    sphere = spec.get("sphere")
+    if sphere is not None:
+        if not isinstance(sphere, Mapping):
+            raise ValueError(f"{label}.sphere must be a mapping")
+        _optional_text(sphere.get("mode"), f"{label}.sphere.mode")
+        if sphere.get("radius") is not None:
+            radius = _finite_number(sphere["radius"], f"{label}.sphere.radius")
+            if radius <= 0:
+                raise ValueError(f"{label}.sphere.radius must be positive")
+        if sphere.get("center") is not None:
+            _finite_vec3(sphere["center"], f"{label}.sphere.center")
+    _mapping_sequence(spec.get("reprs"), f"{label}.reprs")
+    _mapping_sequence(spec.get("primitives"), f"{label}.primitives")
+    _index_sequence(spec.get("hidden_atoms"), f"{label}.hidden_atoms")
+    if spec.get("hidden_types") is not None:
+        if isinstance(spec["hidden_types"], (str, bytes, bytearray, Mapping)):
+            raise ValueError(f"{label}.hidden_types must be a sequence")
+        try:
+            hidden_types = list(spec["hidden_types"])
+        except TypeError as exc:
+            raise ValueError(f"{label}.hidden_types must be a sequence") from exc
+        for item in hidden_types:
+            _optional_text(item, f"{label}.hidden_types", required=True)
+    selection = spec.get("selection")
+    if selection is not None:
+        if not isinstance(selection, Mapping):
+            raise ValueError(f"{label}.selection must be a mapping")
+        _index_sequence(selection.get("indices"), f"{label}.selection.indices")
+    for layer in spec.get("reprs") or []:
+        _encoded_index_set(layer.get("on"), f"{label}.reprs.on")
+    if spec.get("attribute") is not None and not isinstance(
+            spec["attribute"], Mapping):
+        raise ValueError(f"{label}.attribute must be a mapping")
+    if spec.get("box") is not None and not isinstance(spec["box"], Mapping):
+        raise ValueError(f"{label}.box must be a mapping")
+    if spec.get("position") is not None:
+        _finite_vec3(spec["position"], f"{label}.position")
+    color_extras = _MODEL_COLOR_THEMES if kind == "model" else ()
+    for key in ("color", "negative_color", "color_default"):
+        _validated_saved_color(
+            spec.get(key), f"{label}.{key}", extras=color_extras)
+
+
 def _validated_view_document(doc, path: Path) -> dict:
     """Reject malformed view state before a restore can clear the scene."""
     if not isinstance(doc, Mapping):
@@ -277,28 +509,25 @@ def _validated_view_document(doc, path: Path) -> dict:
     for i, spec in enumerate(objects):
         if not isinstance(spec, Mapping):
             raise ValueError(f"{path.name} object {i} is not an object specification")
-        if not isinstance(spec.get("id"), str) or not spec["id"]:
-            raise ValueError(f"{path.name} object {i} has no valid id")
-        if not isinstance(spec.get("kind"), str) or not spec["kind"]:
-            raise ValueError(f"{path.name} object {i} has no valid kind")
-        source = spec.get("source")
-        if source is not None and not isinstance(source, Mapping):
-            raise ValueError(f"{path.name} object {i} has a malformed source")
-        data = spec.get("data")
-        if data is not None:
-            if not isinstance(data, str) or not data or "\0" in data:
-                raise ValueError(f"{path.name} object {i} has a malformed data path")
-            rel = Path(data)
-            if rel.is_absolute() or ".." in rel.parts:
-                raise ValueError(f"{path.name} object {i} data path escapes the view")
+        _validated_object_spec(spec, f"{path.name} object {i}")
     markers = doc.get("markers")
     if markers is not None:
         if (not isinstance(markers, list)
                 or any(not isinstance(m, Mapping) for m in markers)):
             raise ValueError(f"{path.name} has a malformed markers list")
+        for i, marker in enumerate(markers):
+            _validated_marker(marker, f"{path.name} marker {i}")
     active = doc.get("active")
     if active is not None and not isinstance(active, str):
         raise ValueError(f"{path.name} has a malformed active object id")
+    if doc.get("bundle_data") is not None and not isinstance(
+            doc["bundle_data"], bool):
+        raise ValueError(f"{path.name} has a malformed bundle_data flag")
+    _validated_saved_color(doc.get("background"), f"{path.name} background")
+    if doc.get("camera") is not None:
+        _validated_camera(doc["camera"], f"{path.name} camera")
+    if doc.get("saved") is not None and not isinstance(doc["saved"], str):
+        raise ValueError(f"{path.name} has a malformed saved timestamp")
     return dict(doc)
 
 
@@ -607,16 +836,35 @@ def _apply_model_state(app, spec, mid) -> None:
         _replay_rep_layer(session, layer)
 
 
-def _decode_index_set(enc) -> list:
+def _decode_index_set(enc, n_atoms: int) -> list:
     """Inverse of live._encode_index_set — the wire's {runs}/{list} forms."""
-    enc = enc or {}
-    idx = [i for s, e in enc.get("runs") or [] for i in range(int(s), int(e) + 1)]
-    idx.extend(int(i) for i in enc.get("list") or [])
+    if not isinstance(enc, Mapping):
+        raise ValueError("representation selection must be an encoded index mapping")
+    _encoded_index_set(enc, "representation selection")
+    n_atoms = _strict_index(n_atoms, "atom count")
+    idx = []
+    for s, e in enc.get("runs") or []:
+        s, e = _strict_index(s, "run start"), _strict_index(e, "run end")
+        if s > e or e >= n_atoms:
+            raise ValueError("representation selection is outside the model")
+        idx.extend(range(s, e + 1))
+    for i in enc.get("list") or []:
+        i = _strict_index(i, "atom index")
+        if i >= n_atoms:
+            raise ValueError("representation selection is outside the model")
+        idx.append(i)
     return idx
 
 
 def _replay_rep_layer(session, spec: dict) -> None:
-    on = _decode_index_set(spec.get("on")) if spec.get("on") else None
+    if not isinstance(spec, Mapping):
+        raise ValueError("saved representation layer must be a mapping")
+    model = getattr(session, "model", None)
+    try:
+        n_atoms = len(model.get_sites_cart()) if model is not None else 0
+    except Exception:
+        n_atoms = 0
+    on = _decode_index_set(spec.get("on"), n_atoms) if spec.get("on") else None
     try:
         if spec.get("color") == "attribute":
             attr = spec.get("attribute") or {}

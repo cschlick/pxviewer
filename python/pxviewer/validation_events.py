@@ -63,6 +63,8 @@ from __future__ import annotations
 
 import json
 import math
+import operator
+from collections.abc import Mapping
 from dataclasses import dataclass, field as _field
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -1025,6 +1027,73 @@ def extract_fit(mmm, d_min, *,
 _UNSET = object()
 
 
+def _strict_integer(value: Any, label: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    if number < minimum:
+        raise ValueError(f"{label} must be at least {minimum}, got {value!r}")
+    return number
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return number
+
+
+def _metric_name(value: Optional[str], label: str = "metric") -> Optional[str]:
+    if value is not None and (not isinstance(value, str) or not value):
+        raise ValueError(f"{label} must be a non-empty metric name, got {value!r}")
+    return value
+
+
+def _validated_events(events: Iterable[ValidationEvent]) -> List[ValidationEvent]:
+    if isinstance(events, (str, bytes, bytearray, Mapping)):
+        raise ValueError("events must be an iterable of ValidationEvent objects")
+    try:
+        items = list(events)
+    except TypeError as exc:
+        raise ValueError("events must be an iterable of ValidationEvent objects") from exc
+    for event in items:
+        _metric_name(getattr(event, "metric", None), "event metric")
+        _finite_number(getattr(event, "value", None), "event value")
+        units = getattr(event, "units", None)
+        if not isinstance(units, str) or not units:
+            raise ValueError(f"event units must be non-empty text, got {units!r}")
+        if not isinstance(getattr(event, "outlier", None), bool):
+            raise ValueError("event outlier must be a bool")
+        atom_indices = getattr(event, "atom_indices", None)
+        if isinstance(atom_indices, (str, bytes, bytearray, Mapping)):
+            raise ValueError("event atom_indices must be a sequence of indices")
+        try:
+            indices = list(atom_indices)
+        except TypeError as exc:
+            raise ValueError("event atom_indices must be a sequence of indices") from exc
+        for i in indices:
+            _strict_integer(i, "event atom index")
+    return items
+
+
+def _atom_index_set(atom_indices: Iterable[int]) -> set:
+    if isinstance(atom_indices, (str, bytes, bytearray, Mapping)):
+        raise ValueError("atom_indices must be a sequence of atom indices")
+    try:
+        values = list(atom_indices)
+    except TypeError as exc:
+        raise ValueError("atom_indices must be a sequence of atom indices") from exc
+    return {_strict_integer(i, "atom index") for i in values}
+
+
 def per_atom(events: Iterable[ValidationEvent], n_atoms: int, *, metric: Optional[str] = None,
              transform=None, outliers_only: bool = False, skip_nonpositive=_UNSET,
              fill=_UNSET) -> np.ndarray:
@@ -1045,7 +1114,25 @@ def per_atom(events: Iterable[ValidationEvent], n_atoms: int, *, metric: Optiona
     a corrupted field — use :func:`per_atom_field`. Passing ``transform`` counts as saying:
     a caller mapping a correlation onto a badness scale has already thought about it.
     """
-    events = list(events)
+    events = _validated_events(events)
+    n_atoms = _strict_integer(n_atoms, "atom count")
+    metric = _metric_name(metric)
+    if transform is not None and not callable(transform):
+        raise ValueError(f"transform must be callable, got {transform!r}")
+    if not isinstance(outliers_only, bool):
+        raise ValueError(f"outliers_only must be a bool, got {outliers_only!r}")
+    if skip_nonpositive is not _UNSET and not isinstance(skip_nonpositive, bool):
+        raise ValueError(
+            f"skip_nonpositive must be a bool, got {skip_nonpositive!r}")
+    if fill is not _UNSET:
+        if isinstance(fill, (bool, str, bytes, bytearray, Mapping)):
+            raise ValueError(f"fill must be numeric, got {fill!r}")
+        try:
+            fill = float(fill)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"fill must be numeric, got {fill!r}") from exc
+        if math.isinf(fill):
+            raise ValueError(f"fill must not be infinite, got {fill!r}")
     if skip_nonpositive is _UNSET and fill is _UNSET and transform is None:
         offenders = sorted({e.metric for e in events
                             if e.metric in MAP_FIT_METRICS
@@ -1068,11 +1155,15 @@ def per_atom(events: Iterable[ValidationEvent], n_atoms: int, *, metric: Optiona
             continue
         if outliers_only and not event.outlier:
             continue
-        value = float(event.value) if transform is None else float(transform(event))
+        raw = event.value if transform is None else transform(event)
+        value = _finite_number(raw, "transformed event value")
         if skip_nonpositive and value <= 0:
             continue
         for i in event.atom_indices:
-            if 0 <= i < n_atoms and (not seen[i] or value > out[i]):
+            if i >= n_atoms:
+                raise ValueError(
+                    f"event atom index {i} is outside the {n_atoms}-atom field")
+            if not seen[i] or value > out[i]:
                 out[i] = value
                 seen[i] = True
     return out
@@ -1115,9 +1206,12 @@ def outlier_atoms(events: Iterable[ValidationEvent], *, metric: Optional[str] = 
     "which atoms could legitimately carry signal" is a broader question than "which atoms
     are outliers". See :func:`worse_than_percent`.
     """
+    metric = _metric_name(metric)
+    if predicate is not None and not callable(predicate):
+        raise ValueError(f"predicate must be callable, got {predicate!r}")
     predicate = (lambda e: e.outlier) if predicate is None else predicate
     picked = set()
-    for event in events:
+    for event in _validated_events(events):
         if metric is not None and event.metric != metric:
             continue
         if predicate(event):
@@ -1133,7 +1227,8 @@ def worse_than_percent(cut: float):
     residues MolProbity does not flag. Pass ``worse_than_percent(2.0)`` as
     ``concerning=`` to judge such a field against what actually fed it.
     """
-    return lambda e: e.units == "percent" and float(e.value) <= float(cut)
+    cut = _finite_number(cut, "percent cut")
+    return lambda e: e.units == "percent" and float(e.value) <= cut
 
 
 # -- region roll-up -----------------------------------------------------------
@@ -1149,8 +1244,9 @@ def restrict(events: Iterable[ValidationEvent], atom_indices: Iterable[int]
     event with at least one implicated atom in ``atom_indices`` is kept. (rama/rota
     are single-residue, so this reduces to residue membership for them.)
     """
-    region = set(int(i) for i in atom_indices)
-    return [e for e in events if region.intersection(e.atom_indices)]
+    region = _atom_index_set(atom_indices)
+    return [e for e in _validated_events(events)
+            if region.intersection(e.atom_indices)]
 
 
 def summarize(events: Iterable[ValidationEvent], *, n_atoms: Optional[int] = None
@@ -1165,8 +1261,10 @@ def summarize(events: Iterable[ValidationEvent], *, n_atoms: Optional[int] = Non
                              for an H-less model this normalizes on heavy atoms -- state it),
       ``bond_rmsd`` (A) / ``angle_rmsd`` (deg) = RMS of the native deviations.
     """
+    if n_atoms is not None:
+        n_atoms = _strict_integer(n_atoms, "atom count", minimum=1)
     by: Dict[str, List[ValidationEvent]] = {}
-    for e in events:
+    for e in _validated_events(events):
         by.setdefault(e.metric, []).append(e)
 
     def rms(vals):
@@ -1259,11 +1357,38 @@ def check_field_agreement(events: Iterable[ValidationEvent], sampled: Sequence[f
     kernel, not the field. What is worth investigating is a hot atom with nothing concerning
     anywhere near it: that is signal appearing where nothing was deposited.
     """
-    sampled = np.asarray(sampled, dtype=float).ravel()
-    sites = np.asarray(sites_cart, dtype=float).reshape(-1, 3)
+    metric = _metric_name(metric)
+    hot_threshold = _finite_number(hot_threshold, "hot_threshold")
+    tolerance_a = _finite_number(tolerance_a, "tolerance_a")
+    if tolerance_a < 0:
+        raise ValueError(f"tolerance_a must be non-negative, got {tolerance_a!r}")
+    limit = _strict_integer(limit, "limit")
+    if concerning is not None and not callable(concerning):
+        raise ValueError(f"concerning must be callable, got {concerning!r}")
+    events = _validated_events(events)
+    try:
+        sampled = np.asarray(sampled, dtype=float).ravel()
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sampled must be a one-dimensional numeric field") from exc
+    if np.isinf(sampled).any():
+        raise ValueError("sampled must not contain infinities")
+    try:
+        sites = np.asarray(sites_cart, dtype=float).reshape(-1, 3)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("sites_cart must be an (N, 3) finite array") from exc
+    if not np.isfinite(sites).all():
+        raise ValueError("sites_cart must contain only finite coordinates")
+    if len(sampled) != len(sites):
+        raise ValueError(
+            f"sampled must have one value per site ({len(sites)}), got {len(sampled)}")
+    for event in events:
+        for i in event.atom_indices:
+            if i >= len(sampled):
+                raise ValueError(
+                    f"event atom index {i} is outside the {len(sampled)}-atom field")
     required = sorted(outlier_atoms(events, metric=metric))
     flagged = sorted(outlier_atoms(events, metric=metric, predicate=concerning))
-    hot = np.flatnonzero(sampled >= float(hot_threshold))
+    hot = np.flatnonzero(sampled >= hot_threshold)
 
     missed = [{"atom": int(i), "sampled": float(sampled[i])}
               for i in required if sampled[i] < hot_threshold]

@@ -426,6 +426,75 @@ def exercise_the_severity_box_normalizes_with_the_cut_marked():
     assert approx_equal(data.max(), min(field.max() / hotspots.SEVERITY_CAP, 1.0), eps=1e-6)
 
 
+def exercise_hotspot_field_boundaries_fail_before_arrays_or_rows():
+    """A malformed field must not be coerced into a palette, a grid, a wire box
+    or a residue table -- especially not by bool/float/NaN truthiness."""
+    m = model("1ubq.pdb")
+    n = m.get_number_of_atoms()
+    values = np.ones(n)
+    result = hotspots.Hotspots(
+        values=values, components={"ramachandran": values.copy()}, fit="none",
+        summary="synthetic", missing=[])
+
+    for call in (
+        lambda: hotspots.severity_color(True),
+        lambda: hotspots.severity_color(float("nan")),
+        lambda: hotspots.severity_color("1.5"),
+        lambda: hotspots.hotspot_palette("#"),
+        lambda: hotspots.combine("abc"),
+        lambda: hotspots.combine({"a": np.ones(2)}, p=True),
+        lambda: hotspots.combine({"a": np.ones(2)}, p=0),
+        lambda: hotspots.combine({"a": np.ones(2)}, p=float("nan")),
+        lambda: hotspots.combine({"a": np.ones(2), "b": np.ones(3)}),
+        lambda: hotspots.combine({"a": np.array([[1.0]])}),
+        lambda: hotspots.combine({"a": np.array([float("nan")])}),
+        lambda: hotspots.residue_broadcast(m, np.ones(n - 1)),
+        lambda: hotspots.residue_broadcast(m, np.ones(n + 1)),
+        lambda: hotspots.residue_broadcast(m, np.array([float("nan")] * n)),
+        lambda: hotspots.residue_broadcast(m, values, reduce=3),
+        lambda: hotspots.residue_broadcast(
+            m, values, reduce=lambda values: float("nan")),
+        lambda: hotspots.severity_field(m, values[:-1]),
+        lambda: hotspots.severity_field(m, np.ones(n + 1)),
+        lambda: hotspots.severity_field(m, values, spacing=0),
+        lambda: hotspots.severity_field(m, values, spacing=float("nan")),
+        lambda: hotspots.severity_field(m, values, sigma=0),
+        lambda: hotspots.severity_field(m, values, p=0),
+        lambda: hotspots.severity_field(m, values, floor=float("nan")),
+        lambda: hotspots.encode_severity_box(np.array(1.0), 1.0, (0, 0, 0)),
+        lambda: hotspots.encode_severity_box(np.ones((2, 2, 2)), 0.0, (0, 0, 0)),
+        lambda: hotspots.encode_severity_box(
+            np.ones((2, 2, 2)), (1.0, 1.0), (0, 0, 0)),
+        lambda: hotspots.encode_severity_box(
+            np.ones((2, 2, 2)), 1.0, (float("nan"), 0, 0)),
+        lambda: hotspots.encode_severity_box(
+            np.ones((2, 2, 2)), 1.0, (0, 0, 0), cap=0),
+        lambda: hotspots.encode_severity_box(
+            np.ones((2, 2, 2)), 1.0, (0, 0, 0), cut=float("nan")),
+        lambda: hotspots.encode_severity_box(
+            np.ones((2, 2, 2)), 1.0, (0, 0, 0), cut=5.0),
+        lambda: hotspots.encode_severity_box(
+            np.ones((2, 2, 2)), 1.0, (0, 0, 0), steps_per_cell=True),
+        lambda: hotspots.residue_rows(m, result, limit=True),
+        lambda: hotspots.residue_rows(m, result, limit=-1),
+        lambda: hotspots.residue_rows(m, hotspots.Hotspots(
+            values=np.ones(n - 1), components={}, fit="none",
+            summary="", missing=[])),
+    ):
+        with raises(ValueError):
+            call()
+
+    assert hotspots.hotspot_palette(3)[0] == hotspots.PALETTE[0]
+    assert approx_equal(list(hotspots.combine({"a": np.ones(2)}, p=4.0)),
+                        [1.0, 1.0])
+    assert approx_equal(list(hotspots.residue_broadcast(m, values)), list(values))
+    assert approx_equal(
+        list(hotspots.residue_broadcast(m, values, reduce=np.max)),
+        list(values))
+    field, spacing, origin = hotspots.severity_field(m, values, spacing=2.0)
+    assert field.ndim == 3 and spacing == 2.0 and len(origin) == 3
+
+
 def run():
     for name, fn in sorted(globals().items()):
         if name.startswith("exercise") and _exercise_selected(name):

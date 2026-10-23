@@ -1710,6 +1710,70 @@ def exercise_load_and_remove_calls_validate_their_objects_first():
         app.stop()
 
 
+def exercise_saved_view_payloads_validate_before_restore():
+    """The shallow document checks are not enough: a malformed kind, marker,
+    flag or unbounded representation run must fail before a restore can clear
+    the scene or allocate the decoded index list."""
+    from pathlib import Path
+    from libtbx.test_utils import raises
+    from pxviewer import viewstate
+
+    base = {"format": viewstate.VIEW_FORMAT,
+            "version": viewstate.VIEW_VERSION,
+            "objects": []}
+    bad_docs = [
+        {**base, "objects": [{"kind": "wat", "id": "m1"}]},
+        {**base, "objects": [{"kind": "model", "id": "m1",
+                              "source": {"kind": "file"}}]},
+        {**base, "objects": [{"kind": "model", "id": "m1",
+                              "source": {"kind": "file", "path": 3}}]},
+        {**base, "objects": [{"kind": "model", "id": "m1",
+                              "data": "..\\evil.cif"}]},
+        {**base, "objects": [{"kind": "model", "id": "m1",
+                              "visible": "yes"}]},
+        {**base, "objects": [{"kind": "model", "id": "m1",
+                              "reprs": [{"on": {"runs": [["0", "2"]]}}]}]},
+        {**base, "objects": [{"kind": "model", "id": "m1",
+                              "selection": {"indices": [True]}}]},
+        {**base, "objects": [{"kind": "volume", "id": "v1",
+                              "negative_visible": 1}]},
+        {**base, "objects": [{"kind": "volume", "id": "v1",
+                              "position": [0, 0, float("nan")]}]},
+        {**base, "markers": [{"id": 3, "name": "m", "position": [0, 0, 0],
+                              "visible": True}]},
+        {**base, "markers": [{"id": "m", "name": "m",
+                              "position": [0, 0, "x"], "visible": True}]},
+        {**base, "markers": [{"id": "m", "name": "m", "position": [0, 0, 0],
+                              "visible": "yes"}]},
+        {**base, "background": 3},
+        {**base, "camera": 3},
+        {**base, "camera": {"target": [0, 0, 0], "position": [0, 0, 1],
+                             "up": [0, 1, 0], "radius": 10,
+                             "fov": float("nan")}},
+        {**base, "bundle_data": "yes"},
+    ]
+    for doc in bad_docs:
+        with raises(ValueError):
+            viewstate._validated_view_document(doc, Path("view.pxview.json"))
+
+    valid = dict(base)
+    valid["markers"] = [{"id": "marker-1", "name": "Ligand marker 1",
+                         "position": [1.0, 2.0, 3.0], "atom": None,
+                         "visible": True}]
+    valid["camera"] = {"target": [0, 0, 0], "position": [0, 0, 10],
+                       "up": [0, 1, 0], "radius": 10, "fov": 30}
+    assert viewstate._validated_view_document(
+        valid, Path("view.pxview.json"))["markers"]
+
+    for encoded in ({"runs": [[True, 2]]}, {"runs": [["0", "2"]]},
+                    {"runs": [[3, 2]]}, {"runs": [[0, 10]]},
+                    {"list": ["0", True]}, {"runs": [[0, 1]], "list": [9]}):
+        with raises(ValueError):
+            viewstate._decode_index_set(encoded, 4)
+    assert viewstate._decode_index_set(
+        {"runs": [[0, 1]], "list": [3]}, 4) == [0, 1, 3]
+
+
 def run():
     for name, fn in sorted(globals().items()):
         if name.startswith("exercise") and _exercise_selected(name):

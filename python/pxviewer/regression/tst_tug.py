@@ -9,7 +9,7 @@ from __future__ import absolute_import, division, print_function
 
 import sys
 
-from libtbx.test_utils import approx_equal
+from libtbx.test_utils import approx_equal, raises
 
 from pxviewer.regression.tst_utils import (data_path, _exercise_selected,
     have, skip)
@@ -381,6 +381,51 @@ def collect_tug_messages(sent, expected_count):
     finally:
         session.stop()
     return seen
+
+
+def exercise_tug_boundaries_validate_before_restraints_or_coordinates():
+    """A malformed drag must not build restraints, truncate an index, silently
+    choose a sphere, or remove the live pull before discovering a bad target."""
+    from pxviewer.tug import Tug
+
+    m = model()
+    for call in (
+        lambda: Tug(m, True), lambda: Tug(m, 300.9),
+        lambda: Tug(m, 300, mode="bogus"),
+        lambda: Tug(m, 300, radius="8"), lambda: Tug(m, 300, radius=0),
+        lambda: Tug(m, 300, radius=float("nan")),
+        lambda: Tug(m, 300, mode="residues", flank=True),
+        lambda: Tug(m, 300, mode="residues", flank=1.9),
+        lambda: Tug(m, 300, mode="selection", selection="300"),
+        lambda: Tug(m, 300, mode="selection", selection=[True]),
+        lambda: Tug(m, 300, mode="selection", selection=[999999]),
+        lambda: Tug(m, 300, steps=True), lambda: Tug(m, 300, steps=1.9),
+        lambda: Tug(m, 300, steps=0),
+        lambda: Tug(m, 300, pull_sigma=0),
+        lambda: Tug(m, 300, pull_sigma=float("nan")),
+        lambda: Tug(m, 300, map_weight=float("nan")),
+        lambda: Tug(m, 300, map_weight=-1),
+        lambda: Tug(m, 300, map_data=3),
+    ):
+        with raises(ValueError):
+            call()
+    assert not m.restraints_manager_available()
+
+    tug = Tug(m, 300)
+    tug.set_target((0.0, 0.0, 0.0))
+    before = len(tug._grm.reference_coordinate_proxies)
+    for call in (
+        lambda: tug.set_target(("x", "y", "z")),
+        lambda: tug.set_target((0.0, 0.0)),
+        lambda: tug.set_target((0.0, 0.0, float("nan"))),
+        lambda: tug.step(jiggle=True), lambda: tug.step(jiggle=-1),
+        lambda: tug.step(steps=True), lambda: tug.step(steps=0),
+        lambda: tug.settle(on_frame=3), lambda: tug.settle(max_iterations=True),
+    ):
+        with raises(ValueError):
+            call()
+    assert len(tug._grm.reference_coordinate_proxies) == before
+    tug.finish()
 
 
 def exercise_a_drag_from_the_viewport_reaches_a_handler():

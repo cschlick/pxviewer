@@ -328,6 +328,63 @@ def exercise_per_atom_rolls_up_with_max():
     assert approx_equal(list(doubled), [1.0, 1.6, 1.6, 0.0])
 
 
+def exercise_rollup_boundaries_reject_coercion_and_stale_indices():
+    """The roll-ups write fields and summaries, so bool/int/float/string
+    coercions are not harmless conveniences: they change which atoms carry
+    signal or silently drop the whole metric."""
+    event = ve.ValidationEvent(metric="clash", value=0.5, units="angstrom",
+                               outlier=True, atom_indices=(0,))
+    far = ve.ValidationEvent(metric="clash", value=0.5, units="angstrom",
+                             outlier=True, atom_indices=(99,))
+
+    for call in (
+        lambda: ve.per_atom([event], True),
+        lambda: ve.per_atom([event], -1),
+        lambda: ve.per_atom([event], 1.9),
+        lambda: ve.per_atom([event], 2, metric=3),
+        lambda: ve.per_atom([event], 2, transform=3),
+        lambda: ve.per_atom([event], 2, fill="x"),
+        lambda: ve.per_atom([event], 2, outliers_only="yes"),
+        lambda: ve.per_atom([event], 2, skip_nonpositive="yes"),
+        lambda: ve.per_atom([far], 2),
+        lambda: ve.per_atom_field([event], 2, metric=3),
+        lambda: ve.outlier_atoms([event], metric=3),
+        lambda: ve.outlier_atoms([event], predicate=3),
+        lambda: ve.worse_than_percent("x"),
+        lambda: ve.restrict([event], [True]),
+        lambda: ve.restrict([event], "0"),
+        lambda: ve.restrict([event], [0.9]),
+        lambda: ve.summarize([event], n_atoms=True),
+        lambda: ve.summarize([event], n_atoms="10"),
+        lambda: ve.summarize([event], n_atoms=0),
+        lambda: ve.check_field_agreement(
+            [event], [0.0], [[0.0, 0.0, 0.0]], metric=3, hot_threshold=0.0),
+        lambda: ve.check_field_agreement(
+            [event], [0.0], [[0.0, 0.0, 0.0]], metric="clash",
+            hot_threshold=float("nan")),
+        lambda: ve.check_field_agreement(
+            [event], [0.0], [[0.0, 0.0, 0.0]], metric="clash",
+            hot_threshold=0.0, tolerance_a=-1),
+        lambda: ve.check_field_agreement(
+            [event], [0.0], [[0.0, 0.0, 0.0]], metric="clash",
+            hot_threshold=0.0, limit=True),
+        lambda: ve.check_field_agreement(
+            [far], [0.0], [[0.0, 0.0, 0.0]], metric="clash", hot_threshold=0.0),
+        lambda: ve.check_field_agreement(
+            [event], [0.0, 0.0], [[0.0, 0.0, 0.0]], metric="clash",
+            hot_threshold=0.0),
+    ):
+        with raises(ValueError):
+            call()
+
+    values = ve.per_atom([event], 2, metric="clash")
+    assert approx_equal(list(values), [0.5, 0.0])
+    assert ve.restrict([event], [0]) == [event]
+    report = ve.check_field_agreement(
+        [event], [0.6], [[0.0, 0.0, 0.0]], metric="clash", hot_threshold=0.5)
+    assert report.ok and report.recall == 1.0
+
+
 def run():
     for name, fn in sorted(globals().items()):
         if name.startswith("exercise") and _exercise_selected(name):

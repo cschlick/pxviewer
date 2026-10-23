@@ -92,6 +92,16 @@ def exercise_the_example_view_has_polymer_and_ligand():
 def exercise_create_view_validates_every_component_before_building():
     """A misspelled or malformed component cannot be silently ignored or leak
     invalid MVSJ because validation happens before the builder exists."""
+    from pxviewer import mvs_builder
+
+    for bad_url in (3, True, "", " ", "not a url", "foo", "a/b.cif",
+                    "ftp://example.com/1.cif", "https:///missing-host",
+                    "https://example.com/has space.cif"):
+        with raises(ValueError):
+            create_view(bad_url)
+        with raises(ValueError):
+            mvs_builder.create_example_view(bad_url)
+
     valid = [{"selector": "polymer", "representation": "cartoon",
               "color": "#88ccee"},
              {"selector": "ligand", "representation": "ball_and_stick",

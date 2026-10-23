@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from typing import List, get_args
+from urllib.parse import urlsplit
 
 import molviewspec as mvs
 from molviewspec.builder import RepresentationTypeParams
@@ -50,6 +51,18 @@ def _nonempty_text(value, label: str) -> str:
     return value
 
 
+def _normalized_structure_url(value, label: str = "structure_url") -> str:
+    """A URL the browser can actually download: absolute http(s), not bare text."""
+    text = _nonempty_text(value, label)
+    try:
+        parsed = urlsplit(text)
+    except ValueError as exc:
+        raise ValueError(f"{label} must be an http(s) URL, got {value!r}") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{label} must be an http(s) URL, got {value!r}")
+    return text
+
+
 def _normalized_components(components) -> List[dict]:
     if components is None:
         return []
@@ -96,7 +109,7 @@ def create_view(
             ],
         )
     """
-    structure_url = _nonempty_text(structure_url, "structure_url")
+    structure_url = _normalized_structure_url(structure_url)
     if title is not None and (not isinstance(title, str) or "\0" in title):
         raise ValueError(f"title must be text, got {title!r}")
     if not isinstance(format, str) or format.lower() not in _FORMATS:

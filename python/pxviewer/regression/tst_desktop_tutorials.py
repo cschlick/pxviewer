@@ -1040,6 +1040,37 @@ def exercise_the_get_menu_lists_the_online_examples_and_tutorials():
         assert all(not tabs.tabIcon(i).isNull() for i in range(tabs.count()))
 
 
+def exercise_tutorial_schema_validates_before_the_coach():
+    """A tutorial is UI state: malformed text, steps or callbacks must fail at
+    construction, not halfway through a coach step or loader callback."""
+    from libtbx.test_utils import raises
+
+    for call in (
+        lambda: tutorial.Step(3), lambda: tutorial.Step(""),
+        lambda: tutorial.Step("text", done=3),
+        lambda: tutorial.Step("text", target="target"),
+        lambda: tutorial.Tutorial(3, [tutorial.Step("text")]),
+        lambda: tutorial.Tutorial("", [tutorial.Step("text")]),
+        lambda: tutorial.Tutorial("title", []),
+        lambda: tutorial.Tutorial("title", "steps"),
+        lambda: tutorial.Tutorial("title", [3]),
+        lambda: tutorial.Tutorial("title", [tutorial.Step("text")], loader=3),
+    ):
+        with raises(ValueError):
+            call()
+
+    class Desktop:
+        pass
+    with raises(ValueError):
+        tutorial._load_bundled(Desktop(), "1ubq.pdb")
+    with raises(ValueError):
+        tutorial._fetch_local_resolution(Desktop())
+
+    built = tutorial.open_model_tutorial()
+    assert built.title and all(isinstance(step, tutorial.Step)
+                               for step in built.steps)
+
+
 def exercise_the_tutorials_are_offered_in_a_settled_order():
     """Loading-first, writing-second. The Get menu and ``all_tutorials`` must agree, or
     the menu offers one thing and the coach starts another."""
