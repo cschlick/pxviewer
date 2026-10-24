@@ -1848,6 +1848,48 @@ def corpus(data_dir, seed=0):
               "missing parents and bad screenshot/composite payloads. Bad "
               "inputs must fail before app startup or output mutation.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ag01-visual-harness-paths", "Visual harness paths",
+              "Exercise the visual regression harness output directory, shot "
+              "names, screenshot payload and report/write paths with traversal "
+              "or malformed values. Bad inputs must fail before filesystem "
+              "writes or app startup.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ag02-visual-harness-controls", "Visual harness controls",
+              "Exercise pump/settle/session-call/run_js/img_diff inputs with "
+              "noncallable callbacks, bad methods, scripts, timeouts, "
+              "intervals, paths and thresholds. Bad inputs must fail "
+              "explicitly before threads, Qt calls or image work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ag03-figure-validation-cli", "Validation figure CLI",
+              "Exercise paper/fig_validation arguments, output directory "
+              "creation, shot names/payloads and probe-dot geometry with "
+              "unknown flags and malformed values. Bad inputs must fail "
+              "before app startup, model work or output writes.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ag04-figure-composition-boundaries", "Figure composition boundaries",
+              "Exercise fig_validation compose inputs with missing or "
+              "malformed panel mappings/files, invalid image content and "
+              "unsafe output paths. Bad inputs must fail before reading "
+              "images or replacing the composed figure.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ag05-license-collection-boundaries", "License collection boundaries",
+              "Exercise third-party license package names, env roots, source "
+              "paths and file entries with traversal, symlinks, non-files and "
+              "malformed metadata. Bad inputs must fail before deleting or "
+              "copying license outputs.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ag06-license-manifest-boundaries", "License manifest boundaries",
+              "Exercise license classification, package rows and manifest "
+              "writing with malformed names, versions, licenses, sources and "
+              "output paths. Bad inputs must fail before output directories "
+              "or manifest replacement.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

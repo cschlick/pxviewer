@@ -48,6 +48,7 @@ A pass script looks like::
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import sys
 import tempfile
@@ -72,10 +73,86 @@ if not have("PIL"):
 
 from PySide6.QtWidgets import QApplication         # noqa: E402
 
+
+def _path(value, label):
+    if not isinstance(value, (str, os.PathLike)) or (
+            isinstance(value, str) and (not value.strip() or "\0" in value)):
+        raise ValueError(f"{label} must be a path, got {value!r}")
+    try:
+        return Path(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a path, got {value!r}") from exc
+
+
+def _output_dir(value):
+    path = _path(value, "visual output directory")
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"visual output path is not a directory: {value!r}")
+    return path
+
+
+def _existing_file(value, label="image path"):
+    path = _path(value, label)
+    if not path.is_file():
+        raise ValueError(f"{label} is not a file: {value!r}")
+    return path
+
+
+def _safe_name(value, label="shot name"):
+    if not isinstance(value, str) or not value.strip() or "\0" in value or \
+            value in (".", "..") or "/" in value or "\\" in value:
+        raise ValueError(f"{label} must stay in the output directory: {value!r}")
+    return value
+
+
+def _nonnegative_seconds(value, label):
+    if isinstance(value, (bool, str, bytes, bytearray, complex)):
+        raise ValueError(f"{label} must be a non-negative number, got {value!r}")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{label} must be a non-negative number, got {value!r}") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(f"{label} must be a non-negative number, got {value!r}")
+    return seconds
+
+
+def _positive_seconds(value, label):
+    seconds = _nonnegative_seconds(value, label)
+    if seconds <= 0:
+        raise ValueError(f"{label} must be positive, got {value!r}")
+    return seconds
+
+
+def _png(value, label="screenshot"):
+    if not isinstance(value, (bytes, bytearray, memoryview)) or not value:
+        raise ValueError(f"{label} must be PNG bytes, got {value!r}")
+    data = bytes(value)
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError(f"{label} is not PNG data")
+    return data
+
+
+def _write_bytes(path, data):
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temp_name, path)
+    except OSError:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
 #: Every run's artifacts -- screenshots plus report.txt -- land here. Stable across
 #: runs so a review session can browse them; override with PXVIEWER_VISUAL_DIR.
-OUT_DIR = Path(os.environ.get("PXVIEWER_VISUAL_DIR") or
-               os.path.join(tempfile.gettempdir(), "pxviewer-visual"))
+OUT_DIR = _output_dir(os.environ.get("PXVIEWER_VISUAL_DIR") or
+                      os.path.join(tempfile.gettempdir(), "pxviewer-visual"))
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 REPORT: list[str] = []
@@ -111,6 +188,10 @@ def section(title: str) -> None:
 
 def pump(until=None, timeout: float = 15.0, interval: float = 0.03) -> bool:
     """Drive the event loop until ``until()`` or ``timeout``; True on success."""
+    if until is not None and not callable(until):
+        raise ValueError(f"pump condition must be callable, got {until!r}")
+    timeout = _nonnegative_seconds(timeout, "pump timeout")
+    interval = _positive_seconds(interval, "pump interval")
     deadline = time.time() + timeout
     while True:
         process_events()
@@ -123,6 +204,7 @@ def pump(until=None, timeout: float = 15.0, interval: float = 0.03) -> bool:
 
 def settle(seconds: float = 0.6) -> None:
     """Let ``seconds`` of events land -- standing in for a human pausing to look."""
+    seconds = _nonnegative_seconds(seconds, "settle seconds")
     deadline = time.time() + seconds
     while time.time() < deadline:
         process_events()
@@ -135,14 +217,23 @@ def _call_session(app, method: str, timeout: float, *args, **kw):
     Session calls block on the browser round trip, so they must not run on the
     thread that has to deliver the answer.
     """
-    session = app._control_session()
+    control = getattr(app, "_control_session", None)
+    if not callable(control):
+        raise ValueError("app must provide _control_session()")
+    if not isinstance(method, str) or not method or "\0" in method:
+        raise ValueError(f"session method must be non-empty text, got {method!r}")
+    timeout = _positive_seconds(timeout, "session timeout")
+    session = control()
     if session is None:
         return None
+    call = getattr(session, method, None)
+    if not callable(call):
+        raise ValueError(f"session has no callable method {method!r}")
     out: dict = {}
 
     def work():
         try:
-            out["v"] = getattr(session, method)(*args, timeout=timeout, **kw)
+            out["v"] = call(*args, timeout=timeout, **kw)
         except Exception as exc:
             out["err"] = exc
 
@@ -154,18 +245,39 @@ def _call_session(app, method: str, timeout: float, *args, **kw):
 
 def shot_viewport(app, name: str):
     """Browser-side render of the Mol* canvas -> ``OUT_DIR/<name>.png``."""
+    name = _safe_name(name)
     png = _call_session(app, "screenshot", 30)
     if not png:
         check("viewport shot %s" % name, False, "no answer from the browser")
         return None
     path = OUT_DIR / ("%s.png" % name)
-    path.write_bytes(png)
+    _write_bytes(path, _png(png))
     return str(path)
 
 
 def shot(widget, name: str) -> str:
+    name = _safe_name(name)
+    grab = getattr(widget, "grab", None)
+    if not callable(grab):
+        raise ValueError("shot widget must provide grab()")
+    image = grab()
+    save = getattr(image, "save", None)
+    if not callable(save):
+        raise ValueError("shot widget grab() did not return a saveable image")
     path = OUT_DIR / ("%s.png" % name)
-    widget.grab().save(str(path))
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".png", dir=str(OUT_DIR))
+    os.close(fd)
+    try:
+        if not save(temp_name):
+            raise ValueError(f"widget image did not save to {path}")
+        os.replace(temp_name, path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
     return str(path)
 
 
@@ -184,9 +296,19 @@ def cam_state(app, timeout: float = 10.0):
 
 def run_js(app, script: str, timeout: float = 10.0):
     """Evaluate ``script`` in the viewport page; returns the JSON-able result."""
-    page = app._viewport._view.page()
+    if not isinstance(script, str) or not script or "\0" in script:
+        raise ValueError(f"viewport script must be text, got {script!r}")
+    timeout = _positive_seconds(timeout, "viewport script timeout")
+    view = getattr(getattr(app, "_viewport", None), "_view", None)
+    page_call = getattr(view, "page", None)
+    if not callable(page_call):
+        raise ValueError("app viewport does not provide page()")
+    page = page_call()
+    run = getattr(page, "runJavaScript", None)
+    if not callable(run):
+        raise ValueError("viewport page does not provide runJavaScript")
     out = {"set": False, "v": None}
-    page.runJavaScript(script, lambda v: out.update(set=True, v=v))
+    run(script, lambda v: out.update(set=True, v=v))
     if not pump(until=lambda: out["set"], timeout=timeout):
         return None
     return out["v"]
@@ -202,8 +324,16 @@ def img_diff(path_a, path_b, threshold: int = 8):
     import numpy as np
     from PIL import Image, ImageChops
 
-    a = Image.open(path_a).convert("RGB")
-    b = Image.open(path_b).convert("RGB")
+    path_a = _existing_file(path_a, "first image")
+    path_b = _existing_file(path_b, "second image")
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or \
+            not 0 <= threshold <= 255:
+        raise ValueError(f"image threshold must be 0..255, got {threshold!r}")
+    try:
+        a = Image.open(path_a).convert("RGB")
+        b = Image.open(path_b).convert("RGB")
+    except (OSError, ValueError) as exc:
+        raise ValueError("image comparison inputs must be readable images") from exc
     if a.size != b.size:
         return 100.0
     diff = np.asarray(ImageChops.difference(a, b))
@@ -262,6 +392,7 @@ def wait_viewer(app, timeout: float = 60.0):
     -- so the tries are short and repeated rather than one long wait that only
     proves nobody was listening when it was sent.
     """
+    timeout = _positive_seconds(timeout, "viewer wait timeout")
     out: dict = {}
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -276,13 +407,16 @@ def load_bundled(app, filename: str):
     """Load one of the shipped sample structures by name (``1ubq.pdb``, ...)."""
     from pxviewer.loader import sample_structure_path
 
+    filename = _safe_name(filename, "sample filename")
     path = sample_structure_path(filename)
+    if path is None:
+        raise ValueError(f"unknown bundled sample: {filename!r}")
     app.load_file(str(path))
     return path
 
 
 def write_report() -> None:
-    (OUT_DIR / "report.txt").write_text("\n".join(REPORT))
+    _write_bytes(OUT_DIR / "report.txt", "\n".join(REPORT).encode("utf-8"))
 
 
 def finish(app=None) -> None:

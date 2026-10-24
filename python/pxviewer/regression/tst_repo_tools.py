@@ -14,7 +14,7 @@ from pathlib import Path
 
 from libtbx.test_utils import raises
 
-from pxviewer.regression.tst_utils import _exercise_selected
+from pxviewer.regression.tst_utils import _exercise_selected, have
 
 REPO = Path(__file__).resolve().parents[3]
 FIGFUZZ = REPO / "scripts" / "figfuzz"
@@ -232,6 +232,151 @@ def exercise_prefix_and_figure_driver_boundaries():
         _system_exit(dev_snap.main,
                      [str(model), "", str(Path(tmp) / "missing" / "snap.png")])
         _system_exit(dev_snap.main, [str(model), "", "snap.png", "--bogus"])
+
+
+def exercise_visual_harness_boundaries():
+    if not have("PySide6.QtWebEngineWidgets", "websockets", "PIL"):
+        print("SKIP: visual harness dependencies unavailable")
+        return
+    from pxviewer.regression.visual import harness
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out"
+        out.mkdir()
+        old_out = harness.OUT_DIR
+        harness.OUT_DIR = out
+        try:
+            class Grab:
+                def save(self, path):
+                    Path(path).write_bytes(b"png")
+                    return True
+
+            class Widget:
+                def grab(self):
+                    return Grab()
+
+            assert harness.shot(Widget(), "ok") == str(out / "ok.png")
+            with raises(ValueError):
+                harness.shot(Widget(), "../escaped")
+            assert not (Path(tmp) / "escaped.png").exists()
+            with raises(ValueError):
+                harness._png(b"not png")
+            not_dir = Path(tmp) / "file"
+            not_dir.write_text("file")
+            with raises(ValueError):
+                harness._output_dir(not_dir)
+            with raises(ValueError):
+                harness.pump(until=3, timeout=0)
+            with raises(ValueError):
+                harness.pump(timeout=0, interval=0)
+            with raises(ValueError):
+                harness.settle(-1)
+
+            class Session:
+                def screenshot(self, timeout=None):
+                    return b"png"
+
+            class App:
+                def _control_session(self):
+                    return Session()
+
+            with raises(ValueError):
+                harness._call_session(App(), 3, 1)
+            with raises(ValueError):
+                harness._call_session(App(), "missing", 1)
+            with raises(ValueError):
+                harness._call_session(App(), "screenshot", 0)
+            with raises(ValueError):
+                harness.run_js(App(), 3)
+            with raises(ValueError):
+                harness.img_diff(3, out / "ok.png", 8)
+            with raises(ValueError):
+                harness.img_diff(out / "ok.png", out / "ok.png", -1)
+        finally:
+            harness.OUT_DIR = old_out
+
+
+def exercise_validation_figure_boundaries():
+    if not have("PySide6.QtWebEngineWidgets", "websockets", "PIL"):
+        print("SKIP: validation figure dependencies unavailable")
+        return
+    fig = _module("fig_validation", REPO / "paper" / "fig_validation.py")
+    from pxviewer.live import PROBE_CLASHES
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out"
+        out.mkdir()
+        old_out = fig.OUT
+        fig.OUT = out
+        try:
+            with raises(ValueError):
+                fig.shot(object(), "../escaped")
+            assert not (Path(tmp) / "escaped.png").exists()
+            with raises(ValueError):
+                fig._png(b"not png")
+            for value in (3, {"probe_dots": 3},
+                          {"probe_dots": {PROBE_CLASHES: 3}},
+                          {"probe_dots": {PROBE_CLASHES: [
+                              ((0, 0, 0), (1, "x", 0), (0, 0, 0))]}}):
+                with raises(ValueError):
+                    fig.clash_center(value)
+            with raises(ValueError):
+                fig.markups(object(), "rotamers")
+            with raises(ValueError):
+                fig.wait_jobs(object(), timeout=0)
+            with raises(ValueError):
+                fig.compose({"overview": Path(tmp) / "missing.png"})
+            bad = Path(tmp) / "bad.png"
+            bad.write_text("not an image")
+            shots = {name: bad for name in fig.PANEL_NAMES}
+            with raises(ValueError):
+                fig.compose(shots)
+            _system_exit(fig.main, ["--bogus"])
+            assert out.is_dir() and not (out / "report.txt").exists()
+        finally:
+            fig.OUT = old_out
+
+
+def exercise_license_generator_boundaries():
+    gen = _module("gen_licenses", REPO / "scripts" /
+                  "gen_third_party_licenses.py")
+    with raises(ValueError):
+        gen.classify(3)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        old_prefix, old_out = gen.PREFIX, gen.OUT_DIR
+        old_text = gen.TEXT_DIR
+        gen.PREFIX = root / "env"
+        gen.OUT_DIR = root / "out"
+        gen.TEXT_DIR = gen.OUT_DIR / "licenses"
+        try:
+            gen.OUT_DIR.mkdir(parents=True)
+            gen.TEXT_DIR.mkdir()
+            keep = gen.TEXT_DIR / "keep.txt"
+            keep.write_text("old")
+            for names in ("x", ["../evil"], [3], ["ok\0name"]):
+                with raises(ValueError):
+                    gen.collect_license_texts(names)
+                assert keep.read_text() == "old"
+            with raises(ValueError):
+                gen.conda_packages(root / "missing")
+
+            (gen.PREFIX / "conda-meta").mkdir(parents=True)
+            (gen.PREFIX / "conda-meta" / "bad.json").write_text("[]")
+            with raises(ValueError):
+                gen.conda_packages(gen.PREFIX)
+            (gen.PREFIX / "conda-meta" / "bad.json").write_text(
+                '{"name":"ok","version":"1","license":"MIT","channel":"conda-forge"}')
+            assert gen.conda_packages(gen.PREFIX)["ok"]["license"] == "MIT"
+
+            (gen.PREFIX / "share" / "licenses" / "ok").mkdir(parents=True)
+            (gen.PREFIX / "share" / "licenses" / "ok" / "LICENSE").write_text(
+                "license")
+            found = gen.collect_license_texts(["ok"])
+            assert found == {"ok": ["LICENSE"]}
+            assert (gen.TEXT_DIR / "ok" / "LICENSE").read_text() == "license"
+            _system_exit(gen.main, ["--bogus"])
+        finally:
+            gen.PREFIX, gen.OUT_DIR, gen.TEXT_DIR = old_prefix, old_out, old_text
 
 
 def run():
