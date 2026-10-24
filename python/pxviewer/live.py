@@ -2220,8 +2220,8 @@ class LiveSession:
                  axis[0] * up[1] - axis[1] * up[0])
         if math.sqrt(sum(c * c for c in cross)) < 1e-9 * axis_n * up_n:
             raise ValueError("set_camera: up is parallel to the view axis")
-        if float(snapshot["radius"]) <= 0:
-            raise ValueError("set_camera: radius must be positive")
+        if float(snapshot["radius"]) <= 0.05:
+            raise ValueError("set_camera: radius must exceed the camera's 0.05 floor")
         fov = float(snapshot["fov"])
         if not 0.0 < fov < math.pi:
             raise ValueError("set_camera: fov must be in (0, pi) radians")
@@ -3150,7 +3150,11 @@ class LiveSession:
     def _next_representation_id(self) -> str:
         with self._lock:
             self._representation_counter += 1
-            return f"repr-{self._representation_counter}"
+            candidate = f"repr-{self._representation_counter}"
+            while candidate in self._representations:
+                self._representation_counter += 1
+                candidate = f"repr-{self._representation_counter}"
+            return candidate
 
     @staticmethod
     def _normalize_repr_type(type: str) -> str:

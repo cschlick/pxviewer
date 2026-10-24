@@ -1513,6 +1513,71 @@ def exercise_saved_view_boundaries_are_transactional():
             good = root / "scene.pxview.json"
             assert good.is_file()
 
+            entry = app._models[0]
+            saved_id = entry["id"]
+            try:
+                entry["id"] = "model-../escape"
+                with raises(ValueError):
+                    viewstate.save_view(app, root / "unsafe")
+                assert not (root / "unsafe.pxview.json").exists()
+                assert not (root / "unsafe.pxview.data").exists()
+            finally:
+                entry["id"] = saved_id
+
+            session = entry["session"]
+            saved_attribute = entry.get("attribute")
+            saved_registered = dict(session._attributes)
+            try:
+                import numpy as np
+                values = np.arange(session._n_atoms, dtype=float)
+                session.set_attribute("bfactor", values)
+                entry["attribute"] = {
+                    "name": "bfactor", "values": values,
+                    "domain": (0.0, float(session._n_atoms)),
+                    "default_domain": (0.0, float(session._n_atoms)),
+                    "palette": "turbo",
+                }
+                reference = viewstate.save_view(
+                    app, root / "attribute", bundle_data=False)
+                assert reference["objects"][0]["data"] is not None
+            finally:
+                entry["attribute"] = saved_attribute
+                session._attributes.clear()
+                session._attributes.update(saved_registered)
+
+            bundled = viewstate.save_view(app, root / "existing")
+            bundled_path = root / "existing.pxview.json"
+            bundled_dir = root / "existing.pxview.data"
+            bundled_text = bundled_path.read_text()
+            bundled_files = {p.name: p.read_bytes()
+                             for p in bundled_dir.iterdir()}
+            assert Path(bundled["objects"][0]["data"]).name in bundled_files
+
+            class FailingMap:
+                def write_map(self, *args, **kwargs):
+                    raise OSError("writer failed")
+
+            fake_volume = {
+                "id": "volume-x", "name": "failing", "source": None,
+                "data": FailingMap(), "visible": True, "group": None,
+                "clip": (0.0, 1.0), "sphere": dict(app._SPHERE_OFF),
+                "position": None, "localres_downsample": 1,
+            }
+            app._volumes.append(fake_volume)
+            try:
+                with raises(OSError):
+                    viewstate.save_view(app, root / "existing")
+                assert bundled_path.read_text() == bundled_text
+                assert {p.name: p.read_bytes()
+                        for p in bundled_dir.iterdir()} == bundled_files
+            finally:
+                app._volumes.remove(fake_volume)
+
+            reference = viewstate.save_view(
+                app, root / "existing", bundle_data=False)
+            assert reference["objects"][0]["data"] is None
+            assert not bundled_dir.exists(), "reference save kept stale bundle data"
+
             def write_doc(name, value):
                 target = root / name
                 target.write_text(json.dumps(value))
@@ -1532,6 +1597,18 @@ def exercise_saved_view_boundaries_are_transactional():
                  "markers": ["oops"]},
                 {"format": "pxviewer-view", "version": 1, "objects": [],
                  "active": 3},
+                {"format": "pxviewer-view", "version": 1, "objects": [],
+                 "camera": {"target": [0, 0, 0], "position": [0, 0, 10],
+                            "up": [0, 1, 0], "radius": 10, "fov": 30}},
+                {"format": "pxviewer-view", "version": 1,
+                 "objects": [{"kind": "model", "id": "m", "name": "m",
+                              "source": {"kind": "file", "path": "missing.pdb"},
+                              "edits": [{"kind": "bond", "summary": "bond"}]}]},
+                {"format": "pxviewer-view", "version": 1,
+                 "objects": [{"kind": "model", "id": "m", "name": "m",
+                              "source": {"kind": "file", "path": "missing.pdb"}},
+                             {"kind": "model", "id": "m", "name": "m2",
+                              "source": {"kind": "file", "path": "missing2.pdb"}}]},
             ]
             for i, value in enumerate(malformed):
                 with raises(ValueError):
@@ -1539,12 +1616,57 @@ def exercise_saved_view_boundaries_are_transactional():
                 state = ([m["id"] for m in app._models], len(app._volumes),
                          app._active_model_id)
                 assert state == before
+
+            missing_active = json.loads(json.dumps(reference))
+            missing_active["objects"][0]["source"]["path"] = str(
+                root / "missing-model.cif")
+            missing_active["objects"][0]["source"].pop("size", None)
+            missing_active["objects"][0]["source"].pop("mtime", None)
+            with raises(ValueError):
+                viewstate.load_view(
+                    app, write_doc("missing-active.json", missing_active))
+            assert ([m["id"] for m in app._models], len(app._volumes),
+                    app._active_model_id) == before
+
+            snapped = json.loads(json.dumps(reference))
+            snapped["markers"] = [{
+                "id": "marker-1", "name": "Ligand marker 1",
+                "position": [0.0, 0.0, 0.0],
+                "atom": app._models[0]["session"]._n_atoms,
+                "visible": True}]
+            with raises(ValueError):
+                viewstate.load_view(app, write_doc("bad-marker.json", snapped))
+            assert ([m["id"] for m in app._models], len(app._volumes),
+                    app._active_model_id) == before
+
             for path in (None, 3, True, "", root, root / "missing.json",
                          str(root / "has\0nul")):
                 with raises(ValueError):
                     viewstate.load_view(app, path)
             assert ([m["id"] for m in app._models], len(app._volumes),
                     app._active_model_id) == before
+
+            # Restraint edits are scene semantics too: the summary alone would
+            # restore moved coordinates but lose the restraint a later minimize
+            # needs. The PHIL scope must round-trip with the bundled model.
+            mid = app._models[0]["id"]
+            atoms = app._models[0]["session"].model.get_hierarchy().atoms()
+            zn = next(i for i, atom in enumerate(atoms)
+                      if atom.element.strip() == "ZN")
+            import numpy as np
+            zz = np.asarray(atoms[zn].xyz)
+            donor = min(
+                (i for i, atom in enumerate(atoms)
+                 if atom.element.strip() in ("N", "O", "S") and i != zn),
+                key=lambda i: float(np.linalg.norm(
+                    np.asarray(atoms[i].xyz) - zz)))
+            app.add_edit_from_selection(mid, "bond", atoms=[zn, donor])
+            summaries = app.model_edits(mid)
+            assert len(summaries) == 1
+            edited = viewstate.save_view(app, root / "edited")
+            assert edited["objects"][0]["edits_phil"]
+            id_map = viewstate.load_view(app, root / "edited.pxview.json")
+            assert app.model_edits(id_map[mid]) == summaries
     finally:
         app.stop()
 
@@ -1735,10 +1857,43 @@ def exercise_saved_view_payloads_validate_before_restore():
                               "reprs": [{"on": {"runs": [["0", "2"]]}}]}]},
         {**base, "objects": [{"kind": "model", "id": "m1",
                               "selection": {"indices": [True]}}]},
+        {**base, "objects": [{"kind": "model", "id": "m1", "name": "m",
+                              "source": {"kind": "file", "path": "/tmp/m.cif"}}]},
+        {**base, "objects": [{"kind": "model", "id": "m1", "name": "m",
+                              "source": {"kind": "file", "path": "/tmp/m.cif"},
+                              "rep": "cartoon",
+                              "reps": ["spacefill"]}]},
+        {**base, "objects": [{"kind": "model", "id": "m1", "name": "m",
+                              "source": {"kind": "file", "path": "/tmp/m.cif"},
+                              "rep": "cartoon",
+                              "primitives": [{"type": "primitive", "action": "add",
+                                              "kind": "label", "id": "label-1",
+                                              "groups": [[0]]}]}]},
+        {**base, "objects": [{"kind": "model", "id": "m1", "name": "m",
+                              "source": {"kind": "file", "path": "/tmp/m.cif"},
+                              "rep": "cartoon", "context": True,
+                              "selection": {"indices": []}}]},
         {**base, "objects": [{"kind": "volume", "id": "v1",
                               "negative_visible": 1}]},
         {**base, "objects": [{"kind": "volume", "id": "v1",
                               "position": [0, 0, float("nan")]}]},
+        {**base, "objects": [{"kind": "volume", "id": "v1", "name": "v",
+                              "source": {"kind": "file", "path": "/tmp/v.map"},
+                              "negative_iso": -1.0}]},
+        {**base, "objects": [
+            {"kind": "model", "id": "m1", "name": "m", "rep": "cartoon",
+             "source": {"kind": "file", "path": "/tmp/m.cif"}},
+            {"kind": "volume", "id": "v1", "name": "v", "mask_radius": 4.0,
+             "source": {"kind": "file", "path": "/tmp/v.map"}}]},
+        {**base, "objects": [
+            {"kind": "volume", "id": "full", "name": "full",
+             "source": {"kind": "file", "path": "/tmp/full.map"}},
+            {"kind": "volume", "id": "res1", "name": "res1",
+             "source": {"kind": "file", "path": "/tmp/res1.map"},
+             "is_resolution": True, "pinned_to": "full", "visible": False},
+            {"kind": "volume", "id": "res2", "name": "res2",
+             "source": {"kind": "file", "path": "/tmp/res2.map"},
+             "is_resolution": True, "pinned_to": "res1", "visible": False}]},
         {**base, "markers": [{"id": 3, "name": "m", "position": [0, 0, 0],
                               "visible": True}]},
         {**base, "markers": [{"id": "m", "name": "m",
@@ -1750,6 +1905,29 @@ def exercise_saved_view_payloads_validate_before_restore():
         {**base, "camera": {"target": [0, 0, 0], "position": [0, 0, 1],
                              "up": [0, 1, 0], "radius": 10,
                              "fov": float("nan")}},
+        {**base, "camera": {"target": [0, 0, 0], "position": [0, 0, 1],
+                             "up": [0, 1, 0], "radius": 10,
+                             "fov": 30}},
+        {**base, "objects": [{"kind": "volume", "id": "v1",
+                              "source": {"kind": "file", "path": "map.ccp4"},
+                              "localres_domain": [2.0, 1.0]}]},
+        {**base, "objects": [{"kind": "model", "id": "m1", "name": "m",
+                              "source": {"kind": "file", "path": "/tmp/m.cif",
+                                         "paths": ["/tmp/m.cif"]},
+                              "rep": "cartoon"}]},
+        {**base, "objects": [{"kind": "model", "id": "m1", "name": "m",
+                              "source": {"kind": "files",
+                                         "paths": ["/tmp/m.cif"],
+                                         "path": "/tmp/m.cif"},
+                              "rep": "cartoon"}]},
+        {**base, "objects": [{"kind": "model", "id": "m1", "name": "m",
+                              "source": {"kind": "file", "path": "/tmp/m.cif"},
+                              "rep": "cartoon",
+                              "attribute": {"name": "bad name"}}]},
+        {**base, "objects": [{"kind": "volume", "id": "v1",
+                              "data": "x.data/v1.map",
+                              "negative_opacity": 0.5}]},
+        {**base, "unknown": "surprise"},
         {**base, "bundle_data": "yes"},
     ]
     for doc in bad_docs:
@@ -1761,17 +1939,19 @@ def exercise_saved_view_payloads_validate_before_restore():
                          "position": [1.0, 2.0, 3.0], "atom": None,
                          "visible": True}]
     valid["camera"] = {"target": [0, 0, 0], "position": [0, 0, 10],
-                       "up": [0, 1, 0], "radius": 10, "fov": 30}
+                       "up": [0, 1, 0], "radius": 10, "fov": 0.5235987755982988}
+    valid["background"] = "#11223344"
     assert viewstate._validated_view_document(
         valid, Path("view.pxview.json"))["markers"]
 
     for encoded in ({"runs": [[True, 2]]}, {"runs": [["0", "2"]]},
                     {"runs": [[3, 2]]}, {"runs": [[0, 10]]},
-                    {"list": ["0", True]}, {"runs": [[0, 1]], "list": [9]}):
+                    {"runs": [[1, 2], [2, 3]]}, {"list": ["0", True]},
+                    {"list": [2, 1]}, {"runs": [[0, 1]], "list": [9]}):
         with raises(ValueError):
             viewstate._decode_index_set(encoded, 4)
-    assert viewstate._decode_index_set(
-        {"runs": [[0, 1]], "list": [3]}, 4) == [0, 1, 3]
+    assert viewstate._decode_index_set({"runs": [[0, 1]]}, 4) == [0, 1]
+    assert viewstate._decode_index_set({"list": [3]}, 4) == [3]
 
 
 def run():

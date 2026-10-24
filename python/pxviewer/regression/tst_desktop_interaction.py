@@ -1237,6 +1237,10 @@ def exercise_a_saved_view_round_trips():
         # Reach for the whole appearance surface, not the defaults: the point
         # of the save is that nothing reverts.
         app.set_model_representation(mid, "spacefill")
+        # A saved app-owned stack can be multi-layer (the defaults pane allows
+        # it); caller-added layers below must not swallow or replace it.
+        entry["reps"] = ["spacefill", "ball-and-stick"]
+        app._apply_model_rep(entry)
         app.set_model_color(mid, "bfactor")          # a value-color path
         app.set_model_value_domain(mid, 5.0, 50.0)
         type_labels = app.model_structure_types(mid)
@@ -1275,9 +1279,15 @@ def exercise_a_saved_view_round_trips():
         app.place_marker([1.0, 2.0, 3.0])
         # Caller-added representation layers past the app's own stack — the
         # saved view must keep the whole stack, not just layer zero (n05).
-        entry["session"].add_representation("ball-and-stick", on=[10, 12, 14])
         entry["session"].add_representation(
-            "spacefill", color="uniform", color_value="#00ff00", opacity=0.5)
+            "ball-and-stick", on=[10, 12, 14], id="caller-id")
+        entry["session"].add_representation(
+            "spacefill", color="uniform", color_value="#00ff00",
+            opacity=0.5, id="repr-3")
+        raw_values = np.linspace(0.0, 1.0, entry["session"]._n_atoms)
+        raw_values[0] = np.nan
+        entry["session"].color_by(
+            raw_values, type="cartoon", replace=False, id="raw-values")
 
         bundled = viewstate.save_view(
             app, f"{tmp}/fig.pxview.json", bundle_data=True)
@@ -1288,13 +1298,19 @@ def exercise_a_saved_view_round_trips():
         assert os.path.isfile(f"{tmp}/{spec_m['data']}")
         assert os.path.isfile(f"{tmp}/{spec_v['data']}")
         assert spec_m["sphere"]["mode"] == "selection"
+        assert spec_m["reps"] == ["spacefill", "ball-and-stick"]
         assert [r["type"] for r in spec_m["reprs"]] == [
-            "ball-and-stick", "spacefill"], spec_m["reprs"]
+            "ball-and-stick", "spacefill", "cartoon"], spec_m["reprs"]
+        raw_spec = spec_m["reprs"][2]["attribute"]
+        assert raw_spec["name"] == "values" and "key" not in raw_spec
+        assert raw_spec["values"][0] is None and raw_spec["values"][1] is not None
         assert spec_m["clip_depth"] == 12.5
         assert spec_m["visible"] is False
 
         # Opt-out: the file-loaded model keeps its reference (no copy), the
-        # source-less volume still materializes.
+        # source-less volume still materializes. The bfactor view is a saved
+        # attribute payload and therefore bundles; an explicit color does not.
+        app.set_model_color(mid, "#112233")
         referenced = viewstate.save_view(
             app, f"{tmp}/light.pxview.json", bundle_data=False)
         rm = next(o for o in referenced["objects"] if o["kind"] == "model")
@@ -1310,11 +1326,12 @@ def exercise_a_saved_view_round_trips():
         viewstate.load_view(restored, f"{tmp}/light")
         assert len(restored._models) == 1 and len(restored._volumes) == 1
 
-      # A source path that no longer resolves strands its object, not the
-      # view: the model drops, the bundled volume still loads.
+      # A non-active source path that no longer resolves strands its object,
+      # not the view: the model drops, the bundled volume still loads.
       import json
       with open(f"{tmp}/light.pxview.json") as fh:
         moved = json.load(fh)
+      moved["active"] = None
       for obj in moved["objects"]:
         if obj["kind"] == "model":
             obj["source"]["path"] = f"{tmp}/not-there.pdb"
@@ -1343,6 +1360,7 @@ def exercise_a_saved_view_round_trips():
         nmid = restored._models[0]["id"]
         nentry = restored._model_entry(nmid)
         assert nentry["rep"] == "spacefill"
+        assert nentry["reps"] == ["spacefill", "ball-and-stick"]
         assert nentry["color"] == "bfactor"
         assert nentry["attribute"]["name"] == "bfactor"
         assert nentry["attribute"]["domain"] == (5.0, 50.0)
@@ -1395,10 +1413,18 @@ def exercise_a_saved_view_round_trips():
             + (1 if nentry.get("context_on") else 0)
         extra_specs = reps[n_app:]
         assert [r["type"] for r in extra_specs] == [
-            "ball-and-stick", "spacefill"], [r["type"] for r in reps]
+            "ball-and-stick", "spacefill", "cartoon"], [r["type"] for r in reps]
+        assert [r["id"] for r in extra_specs] == [
+            "caller-id", "repr-3", "raw-values"]
         assert extra_specs[0]["on"]["list"] == [10, 12, 14]
         assert extra_specs[1]["colorValue"] == "#00ff00"
         assert abs(extra_specs[1]["opacity"] - 0.5) < 1e-6
+        assert extra_specs[2]["color"] == "attribute"
+        assert extra_specs[2]["attribute"]["name"] == "values"
+        fresh_rep = nentry["session"].add_representation("cartoon")
+        assert fresh_rep != "repr-3"
+        assert fresh_rep in nentry["session"]._representations
+        assert "repr-3" in nentry["session"]._representations
 
         # The entry was right even while the render was wrong: a volume's
         # appearance is baked into the scene MVSJ, which was composed at
@@ -1490,8 +1516,10 @@ def exercise_a_saved_view_restores_linkage_and_provenance():
         full_e, res_e = app._volume_entry(vid), app._volume_entry(res_vid)
         res_e["is_resolution"] = True
         res_e["pinned_to"] = vid
+        res_e["visible"] = False
         full_e["resolution_map"] = res_vid
         app.set_color_by_resolution(vid, True)
+        app.set_localres_domain(vid, 1.25, 3.75)
 
         viewstate.save_view(app, f"{tmp}/linked.pxview.json")
 
@@ -1529,6 +1557,7 @@ def exercise_a_saved_view_restores_linkage_and_provenance():
         nmentry = restored._model_entry(nmid)
         assert nmentry.get("group") is not None
         assert nmentry["group"] == nfull.get("group")
+        assert restored.group_mmm(nmentry["group"]) is not None
         assert abs(nfull["mask_radius"] - 4.0) < 1e-6
         # The pin remapped to the new runtime ids — the linkage points the
         # two volumes at each other, not at the saved strings.
@@ -1536,6 +1565,7 @@ def exercise_a_saved_view_restores_linkage_and_provenance():
         assert nres["pinned_to"] == nfull["id"]
         assert nfull["resolution_map"] == nres["id"]
         assert nfull["color_by_resolution"] is True
+        assert nfull["localres_domain"] == (1.25, 3.75)
 
 
 def exercise_a_viewport_click_uses_the_engaged_tables_unit():

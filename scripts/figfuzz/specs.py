@@ -2166,6 +2166,47 @@ def corpus(data_dir, seed=0):
               "and renderer params. Bad messages must fail before camera or "
               "render-state mutation.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ao01-view-document-boundaries", "View document boundaries",
+              "Exercise saved-view documents with malformed formats, versions, "
+              "object lists, active ids, bundle flags, timestamps and unknown "
+              "top-level values. Bad documents must fail before scene "
+              "teardown.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ao02-view-object-boundaries", "View object boundaries",
+              "Exercise saved-view object specs with malformed kinds, ids, "
+              "names, sources, data paths, flags, selections, hidden atoms, "
+              "clips, spheres and duplicate ids. Bad objects must fail before "
+              "loading or mutating state.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ao03-view-representation-boundaries", "View representation boundaries",
+              "Exercise saved-view representations and layers with malformed "
+              "types, colors, opacities, parameters, selections and index "
+              "runs. Bad layers must fail before representation or scene "
+              "mutation.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ao04-view-volume-boundaries", "View volume boundaries",
+              "Exercise saved-view volume specs with malformed levels, "
+              "negative contours, styles, colors, opacities, positions, "
+              "boxes, masks and pinned/resolution links. Bad volumes must "
+              "fail before map work or scene mutation.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ao05-view-camera-boundaries", "View camera boundaries",
+              "Exercise saved-view camera, marker and background state with "
+              "malformed vectors, bases, radii, FOV units/ranges, colors and "
+              "marker rows. Bad state must fail before clearing the scene.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ao06-view-write-transactions", "View write transactions",
+              "Exercise saved-view writes with malformed object ids, unsafe "
+              "generated names, unwritable paths and failing model/map "
+              "writers. Bad saves must not leave partial JSON or bundled-data "
+              "artifacts.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 
