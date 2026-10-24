@@ -1161,13 +1161,15 @@ class AppCore:
     @contextmanager
     def _batch_load(self):
         """Defer viewport reload + Loaded-tree signal until a group finishes loading."""
+        was_batching = self._batching
         self._batching = True
         try:
             yield
         finally:
-            self._batching = False
-            self._reload_viewport()
-            self._emit_loaded_changed()
+            self._batching = was_batching
+            if not was_batching:
+                self._reload_viewport()
+                self._emit_loaded_changed()
 
 
     def _new_group(self, name: str, *, mmm: Any = None, label: str = "map+model group") -> str:
@@ -1186,6 +1188,47 @@ class AppCore:
     def _object_ids(self) -> set:
         """Every loaded object's id — snapshot it before a load to tell what that load added."""
         return {e["id"] for e in (*self._models, *self._volumes, *self._reflections)}
+
+
+    @contextmanager
+    def _object_transaction(self):
+        """Roll back objects, groups and active-model state if a scene add fails."""
+        objects_before = self._object_ids()
+        groups_before = {gid: dict(group) for gid, group in self._groups.items()}
+        membership_before = {
+            e["id"]: e.get("group")
+            for e in (*self._models, *self._volumes, *self._reflections)}
+        active_before = self._active_model_id
+        batching_before = self._batching
+        self._batching = True
+        try:
+            yield
+        except Exception:
+            try:
+                self._discard_object_ids(self._object_ids() - objects_before)
+            finally:
+                for gid in tuple(self._groups):
+                    if gid not in groups_before:
+                        self._groups.pop(gid, None)
+                for gid, group in groups_before.items():
+                    self._groups[gid] = dict(group)
+                for entry in (*self._models, *self._volumes, *self._reflections):
+                    if entry["id"] in membership_before:
+                        entry["group"] = membership_before[entry["id"]]
+                self._active_model_id = active_before
+                active = self._model_entry(active_before, missing_ok=True)
+                self._wire_active(active["session"] if active else None)
+                self._rebind_kernel_session()
+                self._batching = batching_before
+                if not batching_before:
+                    self._reload_viewport()
+                    self._emit_loaded_changed()
+            raise
+        else:
+            self._batching = batching_before
+            if not batching_before:
+                self._reload_viewport()
+                self._emit_loaded_changed()
 
 
     def _discard_object_ids(self, ids) -> None:
@@ -6580,11 +6623,12 @@ class AppCore:
                 try:
                     self._status("adding the map to the viewport…")
                     with self._batch_load():
-                        iso_sigma = self._sigma_iso(full_map, contour)
-                        full_vid = self._add_volume(
-                            full_map, paths["map"].name,
-                            **({"iso": iso_sigma} if iso_sigma is not None else {}))
-                    self._pin_resolution_map(full_vid, res, color=color)
+                        with self._object_transaction():
+                            iso_sigma = self._sigma_iso(full_map, contour)
+                            full_vid = self._add_volume(
+                                full_map, paths["map"].name,
+                                **({"iso": iso_sigma} if iso_sigma is not None else {}))
+                            self._pin_resolution_map(full_vid, res, color=color)
                 finally:
                     added.set()
 
@@ -6605,34 +6649,45 @@ class AppCore:
         full = self._volume_entry(full_vid, missing_ok=True)
         if full is None:
             return
+        color = self._boolean(color, "resolution coloring")
         old = full.get("resolution_map")
-        if old is not None:
-            self.set_color_by_resolution(full_vid, False)
-            self._remove_resolution_map(old)
-        midpoint = sum(self._localres_domain(res_data)) / 2.0
-        with self._batch_load():
-            res_vid = self._add_volume(
-                res_data, f"{full['name']} · local resolution",
-                iso=midpoint, iso_kind="absolute")
-            res_entry = self._volume_entry(res_vid)
-            res_entry["is_resolution"] = True
-            res_entry["pinned_to"] = full_vid  # nests under the full map
-            # A color source, never a surface: is_resolution keeps it out of the drawn
-            # scene altogether (_write_volume_scene) and out of the tree's visibility
-            # checkboxes (_loaded_summary). visible=False is kept for the paths that
-            # treat "hidden" generically (first-visible focus, render skips).
-            res_entry["visible"] = False
-        full["resolution_map"] = res_vid
-        # Display resolution for the colored surface: contour every nth voxel. x4 by
-        # default -- 64^3 on a typical 256^3 map, which re-levels instantly -- and the
-        # user turns it up from the map's appearance pane when zoomed in. Explicit
-        # rather than adaptive on purpose: what is drawn is what was asked for.
-        full.setdefault("localres_downsample", 4)
-        full.setdefault("localres_domain", tuple(self._localres_domain(res_data)))
-        self._status(f"{full['name']}: local resolution ready")
-        if color:
-            self.set_color_by_resolution(full_vid, True)
-        self._emit_loaded_changed()
+        old_coloring = full.get("color_by_resolution")
+        try:
+            midpoint = sum(self._localres_domain(res_data)) / 2.0
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError("resolution map data is malformed") from exc
+        try:
+            with self._batch_load():
+                with self._object_transaction():
+                    res_vid = self._add_volume(
+                        res_data, f"{full['name']} · local resolution",
+                        iso=midpoint, iso_kind="absolute")
+                    res_entry = self._volume_entry(res_vid)
+                    res_entry["is_resolution"] = True
+                    res_entry["pinned_to"] = full_vid  # nests under the full map
+                    # A color source, never a surface: is_resolution keeps it out of the drawn
+                    # scene altogether (_write_volume_scene) and out of the tree's visibility
+                    # checkboxes (_loaded_summary). visible=False is kept for the paths that
+                    # treat "hidden" generically (first-visible focus, render skips).
+                    res_entry["visible"] = False
+                    full["resolution_map"] = res_vid
+                    # Display resolution for the colored surface: contour every nth voxel. x4 by
+                    # default -- 64^3 on a typical 256^3 map, which re-levels instantly -- and the
+                    # user turns it up from the map's appearance pane when zoomed in. Explicit
+                    # rather than adaptive on purpose: what is drawn is what was asked for.
+                    full.setdefault("localres_downsample", 4)
+                    full.setdefault("localres_domain", tuple(self._localres_domain(res_data)))
+                    self._status(f"{full['name']}: local resolution ready")
+                    if color:
+                        self.set_color_by_resolution(full_vid, True)
+                    elif old_coloring:
+                        self.set_color_by_resolution(full_vid, False)
+                    if old is not None:
+                        self._remove_resolution_map(old)
+        except Exception:
+            full["resolution_map"] = old
+            full["color_by_resolution"] = old_coloring
+            raise
 
 
     def _remove_resolution_map(self, res_vid: str) -> None:
@@ -7097,34 +7152,27 @@ class AppCore:
 
             def add_on_main():
                 names = []
-                before = self._object_ids()
-                with self._batch_load():
-                    try:
-                        if full_map is not None:
-                            iso_sigma = self._sigma_iso(full_map, contour)
-                            vid = self._add_volume(
-                                full_map, paths["map"].name,
-                                **({"iso": iso_sigma} if iso_sigma is not None else {}))
-                            # The archive file IS on disk now — restore reads it as a
-                            # plain file rather than re-downloading. The ids stay as
-                            # metadata for anything that wants the remote provenance.
-                            self._volume_entry(vid)["source"] = {
-                                "kind": "file",
-                                "path": str(Path(paths["map"]).resolve()),
-                                "fetched": {"pdb_id": pdb_id,
-                                            "emdb_number": emdb_number}}
-                            names.append(paths["map"].name)
-                        if "model" in paths:
-                            self._load_model_file(str(paths["model"]))
-                            names.append(paths["model"].name)
-                        if "reflections" in paths:
-                            self._load_reflection_file(str(paths["reflections"]))
-                            names.append(paths["reflections"].name)
-                    except Exception:
-                        try:
-                            self._discard_object_ids(self._object_ids() - before)
-                        finally:
-                            raise
+                with self._batch_load(), self._object_transaction():
+                    if full_map is not None:
+                        iso_sigma = self._sigma_iso(full_map, contour)
+                        vid = self._add_volume(
+                            full_map, paths["map"].name,
+                            **({"iso": iso_sigma} if iso_sigma is not None else {}))
+                        # The archive file IS on disk now — restore reads it as a
+                        # plain file rather than re-downloading. The ids stay as
+                        # metadata for anything that wants the remote provenance.
+                        self._volume_entry(vid)["source"] = {
+                            "kind": "file",
+                            "path": str(Path(paths["map"]).resolve()),
+                            "fetched": {"pdb_id": pdb_id,
+                                        "emdb_number": emdb_number}}
+                        names.append(paths["map"].name)
+                    if "model" in paths:
+                        self._load_model_file(str(paths["model"]))
+                        names.append(paths["model"].name)
+                    if "reflections" in paths:
+                        self._load_reflection_file(str(paths["reflections"]))
+                        names.append(paths["reflections"].name)
                 self._status(f"fetched {', '.join(names)} into {target}")
                 self._emit_loaded_changed()
 
@@ -7669,45 +7717,50 @@ class AppCore:
                     self._status("maps discarded: the model or reflections were unloaded")
                     return
                 types = list(out["maps"])
-                # The model and its maps in one manager: the phases came from it, so
-                # cctbx holds them together and everything that needs a pair — masking,
-                # minimizing into density — now works on them. The primary map is the
-                # 2mFo-DFc one, which is the map you refine into.
-                mmm = map_model_manager(model=model, map_manager=out["maps"][types[0]])
-                for map_type in types:
-                    # Also by its own id, so recomputing can put each new map back where
-                    # the old one was. The primary keeps cctbx's 'map_manager' id too.
-                    mmm.add_map_manager_by_id(out["maps"][map_type], map_type)
-                # Reuse the group the model and its reflections are already shown in (they
-                # are grouped from the moment they load together); phasing just gives that
-                # group its manager and its maps. Only make a new one if they were loaded
-                # apart and are meeting here for the first time.
-                gid = mentry.get("group") or rentry.get("group")
-                if gid is None:
-                    gid = self._new_group(f"{mentry['name']} + {rentry['name']}")
-                self._groups[gid]["mmm"] = mmm
-                self._groups[gid]["label"] = "phased from reflections"
-                mentry["group"] = gid
-                rentry["group"] = gid
-                # Before the batch: leaving it opens _emit_loaded_changed publishes the
-                # summary, and the pane reads the fit from there.
-                rentry["r_work"] = out["r_work"]
-                rentry["r_free"] = out["r_free"]
-                with self._batch_load():
-                    for map_type in types:
-                        is_diff = map_type in DIFFERENCE_MAP_TYPES
-                        # Canonical colors on purpose (blue 2mFo-DFc, green/red mFo-DFc):
-                        # X-ray maps carry Coot-bred meaning, and a random palette color
-                        # here clashed with the live recalc's conventions. The color
-                        # controls stay authoritative afterwards.
-                        color, iso, negative = MAP_STYLE[is_diff]
-                        self._add_volume(
-                            VolumeData.from_map_manager(
-                                mmm.get_map_manager_by_id(map_type),
-                                name=map_type, map_id=map_type),
-                            map_type, group=gid, color=color, iso=iso,
-                            negative_color=negative,
-                            style="mesh")  # chickenwire: difference lobes stay visible
+                r_before = (rentry.get("r_work"), rentry.get("r_free"))
+                try:
+                    with self._batch_load(), self._object_transaction():
+                        # The model and its maps in one manager: the phases came from it, so
+                        # cctbx holds them together and everything that needs a pair — masking,
+                        # minimizing into density — now works on them. The primary map is the
+                        # 2mFo-DFc one, which is the map you refine into.
+                        mmm = map_model_manager(model=model, map_manager=out["maps"][types[0]])
+                        for map_type in types:
+                            # Also by its own id, so recomputing can put each new map back where
+                            # the old one was. The primary keeps cctbx's 'map_manager' id too.
+                            mmm.add_map_manager_by_id(out["maps"][map_type], map_type)
+                        # Reuse the group the model and its reflections are already shown in (they
+                        # are grouped from the moment they load together); phasing just gives that
+                        # group its manager and its maps. Only make a new one if they were loaded
+                        # apart and are meeting here for the first time.
+                        gid = mentry.get("group") or rentry.get("group")
+                        if gid is None:
+                            gid = self._new_group(f"{mentry['name']} + {rentry['name']}")
+                        self._groups[gid]["mmm"] = mmm
+                        self._groups[gid]["label"] = "phased from reflections"
+                        mentry["group"] = gid
+                        rentry["group"] = gid
+                        # Before the batch: leaving it opens _emit_loaded_changed publishes the
+                        # summary, and the pane reads the fit from there.
+                        rentry["r_work"] = out["r_work"]
+                        rentry["r_free"] = out["r_free"]
+                        for map_type in types:
+                            is_diff = map_type in DIFFERENCE_MAP_TYPES
+                            # Canonical colors on purpose (blue 2mFo-DFc, green/red mFo-DFc):
+                            # X-ray maps carry Coot-bred meaning, and a random palette color
+                            # here clashed with the live recalc's conventions. The color
+                            # controls stay authoritative afterwards.
+                            color, iso, negative = MAP_STYLE[is_diff]
+                            self._add_volume(
+                                VolumeData.from_map_manager(
+                                    mmm.get_map_manager_by_id(map_type),
+                                    name=map_type, map_id=map_type),
+                                map_type, group=gid, color=color, iso=iso,
+                                negative_color=negative,
+                                style="mesh")  # chickenwire: difference lobes stay visible
+                except Exception:
+                    rentry["r_work"], rentry["r_free"] = r_before
+                    raise
                 self._status(
                     f"{rentry['name']}: R-work {out['r_work']:.4f}, R-free {out['r_free']:.4f}"
                     f" — maps: {', '.join(types)}")
@@ -7852,21 +7905,22 @@ class AppCore:
             self._status(f"Loaded reflections: {name} — {data.summary()}")
             return "reflections"
 
-        gid = self._new_group(name, label="reflections + maps")
         made = []
         with self._batch_load():
-            self._add_reflections(data, name, group=gid)
-            for coefficients in data.map_coefficient_arrays():
-                label = coefficients.info().label_string()
-                is_diff = is_difference_map(label)
-                # Canonical colors, as in make_maps: the color controls take over from here.
-                color, iso, negative = MAP_STYLE[is_diff]
-                volume = VolumeData.from_map_manager(
-                    map_from_coefficients(coefficients), name=root_label(label))
-                self._add_volume(volume, root_label(label), group=gid,
-                                 color=color, iso=iso, negative_color=negative,
-                                 style="mesh")  # chickenwire, as Make maps makes them
-                made.append(root_label(label))
+            with self._object_transaction():
+                gid = self._new_group(name, label="reflections + maps")
+                self._add_reflections(data, name, group=gid)
+                for coefficients in data.map_coefficient_arrays():
+                    label = coefficients.info().label_string()
+                    is_diff = is_difference_map(label)
+                    # Canonical colors, as in make_maps: the color controls take over from here.
+                    color, iso, negative = MAP_STYLE[is_diff]
+                    volume = VolumeData.from_map_manager(
+                        map_from_coefficients(coefficients), name=root_label(label))
+                    self._add_volume(volume, root_label(label), group=gid,
+                                     color=color, iso=iso, negative_color=negative,
+                                     style="mesh")  # chickenwire, as Make maps makes them
+                    made.append(root_label(label))
         self._status(f"Loaded {name} — {data.summary()}; maps: {', '.join(made)}")
         return "reflections"
 
@@ -7931,17 +7985,11 @@ class AppCore:
             # though cctbx has no manager for them until Make maps phases them.
             before = self._object_ids()
             name = Path(models[0]).name if models else Path(reflections[0]).name
-            with self._batch_load():
-                try:
-                    for path in models:
-                        self._load_model_file(path)
-                    for path in reflections:
-                        self._load_reflection_file(path)
-                except Exception:
-                    try:
-                        self._discard_object_ids(self._object_ids() - before)
-                    finally:
-                        raise
+            with self._batch_load(), self._object_transaction():
+                for path in models:
+                    self._load_model_file(path)
+                for path in reflections:
+                    self._load_reflection_file(path)
                 self._group_loaded_together(before, f"{name} + reflections",
                                             label="not yet phased")
             self._status(f"Loaded {name} with {len(reflections)} reflection file(s)")
@@ -7954,27 +8002,17 @@ class AppCore:
         # Keep the manager: it is cctbx's record that these files are paired, and the
         # only place that survives the load (get_map_model_manager empties the
         # DataManager of the model and maps it consumed).
-        gid = self._new_group(group_name, mmm=mmm)
         group_source = {
             "kind": "files", "paths": [str(Path(p).resolve()) for p in paths]}
-        added = []
-        with self._batch_load():
-            try:
-                if model_data is not None and model_data.model is not None:
-                    session = self._model_session(model_data.model, group_name)
-                    mid = self._add_model(session, group_name, group=gid)
-                    added.append(mid)
-                    self._model_entry(mid)["source"] = dict(group_source)
-                for vd in volumes:
-                    vid = self._add_volume(vd, vd.name, group=gid)
-                    added.append(vid)
-                    self._volume_entry(vid)["source"] = dict(group_source)
-            except Exception:
-                try:
-                    self._discard_object_ids(reversed(added))
-                    self._groups.pop(gid, None)
-                finally:
-                    raise
+        with self._batch_load(), self._object_transaction():
+            gid = self._new_group(group_name, mmm=mmm)
+            if model_data is not None and model_data.model is not None:
+                session = self._model_session(model_data.model, group_name)
+                mid = self._add_model(session, group_name, group=gid)
+                self._model_entry(mid)["source"] = dict(group_source)
+            for vd in volumes:
+                vid = self._add_volume(vd, vd.name, group=gid)
+                self._volume_entry(vid)["source"] = dict(group_source)
         self._status(f"Loaded group: {group_name} ({len(volumes)} map(s), model={'yes' if model_data else 'no'})")
         return "group"
 
@@ -7996,7 +8034,7 @@ class AppCore:
         if len(grids) == 1:
             self._add_volume(VolumeData.from_numpy(grids[0], name=name), f"demo: {name}")
         else:
-            with self._batch_load():
+            with self._batch_load(), self._object_transaction():
                 for i, g in enumerate(grids):
                     self._add_volume(VolumeData.from_numpy(g, name=f"{name}-{i}"), f"demo: {name} [{i}]")
         self._status(f"Volume demo: {name}")
@@ -8032,8 +8070,8 @@ class AppCore:
         # generate_map also adds a redundant 'model_map'; keep only the density.
         volumes = [v for v in volumes if v.map_id == "map_manager"] or volumes
 
-        gid = self._new_group(SAMPLE_STRUCTURE[1], mmm=mmm)
-        with self._batch_load():
+        with self._batch_load(), self._object_transaction():
+            gid = self._new_group(SAMPLE_STRUCTURE[1], mmm=mmm)
             session = self._model_session(model_data.model, SAMPLE_STRUCTURE[1])
             self._add_model(session, f"{SAMPLE_STRUCTURE[0]} (model)", group=gid)
             for vd in volumes:
@@ -8077,7 +8115,7 @@ class AppCore:
         # Not paired — pairing them is the demo — but loaded in one batch so the viewport
         # reloads once, and shown as one group so the pair reads as the unit it is.
         before = self._object_ids()
-        with self._batch_load():
+        with self._batch_load(), self._object_transaction():
             self._load_model_file(str(sample))
             self._load_reflection_file(mtz)
             self._group_loaded_together(
@@ -8214,7 +8252,7 @@ class AppCore:
         dataset.mtz_object().write(mtz)
 
         before = self._object_ids()
-        with self._batch_load():
+        with self._batch_load(), self._object_transaction():
             self._load_model_file(str(sample))
             self._load_reflection_file(mtz)
             self._group_loaded_together(
@@ -8262,8 +8300,8 @@ class AppCore:
         model_data, volumes = split_map_model_manager(mmm, name=SAMPLE_STRUCTURE[1])
         volumes = [v for v in volumes if v.map_id == "map_manager"] or volumes
 
-        gid = self._new_group(SAMPLE_STRUCTURE[1], mmm=mmm)
-        with self._batch_load():
+        with self._batch_load(), self._object_transaction():
+            gid = self._new_group(SAMPLE_STRUCTURE[1], mmm=mmm)
             session = self._model_session(model_data.model, SAMPLE_STRUCTURE[1])
             self._add_model(session, f"{SAMPLE_STRUCTURE[0]} (model, shaken)", group=gid)
             for vd in volumes:
@@ -8350,8 +8388,8 @@ class AppCore:
 
             def add_on_main():
                 try:
-                    gid = self._new_group(name, mmm=mmm)
-                    with self._batch_load():
+                    with self._batch_load(), self._object_transaction():
+                        gid = self._new_group(name, mmm=mmm)
                         session = self._model_session(model_data.model, name)
                         suffix = " (displaced)" if displace is not None else ""
                         self._add_model(session, f"{label} model{suffix}", group=gid)

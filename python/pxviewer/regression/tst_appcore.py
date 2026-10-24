@@ -1916,6 +1916,119 @@ def exercise_failed_group_load_rolls_back_new_objects():
         app.stop()
 
 
+def exercise_failed_scene_publication_rolls_back_objects():
+    """A failed derived map or demo write must remove every object the load
+    already registered — including its group and active-model change."""
+    import tempfile
+    from pathlib import Path
+
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.cctbx_io import read_model
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        baseline = (app._object_ids(), dict(app._groups), app._active_model_id)
+        write_map = app._write_display_map
+
+        def fail_write(vid, data):
+            raise RuntimeError("map write failed")
+
+        try:
+            app._write_display_map = fail_write
+            with tempfile.TemporaryDirectory() as work:
+                path = Path(work) / "refine_maps.mtz"
+                f_calc = read_model(str(sample_structure_path())) \
+                    .get_xray_structure().structure_factors(d_min=3.0).f_calc()
+                dataset = f_calc.as_mtz_dataset(column_root_label="2FOFCWT")
+                dataset.mtz_object().write(str(path))
+                with raises(RuntimeError):
+                    app.load_files([str(sample_structure_path()), str(path)])
+            assert app._object_ids() == baseline[0]
+            assert dict(app._groups) == baseline[1]
+            assert app._active_model_id == baseline[2]
+
+            with raises(RuntimeError):
+                app.load_map_model_demo()
+            assert app._object_ids() == baseline[0]
+            assert dict(app._groups) == baseline[1]
+            assert app._active_model_id == baseline[2]
+        finally:
+            app._write_display_map = write_map
+
+        calls = []
+
+        def fail_second_write(vid, data):
+            calls.append(vid)
+            if len(calls) == 2:
+                raise RuntimeError("second map write failed")
+            return write_map(vid, data)
+
+        try:
+            app._write_display_map = fail_second_write
+            with raises(RuntimeError):
+                app.load_volume_demo("multi_volume")
+            assert app._object_ids() == baseline[0]
+            assert dict(app._groups) == baseline[1]
+            assert app._active_model_id == baseline[2]
+        finally:
+            app._write_display_map = write_map
+    finally:
+        app.stop()
+
+
+def exercise_failed_resolution_replacement_keeps_existing_pin():
+    """A malformed or unwriteable replacement cannot remove the resolution
+    map a full map still points at."""
+    import numpy as np
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.volume_io import VolumeData
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        full = VolumeData.from_numpy(np.ones((4, 4, 4)), name="full")
+        full_vid = app._add_volume(full, "full")
+        app._pin_resolution_map(
+            full_vid, VolumeData.from_numpy(np.ones((4, 4, 4)), name="res"),
+            color=False)
+        entry = app._volume_entry(full_vid)
+        old_vid = entry["resolution_map"]
+        baseline = (app._object_ids(), dict(app._groups), old_vid)
+
+        with raises(ValueError):
+            app._pin_resolution_map(full_vid, object(), color=False)
+        assert app._volume_entry(full_vid)["resolution_map"] == old_vid
+        assert app._volume_entry(old_vid) is not None
+
+        write_map = app._write_display_map
+
+        def fail_write(vid, data):
+            raise RuntimeError("replacement write failed")
+
+        try:
+            app._write_display_map = fail_write
+            with raises(RuntimeError):
+                app._pin_resolution_map(
+                    full_vid,
+                    VolumeData.from_numpy(np.ones((4, 4, 4)), name="new-res"),
+                    color=False)
+        finally:
+            app._write_display_map = write_map
+        assert app._object_ids() == baseline[0]
+        assert dict(app._groups) == baseline[1]
+        assert app._volume_entry(full_vid)["resolution_map"] == baseline[2]
+        assert app._volume_entry(old_vid) is not None
+    finally:
+        app.stop()
+
+
 def exercise_failed_pairing_restores_origin_and_registry_state():
     """A map_model_manager failure is not allowed to consume a map's external
     origin, its grid origin, a saved hint, or either object's group state."""

@@ -2243,6 +2243,42 @@ def corpus(data_dir, seed=0):
               "hidden-atom sets and multi-entry state updates. Bad values "
               "must fail before registries or representations mutate.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("aq01-scene-object-transactions", "Scene object transactions",
+              "Exercise model, map and reflection adds where one registration "
+              "or publication step fails. Bad adds must restore object ids, "
+              "group membership and the active model.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aq02-reflection-load-transactions", "Reflection load transactions",
+              "Exercise reflection files carrying map coefficients where a "
+              "derived map or registry write fails. Bad loads must not leave "
+              "reflections, map artifacts or empty groups.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aq03-demo-load-transactions", "Demo load transactions",
+              "Exercise multi-volume and model/map demos where a later "
+              "volume write fails. Bad demos must not leave partial objects "
+              "or paired groups.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aq04-fetch-publication-transactions", "Fetch publication transactions",
+              "Exercise fetched model, map and reflection publication where "
+              "a GUI-side add fails. Bad publications must not leave partial "
+              "objects, groups or provenance.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aq05-phasing-publication-transactions", "Phasing publication transactions",
+              "Exercise phased-map publication with malformed map results "
+              "and failing volume writes. Bad phasing must restore groups, "
+              "R-values and object membership.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aq06-resolution-map-transactions", "Resolution map transactions",
+              "Exercise pinned local-resolution replacement with malformed "
+              "maps and failing writes. Bad replacements must keep the prior "
+              "pin, color state and registry coherent.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 
