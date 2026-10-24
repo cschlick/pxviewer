@@ -2279,6 +2279,42 @@ def corpus(data_dir, seed=0):
               "maps and failing writes. Bad replacements must keep the prior "
               "pin, color state and registry coherent.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ar01-worker-callback-lifecycle", "Worker callback lifecycle",
+              "Exercise marshalled worker results where GUI-side publication "
+              "fails. Callbacks must signal waiters and report failures "
+              "without leaving a background job alive.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ar02-stale-object-publication", "Stale object publication",
+              "Exercise worker results that land after their model, group, "
+              "reflections or marker were unloaded. Stale results must not "
+              "create objects or mutate missing registries.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ar03-ligand-publication-transactions", "Ligand publication transactions",
+              "Exercise ligand model publication where registration, "
+              "restraint metadata, marker removal or notification fails. Bad "
+              "results must not leave partial models or consumed markers.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ar04-hydrogen-publication-transactions", "Hydrogen publication transactions",
+              "Exercise hydrogenated-model publication where session "
+              "registration, visibility or active-model restoration fails. "
+              "Bad results must signal the worker and restore the source.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ar05-map-refresh-transactions", "Map refresh transactions",
+              "Exercise phased-map refresh with stale objects, malformed "
+              "results and failing display writes. Bad refreshes must not "
+              "partially replace maps, managers or R-values.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ar06-computed-color-transactions", "Computed color transactions",
+              "Exercise Q-score, map-CC and hotspot result publication with "
+              "malformed values or failing representation calls. Bad results "
+              "must not leave half-applied model color state.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

@@ -971,6 +971,25 @@ class AppCore:
             raise
 
 
+    def _report_callback_error(self, name: str, label: str, exc: Exception) -> None:
+        """Record a failure that happened inside a GUI-thread slot.
+
+        PySide swallows exceptions raised in signal slots — prints the traceback,
+        then returns to ``emit`` normally — so a worker result whose publication
+        failed would otherwise look like a silent success: the worker already
+        returned cleanly by the time the callback ran. Record it where
+        :meth:`job_state` reports it, and flash it, exactly as
+        :meth:`run_background` does for failures on the worker thread itself.
+        """
+        traceback.print_exc()
+        with self._busy_lock:
+            self._job_errors.append({"name": name, "label": label,
+                                     "error": _first_line(exc),
+                                     "when": time.time()})
+            del self._job_errors[:-8]
+        self._warn(f"{label} failed: {_first_line(exc)}")
+
+
     # Both of these emit *while holding the lock*, deliberately. Emitting after releasing it
     # lets two workers finishing at once interleave — the last one to update the list can be
     # the first to emit, so a stale "still running" arrives after the "all done" and the
@@ -1229,6 +1248,47 @@ class AppCore:
             if not batching_before:
                 self._reload_viewport()
                 self._emit_loaded_changed()
+
+
+    @contextmanager
+    def _model_fields_transaction(self, entry: dict, keys) -> None:
+        """Roll an existing entry's fields back if a multi-step mutation fails halfway.
+
+        Pairs with :meth:`_object_transaction` (which covers object lifetimes):
+        this covers the *contents* of an entry that is staying — the color,
+        attribute and result fields a worker result rewrites together — so a
+        failing representation call cannot leave the entry claiming a state
+        the browser never drew.
+        """
+        saved = {k: entry[k] for k in keys if k in entry}
+        try:
+            yield
+        except Exception:
+            for key in keys:
+                if key in saved:
+                    entry[key] = saved[key]
+                else:
+                    entry.pop(key, None)
+            try:  # put the drawn representation back in step with the restored fields
+                self._apply_model_rep(entry)
+            except Exception:  # pragma: no cover - restore is best-effort
+                pass
+            raise
+
+
+    def _per_atom_values(self, values, entry: dict, label: str):
+        """Validate a worker's per-atom array before it can mutate model state."""
+        try:
+            arr = np.asarray(values, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{label} produced non-numeric values") from exc
+        model = getattr(entry.get("session"), "model", None)
+        n_atoms = (len(model.get_sites_cart()) if model is not None else None)
+        if arr.ndim != 1 or (n_atoms is not None and arr.size != n_atoms):
+            raise ValueError(
+                f"{label} produced {arr.size} per-atom values"
+                + (f" for {n_atoms} atoms" if n_atoms is not None else ""))
+        return arr
 
 
     def _discard_object_ids(self, ids) -> None:
@@ -2412,22 +2472,33 @@ class AppCore:
             def apply_on_main() -> None:
                 from .qscore import DOMAIN, PALETTE
 
-                current = self._model_entry(mid, missing_ok=True)
-                # The model may have been unloaded, or the user may have picked another
-                # color while this ran — either way these values are no longer wanted.
-                if current is None or current.get("color") != _QSCORE_COLOR:
-                    return
-                domain, default = self._opening_domain(current, _QSCORE_COLOR, DOMAIN)
-                current["attribute"] = {"name": _QSCORE_COLOR, "values": values,
-                                        "domain": domain, "default_domain": default,
-                                        "palette": PALETTE}
-                self._apply_model_rep(current)
-                finite = values[np.isfinite(values)]
-                if finite.size:
-                    self._status(f"Q-score for {current['name']}: mean {finite.mean():.2f} "
-                                 f"over {finite.size} atoms (red poor, green good)")
-                else:  # pragma: no cover - defensive
-                    self._status("Q-score produced no values")
+                try:
+                    current = self._model_entry(mid, missing_ok=True)
+                    # The model may have been unloaded, or the user may have picked
+                    # another color while this ran — either way these values are no
+                    # longer wanted.
+                    if current is None or current.get("color") != _QSCORE_COLOR:
+                        return
+                    scores = self._per_atom_values(values, current, "Q-score")
+                    domain, default = self._opening_domain(current, _QSCORE_COLOR, DOMAIN)
+                    with self._model_fields_transaction(current, ("attribute",)):
+                        current["attribute"] = {"name": _QSCORE_COLOR, "values": scores,
+                                                "domain": domain,
+                                                "default_domain": default,
+                                                "palette": PALETTE}
+                        self._apply_model_rep(current)
+                    finite = scores[np.isfinite(scores)]
+                    if finite.size:
+                        self._status(
+                            f"Q-score for {current['name']}: mean {finite.mean():.2f} "
+                            f"over {finite.size} atoms (red poor, green good)")
+                    else:  # pragma: no cover - defensive
+                        self._status("Q-score produced no values")
+                except Exception as exc:
+                    # A slot exception is swallowed by PySide and the worker already
+                    # returned — record it or the coloring fails as a silent success.
+                    self._report_callback_error(
+                        "pxviewer-qscore", "Q-score", exc)
 
             self.bridge.run_on_main.emit(apply_on_main)
 
@@ -2488,26 +2559,34 @@ class AppCore:
                               if model is not None else None)
 
             def apply_on_main() -> None:
-                current = self._model_entry(mid, missing_ok=True)
-                # The model may have been unloaded, or the user may have picked another
-                # color while this ran — either way these values are no longer wanted.
-                if current is None or current.get("color") != _CC_COLOR:
-                    return
-                domain, default = self._opening_domain(
-                    current, _CC_COLOR, self._CC_MODEL_DOMAIN)
-                current["attribute"] = {
-                    "name": _CC_COLOR, "values": values,
-                    "residue_values": residue_values,
-                    "domain": domain, "default_domain": default,
-                    "palette": self._CC_MODEL_PALETTE}
-                self._apply_model_rep(current)
-                finite = values[np.isfinite(values)]
-                if finite.size:
-                    self._status(
-                        f"map-model CC for {current['name']}: mean {finite.mean():.2f} "
-                        f"over {finite.size} atoms (pink poor, teal good)")
-                else:  # pragma: no cover - defensive
-                    self._status("map-model CC produced no values")
+                try:
+                    current = self._model_entry(mid, missing_ok=True)
+                    # The model may have been unloaded, or the user may have picked
+                    # another color while this ran — either way these values are no
+                    # longer wanted.
+                    if current is None or current.get("color") != _CC_COLOR:
+                        return
+                    scores = self._per_atom_values(values, current, "map-model CC")
+                    domain, default = self._opening_domain(
+                        current, _CC_COLOR, self._CC_MODEL_DOMAIN)
+                    with self._model_fields_transaction(current, ("attribute",)):
+                        current["attribute"] = {
+                            "name": _CC_COLOR, "values": scores,
+                            "residue_values": residue_values,
+                            "domain": domain, "default_domain": default,
+                            "palette": self._CC_MODEL_PALETTE}
+                        self._apply_model_rep(current)
+                    finite = scores[np.isfinite(scores)]
+                    if finite.size:
+                        self._status(
+                            f"map-model CC for {current['name']}: "
+                            f"mean {finite.mean():.2f} "
+                            f"over {finite.size} atoms (pink poor, teal good)")
+                    else:  # pragma: no cover - defensive
+                        self._status("map-model CC produced no values")
+                except Exception as exc:
+                    self._report_callback_error(
+                        "pxviewer-mapcc", "Map-model CC", exc)
 
             self.bridge.run_on_main.emit(apply_on_main)
 
@@ -2571,30 +2650,45 @@ class AppCore:
         residue_values = hotspots.residue_broadcast(model, result.values)
 
         def apply_on_main() -> None:
-            current = self._model_entry(mid, missing_ok=True)
-            if current is None:  # unloaded while we worked
-                return
-            # A newly computed score supersedes any imported concern field — the mirror
-            # of open_hotspot_volume dropping a computed score. Severity and concern are
-            # different quantities (see pxviewer.concern); a model shows one or the other.
-            self._drop_imported_concern(current)
-            self._hotspot_knee = hotspots.FIELD_ISO
-            current["hotspots"] = result
-            current.pop("hotspot_metric", None)  # a new score starts on Combined
-            current["hotspot_palette"] = palette  # kept so a menu re-apply reuses it
-            current["color"] = _HOTSPOT_COLOR
-            domain, default = self._opening_domain(
-                current, _HOTSPOT_COLOR, hotspots.DOMAIN)
-            current["attribute"] = {
-                "name": _HOTSPOT_COLOR, "values": result.values,
-                "residue_values": residue_values,
-                "domain": domain, "default_domain": default,
-                "palette": palette,
-            }
-            self._apply_model_rep(current)
-            self._emit_loaded_changed()
-            self._status(f"{name}: {result.summary}")
-            self.bridge.hotspots_ready.emit((mid, result, columns, rows))
+            try:
+                current = self._model_entry(mid, missing_ok=True)
+                if current is None:  # unloaded while we worked
+                    return
+                severity = self._per_atom_values(result.values, current, "hotspots")
+                # A newly computed score supersedes any imported concern field — the
+                # mirror of open_hotspot_volume dropping a computed score. Severity and
+                # concern are different quantities (see pxviewer.concern); a model shows
+                # one or the other.
+                knee_before = self._hotspot_knee
+                try:
+                    with self._model_fields_transaction(
+                            current, ("concern", "concern_metric", "hotspots",
+                                      "hotspot_metric", "hotspot_palette",
+                                      "color", "attribute")):
+                        self._drop_imported_concern(current)
+                        self._hotspot_knee = hotspots.FIELD_ISO
+                        current["hotspots"] = result
+                        current.pop("hotspot_metric", None)  # new score starts on Combined
+                        current["hotspot_palette"] = palette  # kept for a menu re-apply
+                        current["color"] = _HOTSPOT_COLOR
+                        domain, default = self._opening_domain(
+                            current, _HOTSPOT_COLOR, hotspots.DOMAIN)
+                        current["attribute"] = {
+                            "name": _HOTSPOT_COLOR, "values": severity,
+                            "residue_values": residue_values,
+                            "domain": domain, "default_domain": default,
+                            "palette": palette,
+                        }
+                        self._apply_model_rep(current)
+                except Exception:
+                    self._hotspot_knee = knee_before
+                    raise
+                self._emit_loaded_changed()
+                self._status(f"{name}: {result.summary}")
+                self.bridge.hotspots_ready.emit((mid, result, columns, rows))
+            except Exception as exc:
+                self._report_callback_error(
+                    "pxviewer-hotspots", "Finding hotspots", exc)
 
         self.bridge.run_on_main.emit(apply_on_main)
 
@@ -3206,22 +3300,50 @@ class AppCore:
         ready = threading.Event()
 
         def add_on_main():
-            hsession = LiveSession.from_cctbx_model(hmodel)
-            # Ball-and-stick so the placed hydrogens and the clash spikes are
-            # actually visible (a cartoon ribbon would hide both).
-            box["mid"] = self._add_model(hsession, f"{name} + H", rep="ball-and-stick")
-            box["session"] = hsession
-            self.set_model_visible(src_mid, False)  # hide the H-less original
-            # _add_model made the sibling active — but the object the caller
-            # validated (and whose entry caches the validation results that
-            # set_validation_markers draws) is the original. Keep it active so
-            # a check does not silently re-point "the model" out from under
-            # whoever asked for it.
-            self.set_active_model(src_mid)
-            ready.set()
+            try:
+                source = self._model_entry(src_mid, missing_ok=True)
+                # Unloaded while reduce2 ran — the hydrogenated sibling belongs to
+                # a model that is gone, so drop it rather than add an orphan.
+                if source is None:
+                    return
+                visible_before = source["visible"]
+                try:
+                    with self._object_transaction():
+                        hsession = LiveSession.from_cctbx_model(hmodel)
+                        # Ball-and-stick so the placed hydrogens and the clash spikes are
+                        # actually visible (a cartoon ribbon would hide both).
+                        box["mid"] = self._add_model(
+                            hsession, f"{name} + H", rep="ball-and-stick")
+                        box["session"] = hsession
+                        self.set_model_visible(src_mid, False)  # hide the H-less original
+                        # _add_model made the sibling active — but the object the caller
+                        # validated (and whose entry caches the validation results that
+                        # set_validation_markers draws) is the original. Keep it active so
+                        # a check does not silently re-point "the model" out from under
+                        # whoever asked for it.
+                        self.set_active_model(src_mid)
+                except Exception as exc:
+                    # The transaction restores objects, groups and the active model,
+                    # but not the source's visibility — restore that too, then hand
+                    # the failure to the worker: ready.wait() must never hang on a
+                    # callback that died.
+                    source = self._model_entry(src_mid, missing_ok=True)
+                    if (source is not None
+                            and source.get("visible") != visible_before):
+                        try:
+                            self.set_model_visible(src_mid, visible_before)
+                        except Exception:  # pragma: no cover - restore is best-effort
+                            pass
+                    box["error"] = exc
+            finally:
+                ready.set()
 
         self.bridge.run_on_main.emit(add_on_main)
         ready.wait()
+        if box.get("error") is not None:
+            raise box["error"]
+        if "mid" not in box:  # the source model was unloaded while reduce2 ran
+            return
         hsession, hmid = box["session"], box["mid"]
 
         try:
@@ -3946,17 +4068,44 @@ class AppCore:
                 from .live import LiveSession
                 from . import ligands
 
-                session = LiveSession.from_cctbx_model(model)
-                new_mid = self._add_model(session, name=f"{code} (ligand)")
-                # Keep the ligand's own geostd restraint CIF on its entry so it can be saved
-                # (SMILES ligands carry an rdkit-provenance CIF; library ones the geostd file).
-                entry = self._model_entry(new_mid)
-                if entry is not None:
-                    entry["restraints_cif"] = ligands.restraints_cif_text(model)
-                # The marker has done its job — it becomes the ligand object. Consume it so
-                # it doesn't linger in the object list alongside the model it produced.
-                self.remove_marker(mid)
-                self.bridge.ligand_placed.emit()  # so the panel clears its inputs
+                marker_entry = self._marker_entry(mid, missing_ok=True)
+                # Removed while the build ran — the marker was the request, and
+                # placing a ligand nobody asked for is worse than dropping it.
+                if marker_entry is None:
+                    return
+                index = self._markers.index(marker_entry)
+                removed = False
+                try:
+                    with self._object_transaction():
+                        session = LiveSession.from_cctbx_model(model)
+                        new_mid = self._add_model(session, name=f"{code} (ligand)")
+                        # Keep the ligand's own geostd restraint CIF on its entry so it
+                        # can be saved (SMILES ligands carry an rdkit-provenance CIF;
+                        # library ones the geostd file).
+                        entry = self._model_entry(new_mid)
+                        if entry is not None:
+                            entry["restraints_cif"] = ligands.restraints_cif_text(model)
+                        # The marker has done its job — it becomes the ligand object.
+                        # Consume it so it doesn't linger in the object list alongside
+                        # the model it produced; restore it if any later step fails.
+                        self._markers.remove(marker_entry)
+                        removed = True
+                        self._draw_markers()
+                        self._emit_loaded_changed()
+                        self.bridge.ligand_placed.emit()  # the panel clears its inputs
+                except Exception as exc:
+                    if removed:
+                        self._markers.insert(min(index, len(self._markers)), marker_entry)
+                        try:
+                            self._draw_markers()
+                            self._emit_loaded_changed()
+                        except Exception:  # pragma: no cover - restore is best-effort
+                            pass
+                    # Fire-and-forget: the worker already returned, and PySide swallows
+                    # slot exceptions — report it where job_state() can see it.
+                    self._report_callback_error(
+                        "pxviewer-ligand", "Placing ligand", exc)
+                    return
                 self._status(
                     f"placed {code}"
                     + (" and fitted into density" if map_data is not None else "")
@@ -4363,7 +4512,7 @@ class AppCore:
         if model is None or mmm is None or mmm.map_manager() is None:
             raise ValueError("a real-space difference needs a model paired with a map — "
                              "fetch them together, or pair them")
-        name, gid = entry["name"], entry.get("group")
+        mid, name, gid = entry["id"], entry["name"], entry.get("group")
 
         def work():
             from .volume_io import VolumeData, real_space_difference_map
@@ -4383,14 +4532,30 @@ class AppCore:
 
             def add_on_main():
                 try:
+                    # The difference describes this model paired with this map, and
+                    # either may have been unloaded while it computed — a volume
+                    # added now would pin itself to a group the registry dropped.
+                    group = self._groups.get(gid)
+                    if (self._model_entry(mid, missing_ok=True) is None
+                            or group is None or group.get("mmm") is not mmm):
+                        self._status("real-space difference discarded: "
+                                     "the model was unloaded")
+                        return
                     from .reflections import MAP_STYLE
 
                     color, iso, negative = MAP_STYLE[True]   # a difference map is a
-                    self._add_volume(                          # difference map, however made
-                        data, f"{name} · real-space difference", group=gid,
-                        color=color, iso=iso, negative_color=negative, style="mesh")
+                    with self._object_transaction():
+                        self._add_volume(                          # difference map, however made
+                            data, f"{name} · real-space difference", group=gid,
+                            color=color, iso=iso, negative_color=negative, style="mesh")
                     self._status(f"{name}: real-space difference at ±{iso:g}σ "
                                  "(green unexplained density, red unsupported model)")
+                except Exception as exc:
+                    # The waiter below only needs to know the callback finished; a
+                    # slot exception never reaches it anyway (PySide swallows it) —
+                    # record the failure instead of letting the job look successful.
+                    self._report_callback_error(
+                        "pxviewer-rs-difference", "Real-space difference", exc)
                 finally:
                     added.set()
 
@@ -6200,12 +6365,17 @@ class AppCore:
                     self._downsample_url(entry, factor)
 
 
-    def _display_map_data(self, entry):
-        """The map the browser should fetch: the real one, or a masked copy of it."""
+    def _display_map_data(self, entry, mmm=None):
+        """The map the browser should fetch: the real one, or a masked copy of it.
+
+        ``mmm`` overrides the group's manager for the mask computation — used by
+        staged refreshes, where the fresh map is not yet in the group's manager.
+        """
         radius = entry.get("mask_radius")
         if not radius:
             return entry["data"]
-        mmm = self.group_mmm(entry.get("group"))
+        if mmm is None:
+            mmm = self.group_mmm(entry.get("group"))
         if mmm is None or mmm.model() is None:
             return entry["data"]
         from .volume_io import VolumeData, masked_map_copy
@@ -7801,6 +7971,8 @@ class AppCore:
         volumes = [v for v in self._volumes if v["group"] == rentry["group"]]
 
         def work():
+            from iotbx.map_model_manager import map_model_manager
+
             from .reflections import PHASED_MAP_TYPES, phased_maps
             from .volume_io import VolumeData
 
@@ -7812,23 +7984,158 @@ class AppCore:
                 return
 
             def swap():
-                refreshed = []
-                for entry in volumes:
-                    map_type = entry["data"].map_id
-                    fresh = out["maps"].get(map_type)
-                    if fresh is None:
-                        continue
-                    mmm.add_map_manager_by_id(fresh, map_type)
-                    if map_type == PHASED_MAP_TYPES[0]:
-                        # The primary as well: it is what minimizing refines into, and
-                        # refining into stale density would undo the point of this.
-                        mmm.set_map_manager(fresh)
-                    entry["data"] = VolumeData.from_map_manager(
-                        fresh, name=map_type, map_id=map_type)
-                    self._write_display_map(entry["id"], self._display_map_data(entry))
-                    refreshed.append(entry["ref"])
-                rentry["r_work"] = out["r_work"]
-                rentry["r_free"] = out["r_free"]
+                try:
+                    _commit_swap()
+                except Exception as exc:
+                    # PySide swallows exceptions raised in signal slots, and the
+                    # worker already returned — a refresh that failed mid-swap would
+                    # otherwise look like a silent success.
+                    self._report_callback_error(
+                        "pxviewer-rephasing", "Updating maps", exc)
+
+
+            def _commit_swap():
+                # The recompute ran off-thread; the pair it describes may be gone by
+                # now, and a half-applied refresh (new 2mFo-DFc next to an old
+                # difference map) is a worse lie than discarding the result. Stage
+                # every display map beside the live file first, then swap files,
+                # cctbx managers and registry state — restoring on any failure.
+                current = self._reflection_entry(rid, missing_ok=True)
+                if (current is None
+                        or self.group_mmm(current.get("group")) is not mmm
+                        or not any(getattr(m["session"], "model", None) is mmm.model()
+                                   for m in self._models)):
+                    # The pair's model may be gone while the group survives on its
+                    # remaining members — the mmm still holds it, but it is unloaded.
+                    self._status("map refresh discarded: the pair was unloaded")
+                    return
+                staged = []  # (volume entry, fresh map manager, VolumeData, stage path)
+                vols_dir = self._webapp.volume_dir / "vols"
+                try:
+                    vols_dir.mkdir(parents=True, exist_ok=True)
+                    for old in volumes:
+                        entry = self._volume_entry(old["id"], missing_ok=True)
+                        if entry is None:
+                            continue  # unloaded while maps computed — leave the slot
+                        map_type = entry["data"].map_id
+                        fresh = out["maps"].get(map_type)
+                        if fresh is None:
+                            continue
+                        data = VolumeData.from_map_manager(
+                            fresh, name=map_type, map_id=map_type)
+                        source_mmm = mmm
+                        if entry.get("mask_radius"):
+                            # The mask is carved through the manager by map id, and the
+                            # group's manager still holds the maps being replaced — build
+                            # a scratch one carrying the fresh grid so the staged display
+                            # file is the *new* density masked, not the old.
+                            source_mmm = map_model_manager(
+                                model=mmm.model(), map_manager=fresh)
+                            source_mmm.add_map_manager_by_id(fresh, map_type)
+                        stage = vols_dir / f"{entry['id']}.map.next"
+                        try:
+                            stage.unlink()
+                        except OSError:
+                            pass
+                        self._display_map_data(
+                            {**entry, "data": data}, mmm=source_mmm).write_map(
+                            str(stage), working_frame=True)
+                        staged.append((entry, fresh, data, stage))
+                except Exception:
+                    for *_unused, stage in staged:
+                        try:
+                            stage.unlink()
+                        except OSError:
+                            pass
+                    raise
+                backups = []        # (live path, backup path or None)
+                entries_before = []  # (entry, old VolumeData, old downsample_urls)
+                managers_before = {}
+                primary_before = mmm.map_manager()
+                r_before = (current.get("r_work"), current.get("r_free"))
+                try:
+                    for entry, _fresh, _data, _stage in staged:
+                        map_type = entry["data"].map_id
+                        if map_type not in managers_before:
+                            try:
+                                managers_before[map_type] = \
+                                    mmm.get_map_manager_by_id(map_type)
+                            except Exception:  # pragma: no cover - no old manager
+                                managers_before[map_type] = None
+                    for entry, _fresh, _data, stage in staged:
+                        live = vols_dir / f"{entry['id']}.map"
+                        backup = vols_dir / f"{entry['id']}.map.prev"
+                        try:
+                            backup.unlink()
+                        except OSError:
+                            pass
+                        if live.exists():
+                            os.replace(live, backup)
+                            backups.append((live, backup))
+                        else:
+                            backups.append((live, None))
+                        os.replace(stage, live)
+                    for entry, fresh, data, _stage in staged:
+                        map_type = entry["data"].map_id
+                        mmm.add_map_manager_by_id(fresh, map_type)
+                        if map_type == PHASED_MAP_TYPES[0]:
+                            # The primary as well: it is what minimizing refines into,
+                            # and refining into stale density undoes the point of this.
+                            mmm.set_map_manager(fresh)
+                        entries_before.append(
+                            (entry, entry["data"], entry.get("downsample_urls")))
+                        entry["data"] = data
+                        # The re-derivation _write_display_map does when the served file
+                        # changes under an entry: boxed/downsampled copies were carved
+                        # from the old grid and must be re-cut from the new one.
+                        had_derived = bool(entry.pop("downsample_urls", None))
+                        if had_derived or entry.get("box"):
+                            if entry.get("box"):
+                                self._write_boxed_display_map(entry)
+                            factor = int(entry.get("localres_downsample") or 1)
+                            if factor > 1:
+                                self._downsample_url(entry, factor)
+                    current["r_work"] = out["r_work"]
+                    current["r_free"] = out["r_free"]
+                except Exception:
+                    for live, backup in reversed(backups):
+                        try:
+                            os.replace(backup, live) if backup is not None \
+                                else live.unlink()
+                        except OSError:
+                            pass
+                    for entry, data, urls in reversed(entries_before):
+                        entry["data"] = data
+                        if urls is None:
+                            entry.pop("downsample_urls", None)
+                        else:
+                            entry["downsample_urls"] = urls
+                    for map_type, manager in managers_before.items():
+                        if manager is not None:
+                            try:
+                                mmm.add_map_manager_by_id(manager, map_type)
+                            except Exception:  # pragma: no cover - restore best-effort
+                                pass
+                    if primary_before is not None:
+                        try:
+                            mmm.set_map_manager(primary_before)
+                        except Exception:  # pragma: no cover - restore best-effort
+                            pass
+                    current["r_work"], current["r_free"] = r_before
+                    raise
+                finally:
+                    for *_unused, stage in staged:
+                        try:
+                            stage.unlink()
+                        except OSError:
+                            pass
+                    for _live, backup in backups:
+                        if backup is not None:
+                            try:
+                                backup.unlink()
+                            except OSError:
+                                pass
+                refreshed = [entry["ref"] for entry, *_unused in staged]
                 # Fresh maps supersede the drag's standing live window (see the tug
                 # 'end' handling): from here the object maps tell the current story.
                 self._clear_live_diff()

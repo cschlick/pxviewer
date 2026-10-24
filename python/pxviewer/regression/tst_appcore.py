@@ -2075,6 +2075,262 @@ def exercise_failed_pairing_restores_origin_and_registry_state():
         app.stop()
 
 
+def exercise_worker_results_publish_transactionally():
+    """Worker results are not trusted just because they computed: a callback
+    that fails must roll back and still release its waiter, and a result that
+    lands after its object was unloaded must be dropped, not published."""
+    import numpy as np
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.cctbx_io import read_model
+    from pxviewer.loader import sample_structure_path
+    from pxviewer.volume_io import VolumeData
+    import pxviewer.volume_io as volume_io
+    import pxviewer.reflections as reflections_mod
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        mid = app._models[0]["id"]
+        baseline = app._object_ids()
+        run_background = app.run_background
+        # Run workers inline: the bridge then dispatches run_on_main directly,
+        # so the test sees exactly what the GUI-thread callback does.
+        app.run_background = lambda work, name, label: work()
+        try:
+            class _Analysis:
+                def __init__(self, model):
+                    self._model = model
+                def hydrogenated(self):
+                    return self._model
+                def probe_dots_split(self):
+                    return ([], [])
+
+            model = app._model_entry(mid)["session"].model
+            add_model = app._add_model
+
+            def fail_add(*args, **kwargs):
+                raise RuntimeError("model add failed")
+
+            # A GUI-side failure inside the hydrogenated add must reach the
+            # waiting worker (raise, not hang on ready.wait()) and must not
+            # hide or deactivate the source model.
+            try:
+                app._add_model = fail_add
+                with raises(RuntimeError):
+                    app._clashes_work("x", mid, _Analysis(model))
+            finally:
+                app._add_model = add_model
+            assert app._object_ids() == baseline
+            assert app._model_entry(mid)["visible"] is True
+            assert app._active_model_id == mid
+
+            # A source model unloaded while reduce2 ran means drop the result —
+            # no orphan "+ H" sibling may be registered.
+            class _UnloadingAnalysis(_Analysis):
+                def hydrogenated(self):
+                    app.remove_model(mid)
+                    return self._model
+
+            app._clashes_work("x", mid, _UnloadingAnalysis(model))
+            assert all("+ H" not in m["name"] for m in app._models)
+            app.load_file(str(sample_structure_path()))
+            mid = app._models[-1]["id"]
+            baseline = app._object_ids()
+
+            # A ligand add that fails must not consume the marker or leave a
+            # partial model — and the failure is recorded, not swallowed by the
+            # signal slot (PySide drops slot exceptions; job_state reports them).
+            marker = app.place_marker([0.0, 0.0, 0.0])
+            markers_before = [m["id"] for m in app._markers]
+            errors_before = len(app.job_state()["errors"])
+
+            def builder(position, cs):
+                return read_model(str(sample_structure_path()))
+
+            try:
+                app._add_model = fail_add
+                app._place_ligand(marker, "GOL", builder, fit=False)
+            finally:
+                app._add_model = add_model
+            errors = app.job_state()["errors"]
+            assert len(errors) == errors_before + 1
+            assert errors[-1]["name"] == "pxviewer-ligand"
+            assert "model add failed" in errors[-1]["error"]
+            assert [m["id"] for m in app._markers] == markers_before
+            assert app._object_ids() == baseline
+
+            # A marker removed while the ligand built means the request is gone:
+            # no model may appear for a marker that no longer exists.
+            stale_marker = app.place_marker([1.0, 1.0, 1.0])
+
+            def unload_builder(position, cs):
+                app.remove_marker(stale_marker)
+                return read_model(str(sample_structure_path()))
+
+            app._place_ligand(stale_marker, "GOL", unload_builder, fit=False)
+            assert app._object_ids() == baseline
+            assert all(m["id"] != stale_marker for m in app._markers)
+            app.clear_markers()
+
+            # A real-space difference whose model/map pair vanished while it
+            # computed must not publish a volume into a dead group.
+            volume = VolumeData.from_numpy(np.ones((8, 8, 8)), name="map")
+            vid = app._add_volume(volume, "map")
+            app.pair_model_with_map(mid, vid)
+
+            real_rsd = volume_io.real_space_difference_map
+
+            def stale_rsd(data, model, d_min=3.0):
+                app.remove_model(mid)
+                return data
+
+            try:
+                volume_io.real_space_difference_map = stale_rsd
+                app.compute_real_space_difference(mid)
+            finally:
+                volume_io.real_space_difference_map = real_rsd
+            assert [v["id"] for v in app._volumes] == [vid]
+
+            app.load_file(str(sample_structure_path()))
+            mid = app._models[-1]["id"]
+            app.pair_model_with_map(mid, vid)
+            baseline = app._object_ids()
+
+            add_volume = app._add_volume
+            errors_before = len(app.job_state()["errors"])
+            try:
+                app._add_volume = fail_add
+                real_rsd = volume_io.real_space_difference_map
+
+                def fail_rsd(data, model, d_min=3.0):
+                    return data
+
+                volume_io.real_space_difference_map = fail_rsd
+                app.compute_real_space_difference(mid)
+            finally:
+                app._add_volume = add_volume
+                volume_io.real_space_difference_map = real_rsd
+            errors = app.job_state()["errors"]
+            assert len(errors) == errors_before + 1
+            assert errors[-1]["name"] == "pxviewer-rs-difference"
+            assert app._object_ids() == baseline
+
+            # A re-phased refresh that loses its objects mid-flight — or fails
+            # partway through staging — cannot leave half-written display maps
+            # or half-updated registries.
+            class _Reflections:
+                path = "fake.mtz"
+                has_map_coefficients = False
+                labels = ()
+
+                def summary(self):
+                    return "fake reflections"
+
+            ventry = app._volume_entry(vid)
+            ventry["data"].map_id = "2mFo-DFc"
+            data_before = ventry["data"]
+            rid = app._add_reflections(_Reflections(), "fake")
+            rentry = app._reflection_entry(rid)
+            rentry["group"] = ventry["group"]
+            rentry["r_work"] = 0.2
+            rentry["r_free"] = 0.25
+            live = app._webapp.volume_dir / "vols" / f"{vid}.map"
+            live_bytes = live.read_bytes()
+            real_phased = reflections_mod.phased_maps
+            fresh_mm = ventry["data"].map_manager
+
+            def stale_phased(model, path, **kwargs):
+                app.remove_reflections(rid)
+                return {"maps": {"2mFo-DFc": fresh_mm},
+                        "r_work": 0.3, "r_free": 0.3}
+
+            try:
+                reflections_mod.phased_maps = stale_phased
+                app.update_maps(rid)
+            finally:
+                reflections_mod.phased_maps = real_phased
+            assert live.read_bytes() == live_bytes
+            assert not (live.parent / f"{vid}.map.next").exists()
+            assert app._volume_entry(vid)["data"] is data_before
+
+            rid = app._add_reflections(_Reflections(), "fake2")
+            rentry = app._reflection_entry(rid)
+            rentry["group"] = ventry["group"]
+            rentry["r_work"] = 0.2
+            rentry["r_free"] = 0.25
+
+            def fake_phased(model, path, **kwargs):
+                return {"maps": {"2mFo-DFc": fresh_mm},
+                        "r_work": 0.3, "r_free": 0.3}
+
+            real_write = VolumeData.write_map
+
+            def fail_write_map(self, path, **kwargs):
+                raise RuntimeError("stage write failed")
+
+            errors_before = len(app.job_state()["errors"])
+            try:
+                reflections_mod.phased_maps = fake_phased
+                VolumeData.write_map = fail_write_map
+                app.update_maps(rid)
+            finally:
+                reflections_mod.phased_maps = real_phased
+                VolumeData.write_map = real_write
+            errors = app.job_state()["errors"]
+            assert len(errors) == errors_before + 1
+            assert errors[-1]["name"] == "pxviewer-rephasing"
+            assert live.read_bytes() == live_bytes
+            assert not (live.parent / f"{vid}.map.next").exists()
+            assert not (live.parent / f"{vid}.map.prev").exists()
+            assert rentry["r_work"] == 0.2 and rentry["r_free"] == 0.25
+            assert app._volume_entry(vid)["data"] is data_before
+
+            # A successful refresh updates the R-values and leaves no staging
+            # files behind.
+            try:
+                reflections_mod.phased_maps = fake_phased
+                app.update_maps(rid)
+            finally:
+                reflections_mod.phased_maps = real_phased
+            assert rentry["r_work"] == 0.3 and rentry["r_free"] == 0.3
+            assert not (live.parent / f"{vid}.map.next").exists()
+            assert not (live.parent / f"{vid}.map.prev").exists()
+        finally:
+            app.run_background = run_background
+
+        # Worker results are validated before they can touch model state, and a
+        # failed multi-field update restores the entry it started mutating.
+        entry = app._model_entry(mid)
+        with raises(ValueError):
+            app._per_atom_values(np.zeros((3, 3)), entry, "score")
+        with raises(ValueError):
+            app._per_atom_values("bad", entry, "score")
+        with raises(ValueError):
+            app._per_atom_values(np.zeros(2), entry, "score")
+        old_attribute = entry.get("attribute")
+
+        def fail_rep(e):
+            raise RuntimeError("rep failed")
+
+        rep = app._apply_model_rep
+        try:
+            app._apply_model_rep = fail_rep
+            try:
+                with app._model_fields_transaction(entry, ("attribute",)):
+                    entry["attribute"] = {"name": "x"}
+                    raise RuntimeError("late failure")
+            except RuntimeError:
+                pass
+        finally:
+            app._apply_model_rep = rep
+        assert entry.get("attribute") == old_attribute
+    finally:
+        app.stop()
+
+
 def exercise_model_state_updates_validate_before_mutating():
     """Empty numeric color ranges and malformed hidden-atom state fail before
     an entry's representation metadata is replaced."""
