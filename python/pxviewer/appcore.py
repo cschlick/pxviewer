@@ -1276,6 +1276,15 @@ class AppCore:
             raise
 
 
+    def _restore_knee(self, knee) -> None:
+        """Put the hotspot knee back — including the 'was never set' case, which a
+        plain attribute write cannot express (``float(None)`` would crash later)."""
+        if knee is None:
+            self.__dict__.pop("_hotspot_knee", None)
+        else:
+            self._hotspot_knee = knee
+
+
     def _per_atom_values(self, values, entry: dict, label: str):
         """Validate a worker's per-atom array before it can mutate model state."""
         try:
@@ -2659,7 +2668,7 @@ class AppCore:
                 # mirror of open_hotspot_volume dropping a computed score. Severity and
                 # concern are different quantities (see pxviewer.concern); a model shows
                 # one or the other.
-                knee_before = self._hotspot_knee
+                knee_before = getattr(self, "_hotspot_knee", None)
                 try:
                     with self._model_fields_transaction(
                             current, ("concern", "concern_metric", "hotspots",
@@ -2681,7 +2690,7 @@ class AppCore:
                         }
                         self._apply_model_rep(current)
                 except Exception:
-                    self._hotspot_knee = knee_before
+                    self._restore_knee(knee_before)
                     raise
                 self._emit_loaded_changed()
                 self._status(f"{name}: {result.summary}")
@@ -2848,13 +2857,25 @@ class AppCore:
             raise ValueError("load a model first")
         imported = concern.read_fields(path, VolumeData)
 
-        self._clear_hotspot_field(entry)
-        self._drop_computed_hotspots(entry)
-        entry["concern"] = imported
-        entry["concern_metric"] = imported.primary
-        # The contract's own knee: below the yellow anchor the field is transparent.
-        self._hotspot_knee = imported.anchors["yellow"]
-        self.show_hotspot_field(entry["id"], on=True, style=style)
+        # The data swap and the draw are one transaction: if the field cannot
+        # be built or streamed, the entry keeps the field state it had — a
+        # failed import must not strand the model with neither the old score
+        # nor the new concern.
+        knee_before = getattr(self, "_hotspot_knee", None)
+        try:
+            with self._model_fields_transaction(
+                    entry, ("hotspots", "hotspot_palette", "hotspot_metric",
+                            "color", "attribute", "concern", "concern_metric")):
+                self._drop_computed_hotspots(entry)
+                entry["concern"] = imported
+                entry["concern_metric"] = imported.primary
+                # The contract's own knee: below the yellow anchor the field is
+                # transparent.
+                self._hotspot_knee = imported.anchors["yellow"]
+                self.show_hotspot_field(entry["id"], on=True, style=style)
+        except Exception:
+            self._restore_knee(knee_before)
+            raise
         self._emit_concern_table(entry)
 
         note = ""
@@ -2945,9 +2966,10 @@ class AppCore:
         if imported is not None:
             if metric not in imported.fields:
                 raise ValueError(f"concern field is not available: {metric}")
-            entry["concern_metric"] = metric
             style = "contour" if entry.get("hotspot_volume") is not None else "cloud"
-            self.show_hotspot_field(entry["id"], on=True, style=style)
+            with self._model_fields_transaction(entry, ("concern_metric",)):
+                entry["concern_metric"] = metric
+                self.show_hotspot_field(entry["id"], on=True, style=style)
             self._emit_concern_table(entry)
             return
         result = entry.get("hotspots")
@@ -2957,25 +2979,27 @@ class AppCore:
             raise ValueError(f"severity component is not available: {metric}")
         from . import hotspots
 
-        entry["hotspot_metric"] = metric
         values = result.values if metric == "combined" else result.components[metric]
         model = getattr(entry["session"], "model", None)
-        # Recolor the atoms only where hotspot coloring is what is on screen; a user
-        # who has since chosen another coloring keeps their choice.
-        if model is not None and entry.get("color") == _HOTSPOT_COLOR:
-            attribute = dict(entry.get("attribute") or {})
-            attribute.update({
-                "name": _HOTSPOT_COLOR, "values": values,
-                "residue_values": hotspots.residue_broadcast(model, values),
-                "domain": hotspots.DOMAIN,
-                "palette": entry.get("hotspot_palette") or attribute.get("palette"),
-            })
-            entry["attribute"] = attribute
-            self._apply_model_rep(entry)
-        if entry.get("hotspot_cloud"):
-            self.show_hotspot_field(entry["id"], on=True, style="cloud")
-        elif entry.get("hotspot_volume") is not None:
-            self.show_hotspot_field(entry["id"], on=True, style="contour")
+        with self._model_fields_transaction(
+                entry, ("hotspot_metric", "attribute")):
+            entry["hotspot_metric"] = metric
+            # Recolor the atoms only where hotspot coloring is what is on screen; a
+            # user who has since chosen another coloring keeps their choice.
+            if model is not None and entry.get("color") == _HOTSPOT_COLOR:
+                attribute = dict(entry.get("attribute") or {})
+                attribute.update({
+                    "name": _HOTSPOT_COLOR, "values": values,
+                    "residue_values": hotspots.residue_broadcast(model, values),
+                    "domain": hotspots.DOMAIN,
+                    "palette": entry.get("hotspot_palette") or attribute.get("palette"),
+                })
+                entry["attribute"] = attribute
+                self._apply_model_rep(entry)
+            if entry.get("hotspot_cloud"):
+                self.show_hotspot_field(entry["id"], on=True, style="cloud")
+            elif entry.get("hotspot_volume") is not None:
+                self.show_hotspot_field(entry["id"], on=True, style="contour")
 
 
     def show_hotspot_field(self, mid: Optional[str] = None, *, on: bool = True,
@@ -2998,8 +3022,8 @@ class AppCore:
             raise ValueError("load a model first")
         if style not in ("cloud", "contour"):
             raise ValueError("hotspot field style must be 'cloud' or 'contour'")
-        self._clear_hotspot_field(entry)
         if not on:
+            self._clear_hotspot_field(entry)
             return
 
         from . import concern, hotspots
@@ -3036,6 +3060,7 @@ class AppCore:
             units = "severity"
             label = "severity" if metric == "combined" else f"{metric} severity"
         if not (field >= threshold).any():
+            self._clear_hotspot_field(entry)  # "nothing to draw" still retires the old field
             self._status(f"nothing reaches {units} {threshold:.2f} — nothing to draw in 3-D")
             return
 
@@ -3056,6 +3081,10 @@ class AppCore:
                 entry["session"].set_hotspot_anchors(None)
                 payload = hotspots.encode_severity_box(
                     field, spacing, origin, steps_per_cell=cloud_steps)
+            # The payload is proven before the old field is torn down: a failed
+            # encode leaves the drawn field standing, and a failed stream leaves
+            # the flags honestly saying nothing is drawn.
+            self._clear_hotspot_field(entry)
             entry["session"].show_hotspot_volume(payload)
             entry["hotspot_cloud"] = True
             # A fresh cloud defaults its knee to the cut; reapply the user's setting if any, so
@@ -3074,11 +3103,16 @@ class AppCore:
         # read two ways, so switching style does not restate the value differently.
         color = (concern.concern_color(threshold, imported.anchors) if imported is not None
                  else hotspots.severity_color(threshold))
-        vid = self._add_volume(data, f"{entry['name']} hotspots", group=entry.get("group"),
-                               color=color, iso=threshold, iso_kind="absolute")
-        # Translucent, so the model stays readable through it — the shell is a pointer, not
-        # the thing you are looking at.
-        self.set_volume_opacity(vid, 0.45)
+        with self._object_transaction():
+            vid = self._add_volume(data, f"{entry['name']} hotspots",
+                                   group=entry.get("group"),
+                                   color=color, iso=threshold, iso_kind="absolute")
+            # Translucent, so the model stays readable through it — the shell is a
+            # pointer, not the thing you are looking at.
+            self.set_volume_opacity(vid, 0.45)
+        # The replacement stands before the old field is retired: a failed add
+        # cannot leave the model with no field at all.
+        self._clear_hotspot_field(entry)
         entry["hotspot_volume"] = vid
         self._status(f"{label} contour at {threshold:.2f} for {entry['name']}")
 
@@ -3101,19 +3135,25 @@ class AppCore:
         cap = 1.0 if imported is not None else hotspots.SEVERITY_CAP
         if not 0.0 <= level <= cap:
             raise ValueError(f"hotspot threshold must be in [0, {cap:g}], got {level!r}")
-        self._hotspot_knee = level
-        if entry.get("hotspot_cloud"):
-            entry["session"].set_hotspot_opacity(
-                level if imported is not None else level / hotspots.SEVERITY_CAP)
-        else:
-            vid = entry.get("hotspot_volume")
-            if vid is not None:
-                self.set_volume_iso(vid, level)
-                self.set_volume_color(
-                    vid, concern.concern_color(level, imported.anchors) if imported is not None
-                    else hotspots.severity_color(level))
+        knee_before = getattr(self, "_hotspot_knee", None)
+        try:
+            self._hotspot_knee = level
+            if entry.get("hotspot_cloud"):
+                entry["session"].set_hotspot_opacity(
+                    level if imported is not None else level / hotspots.SEVERITY_CAP)
+            else:
+                vid = entry.get("hotspot_volume")
+                if vid is not None:
+                    self.set_volume_iso(vid, level)
+                    self.set_volume_color(
+                        vid, concern.concern_color(level, imported.anchors)
+                        if imported is not None else hotspots.severity_color(level))
+        except Exception:
+            self._restore_knee(knee_before)  # the stored knee tracks the drawn field
+            raise
         if imported is not None:
-            # The table lists what is visible, so it follows the threshold that decides that.
+            # The table lists what is visible, so it follows the threshold that
+            # decides that.
             self._emit_concern_table(entry)
 
 

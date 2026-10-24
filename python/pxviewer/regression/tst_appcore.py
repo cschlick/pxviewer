@@ -2331,6 +2331,187 @@ def exercise_worker_results_publish_transactionally():
         app.stop()
 
 
+def exercise_hotspot_field_swaps_are_transactional():
+    """The hotspot/concern field lifecycle cannot strand a model: a failed
+    import keeps the prior field state, a failed metric switch keeps the old
+    metric, a failed contour add leaves the old field standing, and a failed
+    threshold write leaves the stored knee matching the drawn field."""
+    import numpy as np
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore, _HOTSPOT_COLOR
+    from pxviewer.loader import sample_structure_path
+    import pxviewer.concern as concern_mod
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        mid = app._models[0]["id"]
+        entry = app._model_entry(mid)
+        n_atoms = len(entry["session"].model.get_sites_cart())
+
+        class _Result:
+            def __init__(self, values):
+                self.values = values
+                self.components = {"clash": np.zeros(n_atoms)}
+
+        result = _Result(np.ones(n_atoms))
+        entry["hotspots"] = result
+        entry["color"] = _HOTSPOT_COLOR
+        old_attribute = dict(entry.get("attribute") or {})
+        entry["attribute"] = dict(old_attribute)
+        app._hotspot_knee = 0.1
+
+        # A metric switch whose recolor fails restores the metric and the
+        # attribute it had started rewriting.
+        rep = app._apply_model_rep
+
+        def fail_rep(e):
+            raise RuntimeError("rep failed")
+
+        try:
+            app._apply_model_rep = fail_rep
+            with raises(RuntimeError):
+                app.set_hotspot_field_metric("clash", mid)
+        finally:
+            app._apply_model_rep = rep
+        assert entry.get("hotspot_metric") is None
+        assert entry.get("attribute") == old_attribute
+
+        # A contour whose opacity step fails rolls the new volume back and
+        # leaves the old field registered and pointed at.
+        from pxviewer.volume_io import VolumeData
+
+        old_field = app._add_volume(
+            VolumeData.from_numpy(np.ones((8, 8, 8)), name="old field"),
+            "old field")
+        entry["hotspot_volume"] = old_field
+        opacity = app.set_volume_opacity
+
+        def fail_opacity(vid, o):
+            raise RuntimeError("opacity failed")
+
+        baseline = app._object_ids()
+        try:
+            app.set_volume_opacity = fail_opacity
+            with raises(RuntimeError):
+                app.show_hotspot_field(mid, on=True, style="contour")
+        finally:
+            app.set_volume_opacity = opacity
+        assert entry["hotspot_volume"] == old_field
+        assert app._volume_entry(old_field) is not None
+        assert app._object_ids() == baseline
+
+        # A cloud payload that cannot be built leaves the drawn cloud flagged —
+        # the failure happens before any teardown.
+        entry.pop("hotspot_volume", None)
+        entry["hotspot_cloud"] = True
+        import pxviewer.hotspots as hotspots_mod
+
+        real_encode = hotspots_mod.encode_severity_box
+
+        def fail_encode(*args, **kwargs):
+            raise RuntimeError("encode failed")
+
+        try:
+            hotspots_mod.encode_severity_box = fail_encode
+            with raises(RuntimeError):
+                app.show_hotspot_field(mid, on=True, style="cloud")
+        finally:
+            hotspots_mod.encode_severity_box = real_encode
+        assert entry["hotspot_cloud"] is True
+
+        # A threshold write whose contour update fails restores the knee.
+        entry.pop("hotspot_cloud", None)
+        vid = entry.get("hotspot_volume")
+        if vid is None:
+            vid = app._add_volume(
+                VolumeData.from_numpy(np.ones((8, 8, 8)), name="field"),
+                "field")
+            entry["hotspot_volume"] = vid
+        app._hotspot_knee = 0.3
+        iso = app.set_volume_iso
+
+        def fail_iso(v, level):
+            raise RuntimeError("iso failed")
+
+        try:
+            app.set_volume_iso = fail_iso
+            with raises(RuntimeError):
+                app.set_hotspot_threshold(mid, 0.6)
+        finally:
+            app.set_volume_iso = iso
+        assert app._hotspot_knee == 0.3
+
+        # An import whose draw fails restores the computed score it superseded
+        # and the knee it moved — the entry must not claim the new field.
+        class _ConcernMap:
+            pixel_sizes = (1.0, 1.0, 1.0)
+            origin = (0, 0, 0)
+            map_manager = None
+
+        class _Field:
+            values = np.full((4, 4, 4), 0.9)
+            concern = _ConcernMap()
+
+        class _Source:
+            name = "fake_hotspots.json"
+
+        class _Import:
+            fields = {"combined": _Field()}
+            anchors = {"yellow": 0.5, "orange": 0.7, "red": 0.9}
+            source = _Source()
+            omitted_metrics = []
+            omission_reason = ""
+
+            @property
+            def primary(self):
+                return "combined"
+
+        real_read = concern_mod.read_fields
+        add_volume = app._add_volume
+
+        def fail_add_volume(*args, **kwargs):
+            raise RuntimeError("volume add failed")
+
+        try:
+            concern_mod.read_fields = lambda path, cls: _Import()
+            app._add_volume = fail_add_volume
+            with raises(RuntimeError):
+                app.open_hotspot_volume("fake_hotspots.json", mid,
+                                        style="contour")
+        finally:
+            concern_mod.read_fields = real_read
+            app._add_volume = add_volume
+        assert entry["hotspots"] is result
+        assert entry.get("concern") is None
+        assert entry.get("concern_metric") is None
+        assert entry["hotspot_volume"] == vid
+        assert app._hotspot_knee == 0.3
+
+        # A metric switch on an imported field whose redraw fails keeps the
+        # metric the field still shows.
+        entry["concern"] = _Import()
+        entry["concern_metric"] = "combined"
+        show = app.show_hotspot_field
+
+        def fail_show(*args, **kwargs):
+            raise RuntimeError("redraw failed")
+
+        try:
+            app.show_hotspot_field = fail_show
+            with raises(RuntimeError):
+                app.set_hotspot_field_metric("combined", mid)
+        finally:
+            app.show_hotspot_field = show
+        assert entry["concern_metric"] == "combined"
+        entry.pop("concern", None)
+        entry.pop("concern_metric", None)
+    finally:
+        app.stop()
+
+
 def exercise_model_state_updates_validate_before_mutating():
     """Empty numeric color ranges and malformed hidden-atom state fail before
     an entry's representation metadata is replaced."""

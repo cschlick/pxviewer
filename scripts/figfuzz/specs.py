@@ -2315,6 +2315,36 @@ def corpus(data_dir, seed=0):
               "malformed values or failing representation calls. Bad results "
               "must not leave half-applied model color state.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("as01-concern-import-transactions", "Concern import transactions",
+              "Exercise concern-field imports where field drawing fails. Bad "
+              "imports must keep the prior computed or imported field state.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("as02-hotspot-metric-transactions", "Hotspot metric transactions",
+              "Exercise field-metric switches where the redraw fails. The "
+              "entry must keep the metric and coloring it actually shows.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("as03-hotspot-threshold-transactions", "Hotspot threshold transactions",
+              "Exercise threshold changes where the contour or cloud update "
+              "fails. The stored knee must not move ahead of the drawn field.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("as04-field-show-transactions", "Field show transactions",
+              "Exercise field draws that fail partway. The old field must "
+              "still stand until its replacement is fully drawn.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("as05-field-flag-consistency", "Field flag consistency",
+              "Exercise cloud/contour flag bookkeeping across failures. "
+              "hotspot_cloud and hotspot_volume must match what is drawn.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("as06-field-payload-boundaries", "Field payload boundaries",
+              "Exercise malformed concern fields, severity payloads and "
+              "anchors. Bad payloads must fail before any field teardown.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 
