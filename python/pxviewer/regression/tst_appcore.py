@@ -2584,6 +2584,18 @@ def exercise_deferred_gui_callbacks_report_failures():
         assert errors[-1]["name"] == "pxviewer-localres"
         assert "pin failed" in errors[-1]["error"]
         assert app._volume_entry(vid).get("resolution_map") is None
+
+        # A callback that lands after teardown is dropped, not run against dead
+        # sessions — and not reported, since shutdown is not a failure.
+        ran = []
+        app._stopped = True
+        try:
+            app._guarded_gui_call("pxviewer-test", "Testing",
+                                  lambda: ran.append(1))()
+        finally:
+            app._stopped = False
+        assert not ran
+        assert len(app.job_state()["errors"]) == errors_before + 1
     finally:
         app.stop()
 

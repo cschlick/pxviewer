@@ -999,6 +999,10 @@ class AppCore:
         lands in ``job_state`` and the status line like any other job's.
         """
         def guarded() -> None:
+            # Queued callbacks can land after teardown; a notification against a
+            # stopped app touches dead sessions, so it is dropped, not reported.
+            if self._stopped:
+                return
             try:
                 fn()
             except Exception as exc:
