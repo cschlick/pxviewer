@@ -49,7 +49,17 @@ def exercise_add_hydrogens_validates_before_creating_tempfiles():
         def model_as_pdb(self):
             return 3
 
+    class EmptyTextModel(object):
+        def model_as_pdb(self):
+            return ""
+
+    class NulTextModel(object):
+        def model_as_pdb(self):
+            return "ATOM\0\n"
+
     for call in (
+        lambda: add_hydrogens(EmptyTextModel()),
+        lambda: add_hydrogens(NulTextModel()),
         lambda: add_hydrogens(None),
         lambda: add_hydrogens(object()),
         lambda: add_hydrogens(Model(), flip="yes"),

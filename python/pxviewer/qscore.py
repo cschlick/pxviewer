@@ -51,8 +51,6 @@ def per_atom_qscore(mmm: Any, *, n_probes: int = N_PROBES, rtol: float = RTOL,
     is handed and calls ``set_model`` back onto the manager — on the live one that would swap
     the model the viewer is streaming out from under it, mid-session.
     """
-    from cctbx.maptbx.qscore import calc_qscore
-
     if not callable(getattr(mmm, "model", None)) or not callable(
             getattr(mmm, "deep_copy", None)):
         raise ValueError("mmm must provide model() and deep_copy()")
@@ -64,7 +62,7 @@ def per_atom_qscore(mmm: Any, *, n_probes: int = N_PROBES, rtol: float = RTOL,
         raise ValueError(f"n_probes must be a positive integer, got {n_probes!r}") from exc
     if n_probes <= 0:
         raise ValueError(f"n_probes must be a positive integer, got {n_probes!r}")
-    if isinstance(rtol, bool) or not isinstance(rtol, numbers.Real):
+    if isinstance(rtol, (bool, np.bool_)) or not isinstance(rtol, numbers.Real):
         raise ValueError(f"rtol must be a finite number in (0, 1), got {rtol!r}")
     rtol = float(rtol)
     if not math.isfinite(rtol) or not (0.0 < rtol < 1.0):
@@ -80,30 +78,50 @@ def per_atom_qscore(mmm: Any, *, n_probes: int = N_PROBES, rtol: float = RTOL,
             raise ValueError(f"shells must be a sequence of radii, got {shells!r}") from exc
         if not shell_values:
             raise ValueError("shells must not be empty")
-        try:
-            shell_values = [float(r) for r in shell_values]
-        except (TypeError, ValueError) as exc:
-            raise ValueError("shells must contain only numbers") from exc
+        if any(not isinstance(r, numbers.Real)
+               or isinstance(r, (bool, np.bool_)) for r in shell_values):
+            raise ValueError("shells must contain only numbers")
+        shell_values = [float(r) for r in shell_values]
         if (not all(math.isfinite(r) and r > 0 for r in shell_values)
                 or any(b <= a for a, b in zip(shell_values, shell_values[1:]))):
             raise ValueError("shells must be finite positive radii in increasing order")
 
     model = mmm.model()
     try:
-        elements = [e.strip().upper()
-                    for e in model.get_hierarchy().atoms().extract_element()]
+        raw_elements = model.get_hierarchy().atoms().extract_element()
     except Exception as exc:
         raise ValueError("mmm.model() must provide a cctbx hierarchy") from exc
+    if isinstance(raw_elements, (str, bytes, Mapping)):
+        raise ValueError("model hierarchy returned malformed element symbols")
+    try:
+        elements = [e.strip().upper() for e in raw_elements]
+    except (AttributeError, TypeError) as exc:
+        raise ValueError("model hierarchy returned malformed element symbols") from exc
+    if any(not isinstance(e, str) for e in elements):
+        raise ValueError("model hierarchy returned non-string element symbols")
     scored_atoms = np.array([e not in _HYDROGEN for e in elements], dtype=bool)
+    mmm_copy = mmm.deep_copy()
+    if mmm_copy is None or not callable(getattr(mmm_copy, "model", None)):
+        raise ValueError("mmm.deep_copy() must return a map-model manager")
 
-    result = calc_qscore(mmm.deep_copy(), shells=shell_values,
+    from cctbx.maptbx.qscore import calc_qscore
+
+    result = calc_qscore(mmm_copy, shells=shell_values,
                          n_probes=n_probes, rtol=rtol, nproc=1)
     if not isinstance(result, Mapping) or "qscore_per_atom" not in result:
         raise ValueError("q-score did not return qscore_per_atom")
+    raw_scores = result["qscore_per_atom"]
+    if isinstance(raw_scores, (str, bytes, Mapping)):
+        raise ValueError("q-score returned malformed per-atom values")
     try:
-        scored = np.asarray(result["qscore_per_atom"], dtype=float).reshape(-1)
+        raw_scores = np.asarray(raw_scores)
     except (TypeError, ValueError) as exc:
         raise ValueError("q-score returned malformed per-atom values") from exc
+    if raw_scores.dtype == bool or raw_scores.dtype.kind not in "iuf":
+        raise ValueError("q-score returned malformed per-atom values")
+    scored = np.asarray(raw_scores, dtype=float).reshape(-1)
+    if not np.isfinite(scored).all():
+        raise ValueError("q-score returned non-finite per-atom values")
 
     expected = int(scored_atoms.sum())
     if scored.size != expected:

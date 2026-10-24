@@ -214,7 +214,44 @@ def exercise_minimize_arguments_validate_before_cctbx_work():
     and a map target must really be a cctbx flex map."""
     from pxviewer.minimize import _StateStream, minimize_geometry, minimize_to_map
 
+    class RestrainedModel(object):
+        def get_restraints_manager(self):
+            return object()
+
+        def get_sites_cart(self):
+            return object()
+
+        def set_sites_cart(self, sites):
+            pass
+
+        def restraints_manager_available(self):
+            return True
+
+        def get_default_pdb_interpretation_scope(self):
+            return object()
+
+        def get_default_pdb_interpretation_params(self):
+            return object()
+
+        def process(self, **kwargs):
+            pass
+
+    class MapModel(RestrainedModel):
+        def get_xray_structure(self):
+            return object()
+
+        def get_hierarchy(self):
+            return object()
+
+    from scitbx.array_family import flex
+
+    bad_map = flex.double(3, 0.0)
     for call in (
+        lambda: _StateStream().add(sites_cart=object()),
+        lambda: _StateStream().add(
+            sites_cart=type("Sites", (), {
+                "as_numpy_array": lambda self: [[1.0]]})()),
+        lambda: minimize_geometry(RestrainedModel()),
         lambda: _StateStream(on_state=3),
         lambda: _StateStream(should_stop=3),
         lambda: _StateStream(stride=True),
@@ -230,6 +267,7 @@ def exercise_minimize_arguments_validate_before_cctbx_work():
         lambda: minimize_geometry(object(), stride=0),
         lambda: minimize_to_map(object(), "map"),
         lambda: minimize_to_map(object(), None),
+        lambda: minimize_to_map(MapModel(), bad_map),
         lambda: minimize_to_map(object(), object(), max_iterations=1.5),
     ):
         with raises(ValueError):

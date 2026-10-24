@@ -27,7 +27,7 @@ import numpy as np
 
 
 def _positive_int(value: Any, label: str) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{label} must be an integer, got a bool")
     try:
         value = operator.index(value)
@@ -39,7 +39,7 @@ def _positive_int(value: Any, label: str) -> int:
 
 
 def _nonnegative_int(value: Any, label: str) -> int:
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{label} must be an integer, got a bool")
     try:
         value = operator.index(value)
@@ -50,12 +50,76 @@ def _nonnegative_int(value: Any, label: str) -> int:
     return value
 
 
-def _validated_model(model: Any) -> Any:
+def _validated_model(model: Any, methods: tuple = ()) -> Any:
+    required = ("get_restraints_manager", "get_sites_cart", "set_sites_cart") \
+        + tuple(methods)
     if isinstance(model, (str, bytes, bytearray, Mapping)) or not all(
-            callable(getattr(model, name, None))
-            for name in ("get_restraints_manager", "get_sites_cart", "set_sites_cart")):
+            callable(getattr(model, name, None)) for name in required):
         raise ValueError("model must provide cctbx model methods")
     return model
+
+
+def _validated_sites_cart(sites_cart: Any, label: str = "sites_cart") -> np.ndarray:
+    if isinstance(sites_cart, (str, bytes, bytearray, Mapping)) \
+            or not callable(getattr(sites_cart, "as_numpy_array", None)):
+        raise ValueError(f"{label} must provide as_numpy_array()")
+    try:
+        coords = np.asarray(sites_cart.as_numpy_array())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite (N, 3) numeric array") from exc
+    if coords.ndim != 2 or coords.shape[1] != 3 or coords.dtype == bool \
+            or coords.dtype.kind not in "iuf" or not np.isfinite(coords).all():
+        raise ValueError(f"{label} must be a finite (N, 3) numeric array")
+    return coords
+
+
+def _validated_restraints(restraints: Any) -> Any:
+    geometry = getattr(restraints, "geometry", None)
+    if geometry is None or not callable(
+            getattr(geometry, "energies_sites", None)):
+        raise ValueError("model restraints must provide geometry.energies_sites")
+    return geometry
+
+
+def _validated_map_data(map_data: Any) -> None:
+    if not all(callable(getattr(map_data, name, None))
+               for name in ("all", "origin", "as_numpy_array")):
+        raise ValueError("map_data must provide cctbx map methods")
+    try:
+        dims = list(map_data.all())
+        origin = list(map_data.origin())
+    except TypeError as exc:
+        raise ValueError("map_data must provide a 3-D grid") from exc
+    if len(dims) != 3 or len(origin) != 3:
+        raise ValueError("map_data must provide a 3-D grid")
+    for dim in dims:
+        if isinstance(dim, (bool, np.bool_)):
+            raise ValueError("map_data grid dimensions must be positive integers")
+        try:
+            dim = operator.index(dim)
+        except TypeError as exc:
+            raise ValueError(
+                "map_data grid dimensions must be positive integers") from exc
+        if dim <= 0:
+            raise ValueError("map_data grid dimensions must be positive integers")
+    for offset in origin:
+        if isinstance(offset, (bool, np.bool_)):
+            raise ValueError("map_data grid origin must be integer offsets")
+        try:
+            offset = float(offset)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "map_data grid origin must be integer offsets") from exc
+        if not offset.is_integer() or not np.isfinite(offset):
+            raise ValueError("map_data grid origin must be integer offsets")
+    try:
+        grid = np.asarray(map_data.as_numpy_array())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("map_data must be a finite numeric 3-D grid") from exc
+    if grid.ndim != 3 or tuple(grid.shape) != tuple(int(v) for v in dims) \
+            or grid.dtype == bool or grid.dtype.kind not in "iuf" \
+            or not np.isfinite(grid.astype("float64")).all():
+        raise ValueError("map_data must be a finite numeric 3-D grid")
 
 
 def _validated_callback(callback: Any, label: str) -> Any:
@@ -104,7 +168,7 @@ class _StateStream:
     def add(self, sites_cart=None, hierarchy=None) -> None:
         if sites_cart is None:
             return
-        coords = sites_cart.as_numpy_array()
+        coords = _validated_sites_cart(sites_cart)
         if self.last is not None and np.array_equal(coords, self.last):
             return  # an evaluation that did not move the model
         self.last = coords
@@ -119,8 +183,30 @@ class _StateStream:
 
 def _deviations(grm, sites_cart) -> tuple:
     """(bond rmsd, angle rmsd) for ``sites_cart`` under the restraints."""
+    _validated_sites_cart(sites_cart)
     energies = grm.energies_sites(sites_cart=sites_cart, compute_gradients=False)
-    return energies.bond_deviations()[2], energies.angle_deviations()[2]
+    if energies is None or not all(
+            callable(getattr(energies, name, None))
+            for name in ("bond_deviations", "angle_deviations")):
+        raise ValueError("geometry restraints returned a malformed energy result")
+
+    def _rmsd(values, label):
+        try:
+            value = list(values)[2]
+        except (TypeError, IndexError) as exc:
+            raise ValueError(f"{label} deviations are malformed") from exc
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"{label} RMSD must be finite")
+        try:
+            value = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{label} RMSD must be finite") from exc
+        if not np.isfinite(value):
+            raise ValueError(f"{label} RMSD must be finite")
+        return value
+
+    return _rmsd(energies.bond_deviations(), "bond"), \
+        _rmsd(energies.angle_deviations(), "angle")
 
 
 def minimize_geometry(
@@ -140,7 +226,10 @@ def minimize_geometry(
     builds restraints. Returns the bond/angle RMSDs either side of the run, the state
     counts, and whether it was stopped.
     """
-    model = _validated_model(model)
+    model = _validated_model(
+        model,
+        ("restraints_manager_available", "get_default_pdb_interpretation_scope",
+         "get_default_pdb_interpretation_params", "process"))
     on_state = _validated_callback(on_state, "on_state")
     should_stop = _validated_callback(should_stop, "should_stop")
     max_iterations = _nonnegative_int(max_iterations, "max_iterations")
@@ -172,8 +261,9 @@ def minimize_geometry(
 
     from . import edits
     edits.build_restraints(model)  # honors any user restraint edits carried on the model
-    grm = model.get_restraints_manager().geometry
+    grm = _validated_restraints(model.get_restraints_manager())
     sites_cart = model.get_sites_cart()  # shifted in place by the minimizer
+    _validated_sites_cart(sites_cart)
     bonds_before, angles_before = _deviations(grm, sites_cart)
     stream = _StateStream(on_state, stride=stride) if on_state is not None else None
 
@@ -223,7 +313,11 @@ def minimize_to_map(
     cctbx derives it (``mmtbx.refinement.real_space.weight``); the value used comes
     back as ``weight``. Otherwise this behaves like :func:`minimize_geometry`.
     """
-    model = _validated_model(model)
+    model = _validated_model(
+        model,
+        ("restraints_manager_available", "get_default_pdb_interpretation_scope",
+         "get_default_pdb_interpretation_params", "process",
+         "get_xray_structure", "get_hierarchy"))
     on_state = _validated_callback(on_state, "on_state")
     should_stop = _validated_callback(should_stop, "should_stop")
     max_iterations = _nonnegative_int(max_iterations, "max_iterations")
@@ -234,12 +328,17 @@ def minimize_to_map(
 
     if not isinstance(map_data, flex.double):
         raise ValueError("map_data must be a cctbx flex.double map")
+    _validated_map_data(map_data)
+    if model.get_xray_structure() is None or model.get_hierarchy() is None:
+        raise ValueError("model must provide an xray structure and hierarchy")
 
     from . import edits
     edits.build_restraints(model)  # honors any user restraint edits carried on the model
     restraints = model.get_restraints_manager()
-    grm = restraints.geometry
-    bonds_before, angles_before = _deviations(grm, model.get_sites_cart())
+    grm = _validated_restraints(restraints)
+    sites_cart = model.get_sites_cart()
+    _validated_sites_cart(sites_cart)
+    bonds_before, angles_before = _deviations(grm, sites_cart)
 
     # Unlike the geometry minimizer, this one exposes no callback_after_step to stop
     # on, so the states collector unwinds it instead — and the last conformation it
@@ -256,15 +355,32 @@ def minimize_to_map(
             max_iterations=max_iterations,
             states_accumulator=stream,
         )
-        sites_cart = result.xray_structure.sites_cart()
-        weight = result.w
+        xray_structure = getattr(result, "xray_structure", None)
+        if xray_structure is None or not callable(
+                getattr(xray_structure, "sites_cart", None)):
+            raise ValueError("map minimizer returned a malformed result")
+        sites_cart = xray_structure.sites_cart()
+        _validated_sites_cart(sites_cart)
+        weight = getattr(result, "w", None)
+        if isinstance(weight, (bool, np.bool_)):
+            raise ValueError("map minimizer returned a malformed weight")
+        try:
+            weight = float(weight)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("map minimizer returned a malformed weight") from exc
+        if not np.isfinite(weight) or weight < 0:
+            raise ValueError("map minimizer returned a malformed weight")
     except _Halt:
-        sites_cart = flex.vec3_double(stream.last)
+        if stream.last is None:
+            sites_cart = model.get_sites_cart()
+            _validated_sites_cart(sites_cart)
+        else:
+            sites_cart = flex.vec3_double(stream.last)
 
     model.set_sites_cart(sites_cart)
     if on_state is not None:
         # Always land on the real answer: a stride can drop the final state.
-        on_state(sites_cart.as_numpy_array())
+        on_state(_validated_sites_cart(sites_cart))
     bonds_after, angles_after = _deviations(grm, sites_cart)
     return {
         "bonds_before": bonds_before, "bonds_after": bonds_after,

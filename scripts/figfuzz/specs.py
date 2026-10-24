@@ -2010,6 +2010,42 @@ def corpus(data_dir, seed=0):
               "malformed models, restraints, sites, proxies and selections. "
               "Bad inputs must fail before proxy reads or table output.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ak01-volume-grid-boundaries", "Volume grid boundaries",
+              "Exercise VolumeData, grid metadata, affine placement and site "
+              "sampling with malformed managers, arrays, origins, spacings and "
+              "sites. Bad inputs must fail before grid traversal or sampling.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ak02-volume-output-boundaries", "Volume output boundaries",
+              "Exercise volume map writing, map-model splitting/masking and "
+              "wire encoders with malformed managers, ids, flags, values and "
+              "collaborator results. Bad inputs must fail before map writes.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ak03-probe-boundaries", "Probe boundaries",
+              "Exercise probe rows, model/data-manager collaborators, contact "
+              "splitting and dot encoding with malformed payloads and values. "
+              "Bad inputs must fail before probe work or binary output.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ak04-minimize-boundaries", "Minimize boundaries",
+              "Exercise minimize model/map/callback/state boundaries with "
+              "malformed models, managers, sites, iterations and streamed "
+              "states. Bad inputs must fail before restraint or LBFGS work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ak05-hydrogen-boundaries", "Hydrogen boundaries",
+              "Exercise add_hydrogens with malformed models, flags, serialized "
+              "PDB text and data managers. Bad inputs must fail before temp "
+              "files, reduce2 or model reload.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ak06-qscore-boundaries", "Q-score boundaries",
+              "Exercise per_atom_qscore manager/control/result boundaries "
+              "with malformed managers, models, probes, shells and scores. "
+              "Bad inputs must fail before cctbx scoring or output arrays.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

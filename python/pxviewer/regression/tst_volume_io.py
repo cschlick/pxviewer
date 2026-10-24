@@ -15,7 +15,8 @@ if not have("numpy", "iotbx.data_manager", "iotbx.map_model_manager"):
 
 import numpy as np                                   # noqa: E402
 
-from pxviewer.volume_io import (VolumeData, encode_localres,               # noqa: E402
+from pxviewer.volume_io import (VolumeData, encode_hotspot_concern,        # noqa: E402
+                                encode_localres,
                                 encode_map_box,
                                 map_model_manager_from_files,
                                 masked_map_copy, sample_at_sites,
@@ -210,6 +211,22 @@ def exercise_constructors_and_transforms_validate_before_cctbx():
     """Lower-level factories are API boundaries too: malformed grids, paths,
     factors and labels fail before cctbx builds state or writes a file."""
     mm = synthetic_mmm().map_manager()
+
+    class BadGridManager(object):
+        def map_data(self):
+            return object()
+
+        def crystal_symmetry(self):
+            return object()
+
+        def unit_cell(self):
+            return object()
+
+        def pixel_sizes(self):
+            return (1.0, 1.0, 1.0)
+
+    with raises(ValueError):
+        VolumeData(BadGridManager())
     with raises(ValueError):
         VolumeData(None)
     for call in (
@@ -233,12 +250,13 @@ def exercise_constructors_and_transforms_validate_before_cctbx():
                   np.array([[[float("nan")]]])):
         with raises(ValueError):
             VolumeData.from_numpy(array)
-    for spacing in (None, True, "", [1], [1, 1, 1, 1], [1, "2", 1],
-                    [1, float("nan"), 1], [1, 0, 1], -1):
+    for spacing in (None, True, np.bool_(True), "", [1], [1, 1, 1, 1],
+                    [1, "2", 1], [1, float("nan"), 1], [1, 0, 1], -1):
         with raises(ValueError):
             VolumeData.from_numpy(good, spacing=spacing)
     for origin in (None, 3, "", [0, 0], [0, 0, 0, 0], [0, "0", 0],
-                   [0, True, 0], [0, float("nan"), 0], [0, 0.5, 0]):
+                   [0, True, 0], [0, np.bool_(True), 0],
+                   [0, float("nan"), 0], [0, 0.5, 0]):
         with raises(ValueError):
             VolumeData.from_numpy(good, origin=origin)
 
@@ -257,6 +275,30 @@ def exercise_constructors_and_transforms_validate_before_cctbx():
         vol.write_map(map_path)
         with raises(ValueError):
             VolumeData.from_map_file(map_path, data_manager=3)
+
+        link_path = os.path.join(work, "linked.mrc")
+        os.symlink(map_path, link_path)
+        with raises(ValueError):
+            vol.write_map(link_path)
+        with open(map_path, "rb") as fh:
+            assert fh.read(4)
+
+        class PartialWriter(object):
+            def write_map(self, path):
+                with open(path, "wb") as fh:
+                    fh.write(b"partial")
+                raise RuntimeError("writer failed")
+
+        vol.map_manager = PartialWriter()
+        partial_path = os.path.join(work, "partial.mrc")
+        with raises(RuntimeError):
+            vol.write_map(partial_path)
+        assert not os.path.exists(partial_path)
+        assert not [name for name in os.listdir(work) if "partial" in name]
+        with raises(ValueError):
+            vol.write_map(os.path.join(work, "shifted.mrc"), working_frame=True)
+        vol.map_manager = mm
+
         os.remove(map_path)
         missing_parent = os.path.join(work, "missing", "map.mrc")
         directory = os.path.join(work, "dir")
@@ -283,7 +325,35 @@ def exercise_group_and_sampling_boundaries_are_transactional():
     mmm = synthetic_mmm()
     mm = mmm.map_manager()
     model = mmm.model()
+
+    class StringMapIds(object):
+        def model(self):
+            return model
+
+        def map_id_list(self):
+            return "map_manager"
+
+        def get_map_manager_by_id(self, map_id):
+            return mm
+
+        def deep_copy(self):
+            return self
+
+    class DeferredMap(object):
+        def map_data(self):
+            raise AssertionError("map data reached before sites validation")
+
+        def crystal_symmetry(self):
+            return object()
+
+        def unit_cell(self):
+            return object()
+
+        def pixel_sizes(self):
+            return (1.0, 1.0, 1.0)
+
     for call in (
+        lambda: split_map_model_manager(StringMapIds()),
         lambda: split_map_model_manager(None),
         lambda: split_map_model_manager(3),
         lambda: split_map_model_manager(mmm, name=""),
@@ -320,6 +390,8 @@ def exercise_group_and_sampling_boundaries_are_transactional():
             call()
 
     sites = np.array([[0.0, 0.0, 0.0]])
+    with raises(ValueError):
+        sample_at_sites(DeferredMap(), "bad")
     for manager in (None, 3, True, "map"):
         with raises(ValueError):
             sample_at_sites(manager, sites)
@@ -353,6 +425,8 @@ def exercise_wire_encoders_validate_their_headers():
         lambda: encode_map_box(mm, level="1.5"),
         lambda: encode_map_box(mm, level=float("nan")),
         lambda: encode_map_box(mm, level=-1),
+        lambda: encode_map_box(mm, level=1e100),
+        lambda: encode_hotspot_concern(mm, concern_knee=1e100),
         lambda: encode_map_box(mm, is_difference="yes"),
         lambda: encode_map_box(mm, is_difference=1),
     ):
@@ -375,6 +449,8 @@ def exercise_wire_encoders_validate_their_headers():
                                 palette="ff0000"),
         lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),
                                 palette=[True]),
+        lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),
+                                palette=[np.bool_(True)]),
         lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),
                                 palette=[1.5]),
         lambda: encode_localres(mm, mm, iso_level=1.0, domain=(1, 2),

@@ -45,6 +45,12 @@ def exercise_dot_color_mapping():
 def exercise_encode_dots_roundtrip():
     dots = [((1.0, 2.0, 3.0), (1.5, 2.0, 3.0), (255, 0, 0)),
             ((4.0, 5.0, 6.0), (4.0, 5.0, 6.0), (0, 128, 0))]
+    for dot in (
+        (((1e100, 0, 0), (0, 0, 0), (0, 0, 0)),),
+    ):
+        with raises(ValueError):
+            encode_dots(dot)
+
     blob = encode_dots(dots)
     assert struct.unpack("<I", blob[:4])[0] == 2
     assert len(blob) == 4 + 2 * 28          # 6 floats + 1 uint32 per dot

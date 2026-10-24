@@ -67,7 +67,24 @@ def exercise_qscore_arguments_validate_before_cctbx_work():
         def deep_copy(self):
             raise AssertionError("deep_copy reached before validation")
 
+    class BadCopy(MMM):
+        def model(self):
+            class Model(object):
+                def get_hierarchy(self):
+                    class Hierarchy(object):
+                        def atoms(self):
+                            class Atoms(object):
+                                def extract_element(self):
+                                    return ["C"]
+                            return Atoms()
+                    return Hierarchy()
+            return Model()
+
+        def deep_copy(self):
+            return object()
+
     for call in (
+        lambda: per_atom_qscore(BadCopy()),
         lambda: per_atom_qscore(None),
         lambda: per_atom_qscore(object()),
         lambda: per_atom_qscore(MMM(), n_probes=True),
@@ -80,6 +97,9 @@ def exercise_qscore_arguments_validate_before_cctbx_work():
         lambda: per_atom_qscore(MMM(), shells="0.1"),
         lambda: per_atom_qscore(MMM(), shells=[]),
         lambda: per_atom_qscore(MMM(), shells=[0.2, 0.1]),
+        lambda: per_atom_qscore(MMM(), shells=[True]),
+        lambda: per_atom_qscore(MMM(), shells=[np.bool_(True)]),
+        lambda: per_atom_qscore(MMM(), shells=["0.1"]),
         lambda: per_atom_qscore(MMM(), shells=[0.1, float("nan")]),
     ):
         with raises(ValueError):

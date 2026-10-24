@@ -161,10 +161,14 @@ def run_probe_dots(model: Any, *, data_manager: Any = None) -> List[dict]:
 
     task = probe2.Program(dm, params, master_phil=master, logger=null_out())
     task.validate()
-    _results, out_string = task.run()
+    result = task.run()
+    if not isinstance(result, (tuple, list)) or len(result) != 2 \
+            or not isinstance(result[1], str):
+        raise ValueError("probe2 returned a malformed result")
     try:
-        rows = json.loads(out_string).get("flat_results")
-    except (AttributeError, json.JSONDecodeError) as exc:
+        payload = json.loads(result[1])
+        rows = payload.get("flat_results") if isinstance(payload, Mapping) else None
+    except (AttributeError, TypeError, json.JSONDecodeError) as exc:
         raise ValueError("probe2 returned malformed JSON") from exc
     return _probe_rows(rows)
 
@@ -260,6 +264,8 @@ def encode_dots(dots) -> bytes:
                 raise ValueError(f"{label} must be numeric, got {value!r}") from exc
             if not math.isfinite(coordinate):
                 raise ValueError(f"{label} must be finite, got {value!r}")
+            if abs(coordinate) > float(np.finfo(np.float32).max):
+                raise ValueError(f"{label} does not fit a float32 payload")
             numbers.append(coordinate)
         return numbers
 
