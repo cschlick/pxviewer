@@ -990,6 +990,22 @@ class AppCore:
         self._warn(f"{label} failed: {_first_line(exc)}")
 
 
+    def _guarded_gui_call(self, name: str, label: str, fn):
+        """Wrap a fire-and-forget main-thread callback so its failure is reported.
+
+        These callbacks have no waiter to release and no worker still running —
+        their worker already returned. Without the guard an exception is a
+        printed traceback and a job that reports success; with it the failure
+        lands in ``job_state`` and the status line like any other job's.
+        """
+        def guarded() -> None:
+            try:
+                fn()
+            except Exception as exc:
+                self._report_callback_error(name, label, exc)
+        return guarded
+
+
     # Both of these emit *while holding the lock*, deliberately. Emitting after releasing it
     # lets two workers finishing at once interleave — the last one to update the list can be
     # the first to emit, so a stale "still running" arrives after the "all done" and the
@@ -1061,8 +1077,9 @@ class AppCore:
         # sites when the geometry was last built — stale the moment atoms move too.
         mid = entry.get("id")
         if mid is not None:
-            self.bridge.run_on_main.emit(
-                lambda mid=mid: self._controls._coordinates_moved(mid))
+            self.bridge.run_on_main.emit(self._guarded_gui_call(
+                "pxviewer-controls", "Updating controls after the move",
+                lambda mid=mid: self._controls._coordinates_moved(mid)))
 
 
     def _dim_stale_diff(self, gid) -> None:
@@ -4444,8 +4461,9 @@ class AppCore:
             return  # the model was removed mid-drag; there is nothing to re-phase
         if reflections is None:
             return  # nothing phased against this model; there are no maps to bring up to date
-        self.bridge.run_on_main.emit(
-            lambda rid=reflections["id"]: self._schedule_map_update(rid))
+        self.bridge.run_on_main.emit(self._guarded_gui_call(
+            "pxviewer-maps", "Scheduling a map update",
+            lambda rid=reflections["id"]: self._schedule_map_update(rid)))
 
 
     def _schedule_map_update(self, rid: str) -> None:
@@ -4712,7 +4730,9 @@ class AppCore:
             reflections = self.reflections_for_model(entry["id"])
             if reflections is not None:
                 gid = entry.get("group")
-                self.bridge.run_on_main.emit(lambda: self._suppress_static_diff(gid))
+                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                    "pxviewer-minimize", "Dimming the stale map",
+                    lambda gid=gid: self._suppress_static_diff(gid)))
             try:
                 self._status(
                     f"refining {name}{' into the map' if map_data else ''}… "
@@ -4763,8 +4783,10 @@ class AppCore:
                         # silently cleared on the next touch.
                         if reflections is not None:
                             updated_at_hold = True
-                            self.bridge.run_on_main.emit(
-                                lambda rid=reflections["id"]: self._update_maps_if_live(rid))
+                            self.bridge.run_on_main.emit(self._guarded_gui_call(
+                                "pxviewer-minimize", "Re-phasing the maps",
+                                lambda rid=reflections["id"]:
+                                self._update_maps_if_live(rid)))
                         self._status(
                             f"{name} refined (bond rmsd {stats['bonds_after']:.3f}) — holding; "
                             "press Stop or enable Refine drag to finish")
@@ -4773,7 +4795,9 @@ class AppCore:
                         break
             except Exception as exc:  # pragma: no cover - restraints/runtime errors
                 self._status(f"minimization failed: {exc}")
-                self.bridge.run_on_main.emit(self._restore_static_diff)
+                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                    "pxviewer-minimize", "Restoring the difference map",
+                    self._restore_static_diff))
                 return
             finally:
                 self._minimize_idle.set()  # the model is the drag's to take now
@@ -4791,10 +4815,13 @@ class AppCore:
             # were. Once per run, never per step — each update is two transforms — and
             # not again if the at-hold update above already re-phased this resting model.
             if reflections is not None and not updated_at_hold:
-                self.bridge.run_on_main.emit(
-                    lambda rid=reflections["id"]: self._update_maps_if_live(rid))
+                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                    "pxviewer-minimize", "Re-phasing the maps",
+                    lambda rid=reflections["id"]: self._update_maps_if_live(rid)))
             elif reflections is None:
-                self.bridge.run_on_main.emit(self._restore_static_diff)
+                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                    "pxviewer-minimize", "Restoring the difference map",
+                    self._restore_static_diff))
 
         self.bridge.minimizing_changed.emit(True)
         self.run_background(work, name="pxviewer-minimize", label="Minimizing")
@@ -6655,10 +6682,9 @@ class AppCore:
             h2 = VolumeData.from_map_file(half2_path)
             res = local_resolution_from_half_maps(h1, h2, full["data"])
 
-            def apply_on_main():
-                self._pin_resolution_map(full_vid, res, color=color)
-
-            self.bridge.run_on_main.emit(apply_on_main)
+            self.bridge.run_on_main.emit(self._guarded_gui_call(
+                "pxviewer-localres", "Pinning the resolution map",
+                lambda: self._pin_resolution_map(full_vid, res, color=color)))
 
         self.run_background(work, name="pxviewer-localres", label="Local resolution")
 
@@ -6787,7 +6813,9 @@ class AppCore:
                 progress=self._fetch_progress(), reuse_existing=reuse_existing)
             if "model" in paths:
                 model_path = str(paths["model"])
-                self.bridge.run_on_main.emit(lambda: self.load_file(model_path))
+                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                    "pxviewer-localres-fetch", "Loading the fetched model",
+                    lambda model_path=model_path: self.load_file(model_path)))
 
             # Use the deposited resolution as d_min when we can get it. cctbx otherwise
             # derives d_min from its own estimate, which floors the result: on EMD-53478
@@ -6839,6 +6867,11 @@ class AppCore:
                                 full_map, paths["map"].name,
                                 **({"iso": iso_sigma} if iso_sigma is not None else {}))
                             self._pin_resolution_map(full_vid, res, color=color)
+                except Exception as exc:
+                    # The worker is waiting on `added` and PySide swallows slot
+                    # exceptions — without this the map is silently missing.
+                    self._report_callback_error(
+                        "pxviewer-localres-fetch", "Adding the maps", exc)
                 finally:
                     added.set()
 
@@ -7361,30 +7394,34 @@ class AppCore:
                        if (full_map is not None and emdb) else None)
 
             def add_on_main():
-                names = []
-                with self._batch_load(), self._object_transaction():
-                    if full_map is not None:
-                        iso_sigma = self._sigma_iso(full_map, contour)
-                        vid = self._add_volume(
-                            full_map, paths["map"].name,
-                            **({"iso": iso_sigma} if iso_sigma is not None else {}))
-                        # The archive file IS on disk now — restore reads it as a
-                        # plain file rather than re-downloading. The ids stay as
-                        # metadata for anything that wants the remote provenance.
-                        self._volume_entry(vid)["source"] = {
-                            "kind": "file",
-                            "path": str(Path(paths["map"]).resolve()),
-                            "fetched": {"pdb_id": pdb_id,
-                                        "emdb_number": emdb_number}}
-                        names.append(paths["map"].name)
-                    if "model" in paths:
-                        self._load_model_file(str(paths["model"]))
-                        names.append(paths["model"].name)
-                    if "reflections" in paths:
-                        self._load_reflection_file(str(paths["reflections"]))
-                        names.append(paths["reflections"].name)
-                self._status(f"fetched {', '.join(names)} into {target}")
-                self._emit_loaded_changed()
+                try:
+                    names = []
+                    with self._batch_load(), self._object_transaction():
+                        if full_map is not None:
+                            iso_sigma = self._sigma_iso(full_map, contour)
+                            vid = self._add_volume(
+                                full_map, paths["map"].name,
+                                **({"iso": iso_sigma} if iso_sigma is not None else {}))
+                            # The archive file IS on disk now — restore reads it as a
+                            # plain file rather than re-downloading. The ids stay as
+                            # metadata for anything that wants the remote provenance.
+                            self._volume_entry(vid)["source"] = {
+                                "kind": "file",
+                                "path": str(Path(paths["map"]).resolve()),
+                                "fetched": {"pdb_id": pdb_id,
+                                            "emdb_number": emdb_number}}
+                            names.append(paths["map"].name)
+                        if "model" in paths:
+                            self._load_model_file(str(paths["model"]))
+                            names.append(paths["model"].name)
+                        if "reflections" in paths:
+                            self._load_reflection_file(str(paths["reflections"]))
+                            names.append(paths["reflections"].name)
+                    self._status(f"fetched {', '.join(names)} into {target}")
+                    self._emit_loaded_changed()
+                except Exception as exc:
+                    self._report_callback_error(
+                        "pxviewer-fetch", "Adding the fetched files", exc)
 
             self.bridge.run_on_main.emit(add_on_main)
 
@@ -8756,6 +8793,9 @@ class AppCore:
                                 # randomly colored map competes with a colored model.
                                 self.set_volume_color(new_vid, map_color)
                     self._status(f"{label}: deposited model and map, loaded as a pair")
+                except Exception as exc:
+                    self._report_callback_error(
+                        "pxviewer-fetch-pair", "Adding the map and model", exc)
                 finally:
                     added.set()
 

@@ -2345,6 +2345,39 @@ def corpus(data_dir, seed=0):
               "Exercise malformed concern fields, severity payloads and "
               "anchors. Bad payloads must fail before any field teardown.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("at01-deferred-callback-reporting", "Deferred callback reporting",
+              "Exercise fire-and-forget GUI callbacks that fail after their "
+              "worker returned. The failure must reach job_state, not vanish "
+              "into a swallowed signal slot.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("at02-fetch-add-reporting", "Fetch add reporting",
+              "Exercise fetched-object adds that fail on the main thread. The "
+              "fetch job must record the failure and still release its waiter.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("at03-static-diff-lifecycle", "Static diff lifecycle",
+              "Exercise the stale-map dim/restore callbacks during minimization "
+              "failures. A dimmed map must be restored even when a callback "
+              "raises.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("at04-localres-pin-reporting", "Localres pin reporting",
+              "Exercise a resolution-map pin that fails on publication. The "
+              "localres job must not report success over a missing map.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("at05-map-update-scheduling", "Map update scheduling",
+              "Exercise drag-deferred re-phase scheduling against unloaded or "
+              "replaced reflection entries. Stale rids must be dropped.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("at06-callback-ordering", "Callback ordering",
+              "Exercise callbacks queued across unload/stop boundaries. A "
+              "callback that lands on a stopped or rebuilt app must not touch "
+              "dead sessions.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

@@ -2512,6 +2512,82 @@ def exercise_hotspot_field_swaps_are_transactional():
         app.stop()
 
 
+def exercise_deferred_gui_callbacks_report_failures():
+    """Fire-and-forget main-thread callbacks have no worker still waiting on
+    them: a failure must land in job_state, not vanish into a signal slot
+    PySide swallowed."""
+    import numpy as np
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+    from pxviewer.volume_io import VolumeData
+    import pxviewer.volume_io as volume_io
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        mid = app._models[0]["id"]
+        entry = app._model_entry(mid)
+        errors_before = len(app.job_state()["errors"])
+
+        def boom():
+            raise RuntimeError("callback exploded")
+
+        app._guarded_gui_call("pxviewer-test", "Testing", boom)()
+        errors = app.job_state()["errors"]
+        assert len(errors) == errors_before + 1
+        assert errors[-1]["name"] == "pxviewer-test"
+        assert "callback exploded" in errors[-1]["error"]
+
+        # A real deferred site: the controls notification after atoms moved.
+        moved = app._controls._coordinates_moved
+
+        def fail_moved(m):
+            raise RuntimeError("controls failed")
+
+        try:
+            app._controls._coordinates_moved = fail_moved
+            app._invalidate_model_state(entry)
+        finally:
+            app._controls._coordinates_moved = moved
+        errors = app.job_state()["errors"]
+        assert len(errors) == errors_before + 2
+        assert errors[-1]["name"] == "pxviewer-controls"
+
+        # The localres publication path: a pin that fails on the main thread
+        # records on the job rather than reporting success over a missing map.
+        vid = app._add_volume(
+            VolumeData.from_numpy(np.ones((8, 8, 8)), name="full"), "full")
+        live = app._webapp.volume_dir / "vols" / f"{vid}.map"
+        run_background = app.run_background
+        pin = app._pin_resolution_map
+        real_localres = volume_io.local_resolution_from_half_maps
+
+        def fail_pin(*args, **kwargs):
+            raise RuntimeError("pin failed")
+
+        errors_before = len(app.job_state()["errors"])
+        try:
+            app.run_background = lambda work, name, label: work()
+            volume_io.local_resolution_from_half_maps = (
+                lambda h1, h2, full, d_min=None:
+                VolumeData.from_numpy(np.ones((4, 4, 4)), name="res"))
+            app._pin_resolution_map = fail_pin
+            app.compute_resolution_map(vid, str(live), str(live))
+        finally:
+            app.run_background = run_background
+            volume_io.local_resolution_from_half_maps = real_localres
+            app._pin_resolution_map = pin
+        errors = app.job_state()["errors"]
+        assert len(errors) == errors_before + 1
+        assert errors[-1]["name"] == "pxviewer-localres"
+        assert "pin failed" in errors[-1]["error"]
+        assert app._volume_entry(vid).get("resolution_map") is None
+    finally:
+        app.stop()
+
+
 def exercise_model_state_updates_validate_before_mutating():
     """Empty numeric color ranges and malformed hidden-atom state fail before
     an entry's representation metadata is replaced."""
