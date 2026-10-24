@@ -23,12 +23,16 @@ from __future__ import absolute_import, division, print_function
 
 import argparse
 import json
+import math
+import operator
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,6 +45,191 @@ from mcpio import McpClient  # noqa: E402
 
 REPO = HERE.parent.parent
 DATA = REPO / "python" / "pxviewer" / "data"
+
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_STAGE_KINDS = {"blob", "big", "diff", "multiconf"}
+_STAGE_KEYS = {"path", "kind", "shape", "seed", "from", "copies", "alt_residues"}
+_PERMISSION_MODES = {"auto", "accept-edits", "smart", "dangerous"}
+_MAX_STAGE_AXIS = 512
+_MAX_STAGE_VOXELS = 32_000_000
+
+
+def _text(value, label):
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{label} must be non-empty text, got {value!r}")
+    return value
+
+
+def _integer(value, label, *, minimum=None):
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer, got {value!r}")
+    try:
+        number = operator.index(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from exc
+    if minimum is not None and number < minimum:
+        raise ValueError(f"{label} must be at least {minimum}, got {value!r}")
+    return int(number)
+
+
+def _positive_finite(value, label):
+    if isinstance(value, (bool, str, bytes, bytearray, complex)):
+        raise ValueError(f"{label} must be a positive number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a positive number, got {value!r}") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise ValueError(f"{label} must be a positive number, got {value!r}")
+    return number
+
+
+def _port(value, label="port", *, maximum=65535):
+    port = _integer(value, label, minimum=1)
+    if port > maximum:
+        raise ValueError(f"{label} must be at most {maximum}, got {value!r}")
+    return port
+
+
+def _path(value, label):
+    if not isinstance(value, (str, os.PathLike)) or (
+            isinstance(value, str) and (not value.strip() or "\0" in value)):
+        raise ValueError(f"{label} must be a path, got {value!r}")
+    try:
+        return Path(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a path, got {value!r}") from exc
+
+
+def _existing_file(value, label):
+    path = _path(value, label)
+    if not path.is_file():
+        raise ValueError(f"{label} is not a file: {value!r}")
+    return path
+
+
+def _output_dir(value, label="output directory"):
+    path = _path(value, label)
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"{label} is not a directory: {value!r}")
+    return path
+
+
+def _safe_file_name(value, label="output file"):
+    name = _text(value, label)
+    if name in (".", "..") or "/" in name or "\\" in name:
+        raise ValueError(f"{label} must stay inside the run directory: {value!r}")
+    return name
+
+
+def _spec_id(value):
+    text = _text(value, "spec id")
+    if text in (".", "..") or not _ID_RE.fullmatch(text):
+        raise ValueError(f"spec id must be a safe run-directory name: {value!r}")
+    return text
+
+
+def _stage_item(value, index):
+    item = value if isinstance(value, Mapping) else None
+    if item is None:
+        raise ValueError(f"stage item {index} must be a mapping")
+    unknown = set(item) - _STAGE_KEYS
+    if unknown:
+        raise ValueError(f"stage item {index} has unknown keys: {sorted(unknown)!r}")
+    kind = _text(item.get("kind"), f"stage item {index} kind")
+    if kind not in _STAGE_KINDS:
+        raise ValueError(f"stage item {index} has unknown kind: {kind!r}")
+    normalized = {
+        "kind": kind,
+        "path": _safe_file_name(item.get("path"), f"stage item {index} path"),
+    }
+    if "seed" in item:
+        normalized["seed"] = _integer(item["seed"], f"stage item {index} seed",
+                                      minimum=0)
+    if kind == "multiconf":
+        normalized["from"] = _existing_file(item.get("from"),
+                                            f"stage item {index} source")
+        if "copies" in item:
+            normalized["copies"] = _integer(
+                item["copies"], f"stage item {index} copies", minimum=1)
+        if "alt_residues" in item:
+            normalized["alt_residues"] = _integer(
+                item["alt_residues"], f"stage item {index} alt_residues",
+                minimum=1)
+        return normalized
+    shape = item.get("shape")
+    if isinstance(shape, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"stage item {index} shape must be three dimensions")
+    try:
+        shape = tuple(shape)
+    except TypeError as exc:
+        raise ValueError(
+            f"stage item {index} shape must be three dimensions") from exc
+    if len(shape) != 3:
+        raise ValueError(f"stage item {index} shape must be three dimensions")
+    shape = tuple(_integer(v, f"stage item {index} shape", minimum=1)
+                  for v in shape)
+    if max(shape) > _MAX_STAGE_AXIS or math.prod(shape) > _MAX_STAGE_VOXELS:
+        raise ValueError(f"stage item {index} shape is too large: {shape!r}")
+    normalized["shape"] = shape
+    return normalized
+
+
+def _validated_spec(value):
+    spec = value if isinstance(value, Mapping) else None
+    if spec is None:
+        raise ValueError(f"spec must be a mapping, got {value!r}")
+    normalized = dict(spec)
+    normalized["id"] = _spec_id(spec.get("id"))
+    normalized["title"] = _text(spec.get("title"), "spec title")
+    normalized["task"] = _text(spec.get("task"), "spec task")
+    stage = spec.get("stage")
+    if isinstance(stage, (str, bytes, bytearray, Mapping)) or stage is None:
+        raise ValueError("spec stage must be a sequence of stage mappings")
+    try:
+        stage = list(stage)
+    except TypeError as exc:
+        raise ValueError(
+            "spec stage must be a sequence of stage mappings") from exc
+    normalized["stage"] = [_stage_item(item, i) for i, item in enumerate(stage)]
+    try:
+        critic._expect(normalized)
+    except ValueError as exc:
+        raise ValueError(f"invalid spec expectations: {exc}") from exc
+    if not isinstance(spec.get("fetch"), bool):
+        raise ValueError("spec fetch must be a boolean")
+    if spec.get("anchor") is not None:
+        normalized["anchor"] = _existing_file(spec.get("anchor"), "spec anchor")
+    return normalized
+
+
+def _agent_argv(value):
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or value is None:
+        raise ValueError("agent argv must be a sequence of command arguments")
+    try:
+        argv = list(value)
+    except TypeError as exc:
+        raise ValueError(
+            "agent argv must be a sequence of command arguments") from exc
+    if not argv:
+        raise ValueError("agent argv must not be empty")
+    for i, arg in enumerate(argv):
+        if not isinstance(arg, (str, os.PathLike)) or (
+                isinstance(arg, str) and (not arg or "\0" in arg)):
+            raise ValueError(f"agent argv[{i}] must be a command argument")
+    return argv
+
+
+def _run_options(args):
+    for name in ("app_timeout", "maker_timeout", "judge_timeout"):
+        _positive_finite(getattr(args, name, None), name.replace("_", " "))
+    mode = _text(getattr(args, "permission_mode", None), "permission mode")
+    if mode not in _PERMISSION_MODES:
+        raise ValueError(f"unknown permission mode: {mode!r}")
+    if not isinstance(getattr(args, "no_judge", None), bool):
+        raise ValueError("no_judge must be a boolean")
+    return args
+
 
 MAKER_PROMPT = """You are producing ONE figure inside pxviewer — a molecular \
 viewer you drive through its MCP server. The server (named "pxviewer") is \
@@ -81,6 +270,8 @@ def _agent_bin(requested):
 def _wait_port(port, timeout=120.0):
     """TCP-connectable as the readiness signal — the MCP endpoint only binds
     once Qt and the server are both up."""
+    port = _port(port)
+    timeout = _positive_finite(timeout, "port wait timeout")
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
@@ -91,25 +282,33 @@ def _wait_port(port, timeout=120.0):
     return False
 
 
-def _stage_files(rundir, stage, anchor=None):
-    """Materialize a spec's synthetic maps. Shapes are deliberately padded off
-    perfect powers of two so a decimated grid is visibly decimated.
-
-    ``anchor`` is a model path the map should land on: the blob's box center is
-    shifted to the model's centroid, so "density near the site" tasks actually
-    have the density at the site rather than ~70 Å away in the map's own frame.
-    """
+def _prepare_stage(stage, anchor=None):
+    """Validate stage inputs and build all outputs before any file is written."""
     import numpy as np
 
     from pxviewer.volume_io import VolumeData
 
+    if isinstance(stage, (str, bytes, bytearray, Mapping)) or stage is None:
+        raise ValueError("stage must be a sequence of stage mappings")
+    try:
+        stage = list(stage)
+    except TypeError as exc:
+        raise ValueError("stage must be a sequence of stage mappings") from exc
+    items = [_stage_item(item, i) for i, item in enumerate(stage)]
+    anchor_path = (None if anchor is None
+                   else _existing_file(anchor, "stage anchor"))
+
     centroid = None
-    if anchor:
+    if anchor_path is not None:
         from iotbx.pdb import input as pdb_input
-        xyz = np.asarray(pdb_input(str(anchor)).atoms().extract_xyz())
+        xyz = np.asarray(pdb_input(str(anchor_path)).atoms().extract_xyz())
+        if xyz.ndim != 2 or xyz.shape[1] != 3 or not xyz.size \
+                or not np.isfinite(xyz).all():
+            raise ValueError("stage anchor did not yield finite atom coordinates")
         centroid = xyz.mean(axis=0)
 
-    for item in stage:
+    prepared = []
+    for item in items:
         if item["kind"] == "multiconf":
             # True alternate conformers (altlocs) — what pxviewer's
             # conformer machinery acts on (model_conformers/set_model_conformer
@@ -117,21 +316,45 @@ def _stage_files(rundir, stage, anchor=None):
             # A stretch of residues gets a second side-chain pose at occupancy
             # 0.5, so "show only conformer A" has atoms to hide.
             lines = []
-            src = Path(item["from"]).read_text().splitlines()
+            try:
+                src = item["from"].read_text().splitlines()
+            except (OSError, UnicodeError) as exc:
+                raise ValueError(
+                    f"stage source is not readable text: {item['from']!r}") from exc
             atoms = [l for l in src if l.startswith(("ATOM", "HETATM"))]
+            if not atoms:
+                raise ValueError(f"stage source has no atom records: {item['from']!r}")
             rng = np.random.default_rng(11)
             n_alt = item.get("alt_residues", 8)
-            # Pick a contiguous interior run of protein residues.
-            resseqs = sorted({int(l[22:26]) for l in atoms
-                              if l[17:20].strip() not in ("HOH", "WAT")})
+            try:
+                resseqs = sorted({int(l[22:26]) for l in atoms
+                                  if l[17:20].strip() not in ("HOH", "WAT")})
+            except ValueError as exc:
+                raise ValueError(
+                    f"stage source has a malformed residue id: {item['from']!r}") from exc
+            if not resseqs:
+                raise ValueError(f"stage source has no protein residues: {item['from']!r}")
+            if n_alt > len(resseqs):
+                raise ValueError("stage alt_residues exceeds the source residue count")
             run = resseqs[len(resseqs) // 3: len(resseqs) // 3 + n_alt]
             for l in atoms:
-                resseq = int(l[22:26])
+                try:
+                    resseq = int(l[22:26])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"stage source has a malformed residue id: {l!r}") from exc
                 atom = l[12:16].strip()
                 is_protein = l[17:20].strip() not in ("HOH", "WAT")
                 if resseq in run and is_protein and atom not in ("N", "CA", "C", "O"):
-                    xyz = np.array([float(l[30:38]), float(l[38:46]),
-                                    float(l[46:54])])
+                    try:
+                        xyz = np.array([float(l[30:38]), float(l[38:46]),
+                                        float(l[46:54])])
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"stage source has malformed coordinates: {l!r}") from exc
+                    if not np.isfinite(xyz).all():
+                        raise ValueError(
+                            f"stage source has non-finite coordinates: {l!r}")
                     jit = rng.normal(0, 0.6, 3)
                     lines.append(f"{l[:16]}A{l[17:22]}{l[22:30]}"
                                  f"{xyz[0]:8.3f}{xyz[1]:8.3f}{xyz[2]:8.3f}"
@@ -142,7 +365,7 @@ def _stage_files(rundir, stage, anchor=None):
                                  f"  0.50{l[60:]}")
                 else:
                     lines.append(l)
-            (rundir / item["path"]).write_text("\n".join(lines) + "\n")
+            prepared.append(("text", item["path"], "\n".join(lines) + "\n"))
             continue
         shape = item["shape"]
         rng = np.random.default_rng(item.get("seed", 7))
@@ -163,10 +386,38 @@ def _stage_files(rundir, stage, anchor=None):
             origin = tuple(int(round(c - s / 2.0))
                            for c, s in zip(centroid, shape))
         vol = VolumeData.from_numpy(arr, name=item["path"], origin=origin)
-        vol.write_map(rundir / item["path"])
+        prepared.append(("map", item["path"], vol))
+    return prepared
+
+
+def _write_stage_files(rundir, prepared):
+    rundir = _path(rundir, "stage directory")
+    if not rundir.is_dir():
+        raise ValueError(f"stage directory is not a directory: {rundir!r}")
+    for kind, name, payload in prepared:
+        path = rundir / name
+        if kind == "text":
+            path.write_text(payload)
+        else:
+            payload.write_map(path)
+
+
+def _stage_files(rundir, stage, anchor=None):
+    """Materialize a spec's synthetic maps. Shapes are deliberately padded off
+    perfect powers of two so a decimated grid is visibly decimated.
+
+    ``anchor`` is a model path the map should land on: the blob's box center is
+    shifted to the model's centroid, so "density near the site" tasks actually
+    have the density at the site rather than ~70 Å away in the map's own frame.
+    """
+    _write_stage_files(rundir, _prepare_stage(stage, anchor=anchor))
 
 
 def _write_mcp_config(rundir, url):
+    rundir = _path(rundir, "run directory")
+    if not rundir.is_dir():
+        raise ValueError(f"run directory is not a directory: {rundir!r}")
+    url = _text(url, "MCP endpoint")
     cfg_dir = rundir / ".devin"
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / "mcp_config.local.json").write_text(json.dumps(
@@ -175,6 +426,18 @@ def _write_mcp_config(rundir, url):
 
 def _run_agent(agent_argv, prompt, cwd, timeout, log_path, permission_mode):
     """One agent run: print mode, disposable workspace, transcript to log."""
+    agent_argv = _agent_argv(agent_argv)
+    prompt = _text(prompt, "agent prompt")
+    cwd = _path(cwd, "agent working directory")
+    if not cwd.is_dir():
+        raise ValueError(f"agent working directory is not a directory: {cwd!r}")
+    timeout = _positive_finite(timeout, "agent timeout")
+    log_path = _path(log_path, "agent log path")
+    if log_path.is_dir() or not log_path.parent.is_dir():
+        raise ValueError(f"agent log path is not writable: {log_path!r}")
+    permission_mode = _text(permission_mode, "permission mode")
+    if permission_mode not in _PERMISSION_MODES:
+        raise ValueError(f"unknown permission mode: {permission_mode!r}")
     argv = agent_argv + ["--permission-mode", permission_mode,
                          "--respect-workspace-trust", "false",
                          "-p", prompt]
@@ -189,8 +452,10 @@ def _run_agent(agent_argv, prompt, cwd, timeout, log_path, permission_mode):
 
 
 def _tail(path, lines=60):
+    path = _path(path, "log path")
+    lines = _integer(lines, "log tail line count", minimum=1)
     try:
-        return "\n".join(Path(path).read_text(errors="replace")
+        return "\n".join(path.read_text(errors="replace")
                          .splitlines()[-lines:])
     except OSError:
         return ""
@@ -198,13 +463,21 @@ def _tail(path, lines=60):
 
 def run_spec(spec, rundir, port, agent_argv, args):
     """One spec end to end; returns the report dict."""
+    spec = _validated_spec(spec)
+    rundir = _path(rundir, "run directory")
+    if rundir.exists() and not rundir.is_dir():
+        raise ValueError(f"run directory is not a directory: {rundir!r}")
+    port = _port(port, maximum=64535)
+    agent_argv = _agent_argv(agent_argv)
+    args = _run_options(args)
     report = {"id": spec["id"], "title": spec["title"], "task": spec["task"],
               "checks": [], "verdict": None}
+    prepared_stage = _prepare_stage(spec["stage"], anchor=spec.get("anchor"))
     rundir.mkdir(parents=True, exist_ok=True)
     figure_png = rundir / "figure.png"
     critique_png = rundir / "critique.png"
 
-    _stage_files(rundir, spec["stage"], anchor=spec.get("anchor"))
+    _write_stage_files(rundir, prepared_stage)
     url = f"http://127.0.0.1:{port}/mcp"
     _write_mcp_config(rundir, url)
 
@@ -298,10 +571,31 @@ def main():
     parser.add_argument("--list", action="store_true",
                         help="print the resolved specs and exit")
     args = parser.parse_args()
+    try:
+        args.count = _integer(args.count, "spec count", minimum=1)
+        args.seed = _integer(args.seed, "spec seed")
+        if args.only is not None:
+            args.only = _text(args.only, "spec selector")
+        args.out = _output_dir(args.out)
+        args.agent = _text(args.agent, "agent command")
+        args.base_port = _port(args.base_port, "base port", maximum=64535)
+        args.app_timeout = _positive_finite(args.app_timeout, "app timeout")
+        args.maker_timeout = _positive_finite(args.maker_timeout, "maker timeout")
+        args.judge_timeout = _positive_finite(args.judge_timeout, "judge timeout")
+        args.permission_mode = _text(args.permission_mode, "permission mode")
+        if args.permission_mode not in _PERMISSION_MODES:
+            raise ValueError(
+                f"unknown permission mode: {args.permission_mode!r}")
+    except ValueError as exc:
+        parser.error(str(exc))
 
-    chosen = (specmod.corpus(str(DATA), seed=args.seed)
-              if args.all or args.only
-              else specmod.generate(str(DATA), args.count, args.seed))
+    try:
+        chosen = (specmod.corpus(str(DATA), seed=args.seed)
+                  if args.all or args.only
+                  else specmod.generate(str(DATA), args.count, args.seed))
+        chosen = [_validated_spec(spec) for spec in chosen]
+    except (TypeError, ValueError) as exc:
+        parser.error(str(exc))
     if args.no_fetch:
         chosen = [s for s in chosen if not s["fetch"]]
     if args.only:
@@ -318,7 +612,16 @@ def main():
     args.out.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     runroot = args.out / f"run-{stamp}"
-    runroot.mkdir()
+    for suffix in range(1000):
+        candidate = runroot if suffix == 0 else args.out / f"run-{stamp}-{suffix}"
+        try:
+            candidate.mkdir()
+            runroot = candidate
+            break
+        except FileExistsError:
+            continue
+    else:
+        parser.error("could not create a unique figfuzz run directory")
     print(f"figfuzz: {len(chosen)} spec(s) -> {runroot}")
 
     reports = []

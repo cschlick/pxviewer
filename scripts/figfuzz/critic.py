@@ -13,7 +13,86 @@ Both feed one verdict per spec in the run report.
 from __future__ import absolute_import, division, print_function
 
 import json
+import os
 import re
+from collections.abc import Mapping
+
+
+def _text(value, label):
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{label} must be non-empty text, got {value!r}")
+    return value
+
+
+def _mapping(value, label):
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a mapping, got {value!r}")
+    return value
+
+
+def _nonnegative_int(value, label):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{label} must be a non-negative integer, got {value!r}")
+    return value
+
+
+_COUNT_EXPECTATIONS = {
+    "models", "volumes", "models_exact", "volumes_exact", "reflections",
+    "markers", "edits", "volume_hidden", "primitives",
+}
+_BOOL_EXPECTATIONS = {
+    "kernel", "selection_nonempty", "grid_deliberate", "regioned",
+    "negative_visible", "model_clipped", "conformer_set", "no_job_errors",
+    "nonblank",
+}
+
+
+def _expect(spec):
+    _mapping(spec, "spec")
+    expect = _mapping(spec.get("expect"), "spec.expect")
+    for key, value in expect.items():
+        if key in _COUNT_EXPECTATIONS:
+            _nonnegative_int(value, f"spec.expect.{key}")
+        elif key in _BOOL_EXPECTATIONS:
+            if not isinstance(value, bool):
+                raise ValueError(f"spec.expect.{key} must be a boolean")
+        elif key == "background":
+            _text(value, "spec.expect.background")
+        elif key == "volume_props":
+            props = _mapping(value, "spec.expect.volume_props")
+            for prop in props:
+                _text(prop, "spec.expect.volume_props key")
+        else:
+            raise ValueError(f"unknown spec.expect key: {key!r}")
+    return spec, expect
+
+
+def _png(value):
+    if value is None:
+        return None
+    if not isinstance(value, (bytes, bytearray, memoryview)) or not value:
+        raise ValueError(f"critic screenshot must be PNG bytes, got {value!r}")
+    data = bytes(value)
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("critic screenshot is not PNG data")
+    return data
+
+
+def _sequence(value, label):
+    if value is None:
+        return []
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence, got {value!r}")
+    try:
+        return list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence, got {value!r}") from exc
+
+
+def _client(value):
+    if not callable(getattr(value, "call", None)):
+        raise ValueError("critic client must provide call(tool, arguments, timeout)")
+    return value
 
 
 # -- programmatic tier -----------------------------------------------------
@@ -23,7 +102,9 @@ def evaluate(client, spec, png_bytes):
     McpClient; ``png_bytes`` the frame captured through screenshot() (may be
     None when the page never answered). Returns a list of findings:
     ``(name, ok, detail)`` — ok None means the check could not run."""
-    expect = spec["expect"]
+    client = _client(client)
+    spec, expect = _expect(spec)
+    png_bytes = _png(png_bytes)
     findings = []
 
     def find(name, ok, detail=""):
@@ -53,9 +134,19 @@ def evaluate(client, spec, png_bytes):
     except Exception as exc:
         find("status", False, repr(exc)[:200])
         state = {}
+    if not isinstance(state, Mapping):
+        find("status", False, f"status returned {type(state).__name__}")
+        state = {}
 
-    models = state.get("models") or []
-    volumes = state.get("volumes") or []
+    def state_sequence(key):
+        try:
+            return _sequence(state.get(key), f"status.{key}")
+        except ValueError as exc:
+            find("status", False, str(exc))
+            return []
+
+    models = state_sequence("models")
+    volumes = state_sequence("volumes")
     if "models" in expect:
         find("models", len(models) >= expect["models"],
              f"{len(models)} loaded")
@@ -69,11 +160,11 @@ def evaluate(client, spec, png_bytes):
         find("volumes_exact", len(volumes) == expect["volumes_exact"],
              f"{len(volumes)} loaded")
     if "reflections" in expect:
-        refl = state.get("reflections") or []
+        refl = state_sequence("reflections")
         find("reflections", len(refl) >= expect["reflections"],
              f"{len(refl)} loaded")
     if "markers" in expect:
-        markers = state.get("markers") or []
+        markers = state_sequence("markers")
         find("markers", len(markers) >= expect["markers"],
              f"{len(markers)} placed")
     if expect.get("kernel"):
@@ -91,7 +182,10 @@ def evaluate(client, spec, png_bytes):
             findings.append(("edits", None, repr(exc)[:120]))
     if expect.get("selection_nonempty"):
         sel = state.get("selection") or {}
-        ok = any(n > 0 for n in sel.values())
+        if not isinstance(sel, Mapping):
+            sel = {}
+        ok = any(isinstance(n, (int, float)) and n > 0
+                 for n in sel.values())
         detail = str(sel)[:120]
         if not ok:
             # A representation restricted to a subset is the other honest way
@@ -120,7 +214,11 @@ def evaluate(client, spec, png_bytes):
             out = client.call("python", {
                 "code": "import json; "
                         f"print(json.dumps(app.volume_appearance({v['id']!r})))"})
-            looks.append(_python_stdout_json(out))
+            look = _python_stdout_json(out)
+            if not isinstance(look, Mapping):
+                raise ValueError(
+                    f"volume_appearance returned {type(look).__name__}")
+            looks.append(look)
         except Exception as exc:
             looks.append({"_error": repr(exc)[:120]})
 
@@ -140,7 +238,8 @@ def evaluate(client, spec, png_bytes):
                 "code": "import json; print(json.dumps("
                         "[app._auto_downsample_factor(v['data']) "
                         "for v in app._volumes]))"})
-            autos = _python_stdout_json(out) or []
+            autos = _sequence(_python_stdout_json(out),
+                              "auto-downsample result")
         except Exception:
             autos = []
         def deliberate(l, auto):
@@ -215,7 +314,7 @@ def evaluate(client, spec, png_bytes):
             findings.append(("conformer_set", None, repr(exc)[:120]))
 
     if expect.get("no_job_errors"):
-        errors = state.get("job_errors") or []
+        errors = state_sequence("job_errors")
         find("no_job_errors", not errors,
              "; ".join(str(e)[:80] for e in errors[:3]))
 
@@ -238,8 +337,10 @@ def evaluate(client, spec, png_bytes):
 def _python_stdout_json(payload):
     """``python(code)`` returns {stdout, ...}; pull the last stdout line and
     parse it."""
-    if isinstance(payload, dict):
+    if isinstance(payload, Mapping):
         stdout = payload.get("stdout") or ""
+        if not isinstance(stdout, str):
+            raise ValueError(f"python stdout must be text, got {stdout!r}")
         for line in reversed(stdout.strip().splitlines()):
             line = line.strip()
             if line:
@@ -250,6 +351,7 @@ def _python_stdout_json(payload):
 def _drawn_fraction(png_bytes):
     """Fraction of pixels that differ from the dominant border color — a
     cheap "did anything draw" without a second model call."""
+    png_bytes = _png(png_bytes)
     try:
         import io
 
@@ -258,8 +360,11 @@ def _drawn_fraction(png_bytes):
         return None
     import numpy as np
 
-    img = np.asarray(Image.open(io.BytesIO(png_bytes)).convert("RGB"),
-                     dtype=np.int16)
+    try:
+        image = Image.open(io.BytesIO(png_bytes))
+        img = np.asarray(image.convert("RGB"), dtype=np.int16)
+    except (OSError, ValueError) as exc:
+        raise ValueError("critic screenshot is not a readable image") from exc
     border = np.concatenate([img[0].reshape(-1, 3), img[-1].reshape(-1, 3)])
     bg = np.median(border, axis=0)
     return float((np.abs(img - bg).max(axis=2) > 12).mean())
@@ -291,12 +396,51 @@ FAULT: app-bug | agent-error | none
 NOTES: <at most two sentences — what the image shows, and what is wrong if anything>"""
 
 
+def _checks(value):
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError("checks must be a sequence of (name, ok, detail) rows")
+    try:
+        checks = list(value)
+    except TypeError as exc:
+        raise ValueError(
+            "checks must be a sequence of (name, ok, detail) rows") from exc
+    out = []
+    for i, row in enumerate(checks):
+        if isinstance(row, (str, bytes, bytearray, Mapping)):
+            raise ValueError(f"check {i} must be a (name, ok, detail) row")
+        try:
+            name, ok, detail = row
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"check {i} must be a (name, ok, detail) row") from exc
+        if not isinstance(name, str) or not name or "\0" in name:
+            raise ValueError(f"check {i} has an invalid name")
+        if ok is not None and not isinstance(ok, bool):
+            raise ValueError(f"check {i} has an invalid result")
+        if not isinstance(detail, str) or "\0" in detail:
+            raise ValueError(f"check {i} has invalid detail")
+        out.append((name, ok, detail))
+    return out
+
+
 def judge_prompt(spec, critique_png, figure_png, checks, transcript_tail):
+    spec = _mapping(spec, "spec")
+    task = _text(spec.get("task"), "spec.task")
+    checks = _checks(checks)
+    for label, path in (("critique image", critique_png),
+                        ("figure image", figure_png)):
+        if path is not None and (
+                not isinstance(path, (str, os.PathLike)) or
+                (isinstance(path, str) and "\0" in path)):
+            raise ValueError(f"{label} must be a path, got {path!r}")
+    transcript_tail = transcript_tail if transcript_tail is not None else ""
+    if not isinstance(transcript_tail, str) or "\0" in transcript_tail:
+        raise ValueError("judge transcript must be text")
     checks_text = "\n".join(
         f"  {name}: {'PASS' if ok else ('n/a' if ok is None else 'FAIL')} {detail}"
         for name, ok, detail in checks)
     return JUDGE_PROMPT.format(
-        task=spec["task"], critique_png=critique_png, figure_png=figure_png,
+        task=task, critique_png=critique_png, figure_png=figure_png,
         checks=checks_text, transcript=transcript_tail)
 
 
@@ -307,9 +451,11 @@ NOTES_RE = re.compile(r"NOTES:\s*(.+)", re.I | re.S)
 
 def parse_verdict(text):
     """Pull the three verdict lines out of the judge's reply."""
-    verdict = VERDICT_RE.search(text or "")
-    fault = FAULT_RE.search(text or "")
-    notes = NOTES_RE.search(text or "")
+    if not isinstance(text, str):
+        raise ValueError(f"judge verdict text must be a string, got {text!r}")
+    verdict = VERDICT_RE.search(text)
+    fault = FAULT_RE.search(text)
+    notes = NOTES_RE.search(text)
     return {
         "verdict": verdict.group(1).lower() if verdict else "unparsed",
         "fault": fault.group(1).lower() if fault else "unknown",

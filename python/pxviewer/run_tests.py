@@ -78,6 +78,7 @@ core_tests = [
     "$D/regression/tst_concern.py",
     "$D/regression/tst_hotspots_standalone.py",
     "$D/regression/tst_mcp_server.py",
+    "$D/regression/tst_repo_tools.py",
 ]
 
 #: Need PySide6 + QtWebEngine (the desktop shell), websockets (the live session), or a

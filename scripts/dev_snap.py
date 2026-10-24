@@ -24,25 +24,85 @@ This is also the calibration instrument for the orient framing (FOV_CALIBRATION 
 frontend/src/live.ts): orient at a known distance, screenshot, measure the fraction of
 the frame the selection spans.
 """
+import argparse
+import os
 import sys
+import tempfile
 import time
 
-from pxviewer import gpu as gpu_backend
-
-gpu_backend.configure("hardware")
-
 from pxviewer.regression.tst_utils import data_path, dispose, process_events  # noqa: E402
-from pxviewer.desktop import DesktopApp  # noqa: E402
 
 
-def main() -> int:
-    model = sys.argv[1] if len(sys.argv) > 1 else "3nir.pdb"
-    selection = sys.argv[2] if len(sys.argv) > 2 else ""
-    out = sys.argv[3] if len(sys.argv) > 3 else "snap.png"
-    if "/" not in model:
-        bundled = data_path(model)
-        model = str(bundled) if bundled else model
+def _text(value, label):
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{label} must be non-empty text, got {value!r}")
+    return value
 
+
+def _model_path(value):
+    value = _text(value, "model")
+    if "/" not in value and "\\" not in value:
+        bundled = data_path(value)
+        if bundled is not None:
+            return str(bundled)
+    if not os.path.isfile(value):
+        raise ValueError(f"model is not a file: {value!r}")
+    return value
+
+
+def _output_path(value):
+    value = _text(value, "output path")
+    if os.path.isdir(value):
+        raise ValueError(f"output path is a directory: {value!r}")
+    parent = os.path.dirname(value) or "."
+    if not os.path.isdir(parent):
+        raise ValueError(f"output parent is not a directory: {value!r}")
+    return value
+
+
+def _png(value):
+    if not isinstance(value, (bytes, bytearray, memoryview)) or not value:
+        raise ValueError(f"screenshot must be PNG bytes, got {value!r}")
+    data = bytes(value)
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("screenshot is not PNG data")
+    return data
+
+
+def _write_png(path, data):
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", dir=os.path.dirname(path) or ".")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temp_name, path)
+    except OSError:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("model", nargs="?", default="3nir.pdb")
+    parser.add_argument("selection", nargs="?", default="")
+    parser.add_argument("out", nargs="?", default="snap.png")
+    try:
+        args = parser.parse_args(argv)
+        model = _model_path(args.model)
+        if not isinstance(args.selection, str) or "\0" in args.selection:
+            raise ValueError("selection must be text")
+        out = _output_path(args.out)
+        selection = args.selection.strip()
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    from pxviewer import gpu as gpu_backend
+    from pxviewer.desktop import DesktopApp
+
+    gpu_backend.configure("hardware")
     app = DesktopApp(port=0)
     app._webapp.start()
     try:
@@ -59,12 +119,8 @@ def main() -> int:
             app.select_by_expression(selection)
             for _ in range(30):
                 process_events(); time.sleep(0.1)
-        png = app._model_entry(mid)["session"].screenshot(timeout=30)
-        if not png:
-            print("no screenshot came back", file=sys.stderr)
-            return 1
-        with open(out, "wb") as handle:
-            handle.write(png)
+        png = _png(app._model_entry(mid)["session"].screenshot(timeout=30))
+        _write_png(out, png)
         print(f"wrote {out} ({len(png)} bytes)")
         return 0
     finally:

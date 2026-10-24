@@ -1807,6 +1807,47 @@ def corpus(data_dir, seed=0):
               "and process counts. Bad inputs must fail before pools or "
               "output writes.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("af01-figfuzz-client-boundaries", "Figfuzz client boundaries",
+              "Exercise scripts/figfuzz/mcpio client construction and calls "
+              "with malformed URLs, tools, arguments, timeouts and payloads. "
+              "Bad inputs must fail before opening a client session.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("af02-figfuzz-cli-boundaries", "Figfuzz CLI boundaries",
+              "Exercise scripts/figfuzz/run argument normalization with "
+              "malformed counts, seeds, ports, timeouts, paths, selectors "
+              "and permission modes. Bad inputs must fail before output "
+              "directories or app subprocesses.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("af03-figfuzz-staging-boundaries", "Figfuzz staging boundaries",
+              "Exercise scripts/figfuzz/run _stage_files and run_spec with "
+              "malformed specs, stage mappings, traversal paths, shapes and "
+              "anchors. Bad inputs must fail before staging files, model "
+              "reads, NumPy allocation or output directories.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("af04-figfuzz-critic-boundaries", "Figfuzz critic boundaries",
+              "Exercise scripts/figfuzz critic evaluate, judge_prompt, "
+              "verdict parsing and pixel helpers with malformed clients, "
+              "specs, checks, text and PNG payloads. Bad inputs must fail "
+              "before MCP calls or image decoding.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("af05-prefix-fixup-boundaries", "Prefix fixup boundaries",
+              "Exercise packaging/windows/prefix_fixup arguments and env "
+              "roots with malformed counts, empty prefixes, missing dirs "
+              "and unsafe write-list paths. Bad inputs must fail before "
+              "scanning or rewriting env files.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("af06-figure-driver-boundaries", "Figure driver boundaries",
+              "Exercise paper/regen_figure and scripts/dev_snap argument "
+              "and path boundaries with malformed inputs, unknown flags, "
+              "missing parents and bad screenshot/composite payloads. Bad "
+              "inputs must fail before app startup or output mutation.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 
