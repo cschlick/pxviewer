@@ -1932,6 +1932,48 @@ def corpus(data_dir, seed=0):
               "and repetition counts. Bad inputs must fail before MTZ "
               "writes or timing loops.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ai01-rotamer-boundaries", "Rotamer boundaries",
+              "Exercise validation.rotamers model/analysis/result boundaries "
+              "with malformed models, residue rows, chi values, outlier ids "
+              "and hierarchy atoms. Bad inputs must fail before markup or "
+              "misleading summary output.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ai02-ramachandran-boundaries", "Ramachandran boundaries",
+              "Exercise validation.ramachandran model/analysis/result "
+              "boundaries with malformed models, residue rows, angles, "
+              "scores and kinemage payloads. Bad inputs must fail before "
+              "markup or summary output.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ai03-cablam-boundaries", "CaBLAM boundaries",
+              "Exercise validation.cablam model/result boundaries with "
+              "malformed models, feedback flags, scores, residue rows and "
+              "kinemage payloads. Bad inputs must fail before analyzer or "
+              "markup work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ai04-cbetadev-boundaries", "Cbeta deviation boundaries",
+              "Exercise validation.cbetadev model/result boundaries with "
+              "malformed models, residue rows, deviations, dihedrals and "
+              "kinemage payloads. Bad inputs must fail before analyzer or "
+              "markup work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ai05-omegalyze-boundaries", "Omegalyze boundaries",
+              "Exercise validation.omegalyze model/result boundaries with "
+              "malformed models, residue rows, omega types/angles and "
+              "kinemage payloads. Bad inputs must fail before analyzer or "
+              "markup work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ai06-rama-z-boundaries", "Rama-Z boundaries",
+              "Exercise validation.rama_z and registry boundaries with "
+              "malformed models, score mappings, region rows, keys and "
+              "validator selections. Bad inputs must fail before analyzer "
+              "work or misleading output.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

@@ -1723,7 +1723,8 @@ def exercise_one_button_shows_and_hides_every_validation_overlay():
 
     def result(key):
         return ValidationResult(key=key, title=key.title(), columns=["chain", "resid"],
-                                rows=[["A", "1"]], markup=[{"kind": "dots"}], summary="s")
+                                rows=[["A", "1"]], markup=[{"kind": "dots", "points": []}],
+                                summary="s")
 
     with desktop() as app:
         controls = app._controls

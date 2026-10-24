@@ -10,9 +10,12 @@ overall module shape.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from collections.abc import Mapping
+from typing import Any
 
-from . import ValidationResult, register
+from . import (
+    ValidationResult, _fmt as _format, _model, _number, _sequence, register,
+)
 
 COLUMNS = ["region", "z_score", "std_err"]
 
@@ -20,9 +23,9 @@ COLUMNS = ["region", "z_score", "std_err"]
 _REGIONS = [("H", "Helix"), ("S", "Sheet"), ("L", "Loop"), ("W", "Whole")]
 
 
-def _fmt(value: Optional[float], ndigits: int) -> str:
+def _fmt(value: Any, ndigits: int) -> str:
     """Format a score/error to ``ndigits`` decimals, blank when None."""
-    return "" if value is None else f"{value:.{ndigits}f}"
+    return _format(value, ndigits, "Rama-Z score")
 
 
 @register("rama_z", "Rama-Z")
@@ -30,17 +33,35 @@ def run(model: Any) -> ValidationResult:
     from libtbx.utils import null_out
     from mmtbx.validation.rama_z import rama_z
 
+    model = _model(model)
     result = rama_z(models=[model], log=null_out())
-    scores = result.get_z_scores()  # {region: (z, std_err) | None}
+    get_scores = getattr(result, "get_z_scores", None)
+    if not callable(get_scores):
+        raise ValueError("rama_z result must provide get_z_scores()")
+    scores = get_scores()
+    if not isinstance(scores, Mapping):
+        raise ValueError("rama_z scores must be a region mapping")
+
+    def region(key):
+        pair = scores.get(key)  # None when the region could not be scored
+        if pair is None:
+            return None, None
+        if isinstance(pair, (str, bytes, bytearray, Mapping)):
+            raise ValueError(f"rama_z region {key!r} must be a score pair")
+        try:
+            z, err = _sequence(pair, f"rama_z region {key!r}")
+        except ValueError as exc:
+            raise ValueError(f"rama_z region {key!r} must be a score pair") from exc
+        return (_number(z, f"rama_z {key} z-score"),
+                _number(err, f"rama_z {key} standard error"))
 
     rows = []
     for key, label in _REGIONS:
-        pair = scores.get(key)  # None when the region could not be scored
-        z, err = pair if pair else (None, None)
-        rows.append([label, _fmt(z, 2), _fmt(err, 2)])
+        z, err = region(key)
+        rows.append([label, _format(z, 2, "Rama-Z z-score"),
+                     _format(err, 2, "Rama-Z standard error")])
 
-    whole = scores.get("W")
-    whole_z = whole[0] if whole else None
+    whole_z, _whole_err = region("W")
     summary = (f"whole-model Z = {whole_z:+.2f}" if whole_z is not None
                else "no score — too few scored residues")
     return ValidationResult(

@@ -9,6 +9,8 @@ from __future__ import absolute_import, division, print_function
 
 import sys
 
+from libtbx.test_utils import raises
+
 from pxviewer import validation
 from pxviewer.regression.tst_utils import (data_path, _exercise_selected,
     have, skip)
@@ -189,6 +191,85 @@ def exercise_every_validator_labels_its_tab_and_explains_its_columns():
         assert any(word in result.notes for word in
                    ("degrees", "Angstrom", "percentage", "%", "standard deviations",
                     "0 to 1")), (result.key, result.notes)
+
+
+def exercise_validator_boundaries_reject_malformed_inputs():
+    from pxviewer.validation import (cablam, cbetadev, omegalyze, rama_z,
+                                     ramachandran, rotamers)
+
+    for module in (rotamers, ramachandran, cablam, cbetadev, omegalyze,
+                   rama_z):
+        with raises(ValueError):
+            module._fmt(True, 1)
+        with raises(ValueError):
+            module._fmt("bad", 1)
+        with raises(ValueError):
+            module._fmt(1.0, -1)
+
+    for module in (rotamers, ramachandran, cablam, cbetadev, omegalyze,
+                   rama_z):
+        with raises(ValueError):
+            module.run(object())
+
+    with raises(ValueError):
+        rotamers._chi(True, 0)
+    with raises(ValueError):
+        rotamers._chi("123", 0)
+    with raises(ValueError):
+        rotamers._outlier_ids("A1")
+    with raises(ValueError):
+        rotamers._outlier_ids([("A",)])
+    with raises(ValueError):
+        rotamers._sidechain_vectors(object(), [])
+
+    class Feedback:
+        cablam_outlier = "yes"
+        cablam_disfavored = False
+        c_alpha_geom_outlier = False
+        alpha = False
+        beta = False
+        threeten = False
+    with raises(ValueError):
+        cablam._classify(Feedback())
+
+    with raises(ValueError):
+        validation.register(3, "title")
+    with raises(ValueError):
+        validation.register("bad", 4)
+    with raises(ValueError):
+        validation.register("bad", "title")(3)
+    with raises(ValueError):
+        validation.channel_for(3)
+    with raises(ValueError):
+        validation.run_all(model(), keys="rama")
+    with raises(ValueError):
+        validation.run_all(model(), keys=["missing"])
+    with raises(ValueError):
+        validation.run_all(model(), analysis=object())
+
+    result_args = dict(key="test", title="Test", columns=["chain"],
+                       rows=[["A"]], markup=[], summary="one")
+    with raises(ValueError):
+        validation.ValidationResult(**dict(result_args, rows=[["A", "B"]]))
+    with raises(ValueError):
+        validation.ValidationResult(
+            **dict(result_args, markup=[{"kind": "dots"}]))
+    with raises(ValueError):
+        validation.ValidationResult(
+            **dict(result_args,
+                   markup=[{"kind": "dots", "points": [[0.0, 1.0, float("nan")]]}]))
+    with raises(ValueError):
+        validation.ValidationResult(**dict(result_args, columns="chain"))
+    with raises(ValueError):
+        validation.ValidationResult(**dict(result_args, rows=["A"]))
+
+    validation.register("zz_bad_result", "Bad result")(lambda model: object())
+    try:
+        results = validation.run_all(model(), keys=["zz_bad_result"])
+    finally:
+        validation._REGISTRY.pop("zz_bad_result", None)
+    assert len(results) == 1
+    assert "not ValidationResult" in results[0].error
 
 
 def run():

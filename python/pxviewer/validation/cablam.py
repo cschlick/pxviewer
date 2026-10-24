@@ -8,33 +8,45 @@ CaBLAM raises: a CaBLAM *outlier*, a CaBLAM *disfavored* conformation, and a
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
-from . import ValidationResult, register
+from . import (
+    ValidationResult, _bool, _fmt as _format, _hierarchy, _kinemage_text,
+    _result_rows, _text, register,
+)
 from ..kinemage import parse_kinemage
 
 COLUMNS = ["chain", "resid", "res", "cablam", "ca_geom", "type"]
 
 
-def _fmt(value: Optional[float], ndigits: int) -> str:
+def _fmt(value: Any, ndigits: int) -> str:
     """Format a score to ``ndigits`` decimals, blank when None."""
-    return "" if value is None else f"{value:.{ndigits}f}"
+    return _format(value, ndigits, "residue value")
+
+
+def _nullable_flag(value, label):
+    if value is None:
+        return False
+    return _bool(value, label)
 
 
 def _classify(feedback: Any) -> str:
     """A one-word ``type`` label for the residue, prioritizing the flags that
     drive the markers, then falling back to the identified secondary structure."""
-    if feedback.cablam_outlier:
+    if feedback is None:
+        raise ValueError("CaBLAM row must provide feedback")
+    if _bool(getattr(feedback, "cablam_outlier", None), "cablam_outlier"):
         return "CaBLAM outlier"
-    if feedback.cablam_disfavored:
+    if _bool(getattr(feedback, "cablam_disfavored", None), "cablam_disfavored"):
         return "CaBLAM disfavored"
-    if feedback.c_alpha_geom_outlier:
+    if _bool(getattr(feedback, "c_alpha_geom_outlier", None),
+             "c_alpha_geom_outlier"):
         return "CA geom outlier"
-    if feedback.alpha:
+    if _nullable_flag(getattr(feedback, "alpha", None), "alpha"):
         return "alpha"
-    if feedback.beta:
+    if _nullable_flag(getattr(feedback, "beta", None), "beta"):
         return "beta"
-    if feedback.threeten:
+    if _nullable_flag(getattr(feedback, "threeten", None), "threeten"):
         return "threeten"
     return ""
 
@@ -45,31 +57,38 @@ def run(model: Any) -> ValidationResult:
     from libtbx.utils import null_out
 
     result = cablamalyze(
-        pdb_hierarchy=model.get_hierarchy(),
+        pdb_hierarchy=_hierarchy(model),
         outliers_only=False,
         out=null_out(),
         quiet=True,
     )
+    result_rows = _result_rows(result, "cablam result")
 
     rows = []
     n_outlier = n_disfavored = n_geom = 0
-    for res in result.results:
-        fb = res.feedback
+    for i, res in enumerate(result_rows):
+        fb = getattr(res, "feedback", None)
+        scores = getattr(res, "scores", None)
+        if scores is None:
+            raise ValueError(f"cablam row {i} must provide scores")
         rows.append([
-            res.chain_id,
-            res.resid,
-            res.resname,
-            _fmt(res.scores.cablam, 3),
-            _fmt(res.scores.c_alpha_geom, 3),
+            _text(getattr(res, "chain_id", None), f"cablam row {i} chain"),
+            _text(getattr(res, "resid", None), f"cablam row {i} residue id"),
+            _text(getattr(res, "resname", None), f"cablam row {i} residue name"),
+            _format(getattr(scores, "cablam", None), 3,
+                    f"cablam row {i} score"),
+            _format(getattr(scores, "c_alpha_geom", None), 3,
+                    f"cablam row {i} CA geometry"),
             _classify(fb),
         ])
-        n_outlier += bool(fb.cablam_outlier)
-        n_disfavored += bool(fb.cablam_disfavored)
-        n_geom += bool(fb.c_alpha_geom_outlier)
+        n_outlier += fb.cablam_outlier
+        n_disfavored += fb.cablam_disfavored
+        n_geom += fb.c_alpha_geom_outlier
 
+    kinemage = _kinemage_text(result)
     summary = (
         f"{n_outlier} CaBLAM outliers, {n_disfavored} disfavored, "
-        f"{n_geom} CA-geometry outliers / {len(result.results)} residues"
+        f"{n_geom} CA-geometry outliers / {len(result_rows)} residues"
     )
     return ValidationResult(
         key="cablam",
@@ -77,7 +96,7 @@ def run(model: Any) -> ValidationResult:
         columns=COLUMNS,
         rows=rows,
         # outlier/disfavored/CA-geom vectors + the score wheels and their outlines
-        markup=parse_kinemage(result.as_kinemage()),
+        markup=parse_kinemage(kinemage),
         summary=summary,
         tab="CaBLAM",
         notes=(

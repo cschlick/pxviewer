@@ -8,17 +8,20 @@ Mirror ramachandran.py's shape.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
-from . import ValidationResult, register
+from . import (
+    ValidationResult, _count, _fmt as _format, _hierarchy, _kinemage_text,
+    _result_rows, _text, register,
+)
 from ..kinemage import parse_kinemage
 
 COLUMNS = ["chain", "resid", "res", "omega", "type"]
 
 
-def _fmt(value: Optional[float], ndigits: int) -> str:
+def _fmt(value: Any, ndigits: int) -> str:
     """Format an angle to ``ndigits`` decimals, blank when None."""
-    return "" if value is None else f"{value:.{ndigits}f}"
+    return _format(value, ndigits, "residue value")
 
 
 @register("omegalyze", "Cis/twisted peptides")
@@ -26,38 +29,48 @@ def run(model: Any) -> ValidationResult:
     from mmtbx.validation import omegalyze
 
     result = omegalyze.omegalyze(
-        pdb_hierarchy=model.get_hierarchy(), nontrans_only=False
+        pdb_hierarchy=_hierarchy(model), nontrans_only=False
     )
+    result_rows = _result_rows(result, "omegalyze result")
+    known_types = {omegalyze.OMEGALYZE_TRANS, omegalyze.OMEGALYZE_CIS,
+                   omegalyze.OMEGALYZE_TWISTED}
 
     rows = []
-    for res in result.results:
-        # omega_type: OMEGALYZE_TRANS=0, OMEGALYZE_CIS=1, OMEGALYZE_TWISTED=2.
-        if res.omega_type == omegalyze.OMEGALYZE_TWISTED:
+    for i, res in enumerate(result_rows):
+        omega_type = getattr(res, "omega_type", None)
+        if isinstance(omega_type, bool) or not isinstance(omega_type, int) or \
+                omega_type not in known_types:
+            raise ValueError(f"omegalyze row {i} has unknown type {omega_type!r}")
+        resname = _text(getattr(res, "resname", None),
+                        f"omegalyze row {i} residue name")
+        if omega_type == omegalyze.OMEGALYZE_TWISTED:
             kind = "twisted"
-        elif res.omega_type == omegalyze.OMEGALYZE_CIS:
-            kind = "cis-Pro" if res.resname.strip() == "PRO" else "cis-nonPro"
+        elif omega_type == omegalyze.OMEGALYZE_CIS:
+            kind = "cis-Pro" if resname.strip() == "PRO" else "cis-nonPro"
         else:
             kind = "trans"
 
         rows.append([
-            res.chain_id,
-            res.resid,
-            res.resname,
-            _fmt(res.omega, 1),
+            _text(getattr(res, "chain_id", None), f"omegalyze row {i} chain"),
+            _text(getattr(res, "resid", None), f"omegalyze row {i} residue id"),
+            resname,
+            _format(getattr(res, "omega", None), 1,
+                    f"omegalyze row {i} omega"),
             kind,
         ])
 
+    kinemage = _kinemage_text(result)
     summary = (
-        f"{result.n_cis_proline()} cis-Pro, "
-        f"{result.n_cis_general()} cis-nonPro, "
-        f"{result.n_twisted_general()} twisted"
+        f"{_count(result, 'n_cis_proline')} cis-Pro, "
+        f"{_count(result, 'n_cis_general')} cis-nonPro, "
+        f"{_count(result, 'n_twisted_general')} twisted"
     )
     return ValidationResult(
         key="omegalyze",
         title="Cis/twisted peptides",
         columns=COLUMNS,
         rows=rows,
-        markup=parse_kinemage(result.as_kinemage()),  # filled cis/twisted triangles
+        markup=parse_kinemage(kinemage),  # filled cis/twisted triangles
         summary=summary,
         tab="Omega",
         notes=(
