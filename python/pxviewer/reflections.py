@@ -15,8 +15,11 @@ names ourselves.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, List, Optional, Sequence
+
+import numpy as np
 
 from .cctbx_io import (_normalized_input_path, _require_interface)
 
@@ -69,14 +72,12 @@ def _nonempty_text(value: Any, label: str) -> str:
 
 
 def _finite_number(value: Any, label: str) -> float:
-    if isinstance(value, (bool, str, bytes)):
+    if isinstance(value, (bool, np.bool_, str, bytes)):
         raise ValueError(f"{label} must be a finite number, got {value!r}")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
-    import math
-
     if not math.isfinite(number):
         raise ValueError(f"{label} must be finite, got {value!r}")
     return number
@@ -95,6 +96,66 @@ def _model(value: Any) -> Any:
     return _require_interface(
         value, ("get_hierarchy", "get_xray_structure", "set_restraint_objects"),
         "model")
+
+
+def _miller_array(value: Any, label: str = "miller array") -> Any:
+    return _require_interface(
+        value, ("info", "crystal_symmetry", "d_max_min", "size"), label)
+
+
+def _fft_result(value: Any) -> Any:
+    return _require_interface(
+        value,
+        ("apply_sigma_scaling", "real_map_unpadded", "n_real"),
+        "FFT result")
+
+
+def _fmodel(value: Any) -> Any:
+    return _require_interface(
+        value,
+        ("update_all_scales", "electron_density_map", "r_work", "r_free",
+         "update_xray_structure"),
+        "fmodel")
+
+
+def _density_map(value: Any) -> Any:
+    return _require_interface(value, ("map_coefficients",), "electron density map")
+
+
+def _map_data(value: Any) -> Any:
+    value = _require_interface(value, ("all", "as_numpy_array"), "map data")
+    shape = _sequence(value.all(), "map dimensions")
+    if len(shape) != 3 or any(
+            isinstance(v, (bool, np.bool_)) for v in shape):
+        raise ValueError("map data must be a finite 3-D grid")
+    try:
+        import operator
+        shape = tuple(operator.index(v) for v in shape)
+    except TypeError as exc:
+        raise ValueError("map data must be a finite 3-D grid") from exc
+    if any(v <= 0 for v in shape):
+        raise ValueError("map data must be a finite 3-D grid")
+    try:
+        array = np.asarray(value.as_numpy_array())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("map data must be a finite 3-D grid") from exc
+    if array.ndim != 3 or tuple(array.shape) != shape \
+            or array.dtype.kind not in "iuf" or not np.isfinite(array).all():
+        raise ValueError("map data must be a finite 3-D grid")
+    return value
+
+
+def _finite_result(value: Any, label: str) -> float:
+    value = _finite_number(value, label)
+    if not 0.0 <= value <= 1.0:
+        raise ValueError(f"{label} must lie in [0, 1], got {value!r}")
+    return value
+
+
+def _strict_bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool) or isinstance(value, np.bool_):
+        raise ValueError(f"{label} must be a bool, got {value!r}")
+    return value
 
 
 def root_label(label: str) -> str:
@@ -131,18 +192,33 @@ def map_from_coefficients(
     """
     from iotbx.map_manager import map_manager
 
-    _require_interface(
+    coefficients = _require_interface(
         coefficients, ("fft_map", "crystal_symmetry"), "map coefficients")
+    symmetry = _require_interface(
+        coefficients.crystal_symmetry(), ("unit_cell", "space_group"),
+        "map coefficient symmetry")
     resolution_factor = _finite_number(
         resolution_factor, "map resolution factor")
     if resolution_factor <= 0:
         raise ValueError("map resolution factor must be positive")
-    fft = coefficients.fft_map(resolution_factor=resolution_factor)
+    fft = _fft_result(coefficients.fft_map(resolution_factor=resolution_factor))
     fft.apply_sigma_scaling()
+    map_data = _map_data(fft.real_map_unpadded())
+    grid = _sequence(fft.n_real(), "FFT grid")
+    if len(grid) != 3 or any(
+            isinstance(v, (bool, np.bool_)) for v in grid):
+        raise ValueError("FFT grid must be three positive integers")
+    try:
+        import operator
+        grid = tuple(operator.index(v) for v in grid)
+    except TypeError as exc:
+        raise ValueError("FFT grid must be three positive integers") from exc
+    if any(v <= 0 for v in grid):
+        raise ValueError("FFT grid must be three positive integers")
     return map_manager(
-        map_data=fft.real_map_unpadded(),
-        unit_cell_grid=fft.n_real(),
-        unit_cell_crystal_symmetry=coefficients.crystal_symmetry(),
+        map_data=map_data,
+        unit_cell_grid=grid,
+        unit_cell_crystal_symmetry=symmetry,
         wrapping=True,
     )
 
@@ -208,15 +284,20 @@ def phased_maps(
     dm.add_model("model", model)
     dm.process_miller_array_file(str(reflection_file))
 
-    fmodel = dm.get_fmodel(scattering_table=scattering_table)
+    fmodel = _fmodel(dm.get_fmodel(scattering_table=scattering_table))
     fmodel.update_all_scales()
-    density = fmodel.electron_density_map()
+    density = _density_map(fmodel.electron_density_map())
     maps = {
         map_type: map_from_coefficients(
-            density.map_coefficients(map_type=map_type), resolution_factor=resolution_factor)
+            _require_interface(
+                density.map_coefficients(map_type=map_type),
+                ("fft_map", "crystal_symmetry"), "map coefficients"),
+            resolution_factor=resolution_factor)
         for map_type in map_types
     }
-    return {"maps": maps, "r_work": fmodel.r_work(), "r_free": fmodel.r_free()}
+    return {"maps": maps,
+            "r_work": _finite_result(fmodel.r_work(), "R-work"),
+            "r_free": _finite_result(fmodel.r_free(), "R-free")}
 
 
 class LiveDifferenceMap:
@@ -268,7 +349,11 @@ class LiveDifferenceMap:
             "data manager")
         dm.add_model("model", model)
         dm.process_miller_array_file(str(reflection_file))
-        self._fmodel = dm.get_fmodel(scattering_table=scattering_table)
+        self._fmodel = _fmodel(dm.get_fmodel(scattering_table=scattering_table))
+        _require_interface(
+            getattr(self._fmodel, "xray_structure", None),
+            ("deep_copy_scatterers", "set_sites_cart", "sites_cart"),
+            "fmodel xray structure")
         self._fmodel.update_all_scales()  # once: bulk solvent + overall scaling (the slow part)
         self._resolution_factor = resolution_factor
 
@@ -302,13 +387,22 @@ class LiveDifferenceMap:
 
         xrs = xray_structure
         if xrs is None and model is not None:
-            xrs = model.get_xray_structure()
+            xrs = _require_interface(
+                model.get_xray_structure(),
+                ("deep_copy_scatterers", "set_sites_cart", "sites_cart"),
+                "xray structure")
         if xrs is None:
-            xrs = self._fmodel.xray_structure.deep_copy_scatterers()
+            xrs = _require_interface(
+                self._fmodel.xray_structure.deep_copy_scatterers(),
+                ("deep_copy_scatterers", "set_sites_cart", "sites_cart"),
+                "xray structure")
             if sites_cart is not None:
                 xrs.set_sites_cart(_as_vec3(sites_cart))
         self._fmodel.update_xray_structure(xray_structure=xrs, update_f_calc=True)
-        coefficients = self._fmodel.electron_density_map().map_coefficients(map_type=map_type)
+        density = _density_map(self._fmodel.electron_density_map())
+        coefficients = _require_interface(
+            density.map_coefficients(map_type=map_type),
+            ("fft_map", "crystal_symmetry"), "map coefficients")
         return map_from_coefficients(coefficients, resolution_factor=self._resolution_factor)
 
     def recompute_local(
@@ -345,12 +439,33 @@ class LiveDifferenceMap:
         radius = _finite_number(radius, "local map radius")
         if radius <= 0:
             raise ValueError("local map radius must be positive")
-        full = self.recompute(
-            model=model, sites_cart=sites_cart, xray_structure=xray_structure, map_type=map_type)
+        full = _require_interface(
+            self.recompute(
+                model=model, sites_cart=sites_cart,
+                xray_structure=xray_structure, map_type=map_type),
+            ("crystal_symmetry", "map_data", "pixel_sizes"), "difference map")
         center = center[0]
-        unit_cell = full.crystal_symmetry().unit_cell()
-        n_grid = full.unit_cell_grid
-        edges = unit_cell.parameters()[:3]
+        symmetry = _require_interface(
+            full.crystal_symmetry(), ("unit_cell", "space_group"),
+            "difference map symmetry")
+        unit_cell = _require_interface(
+            symmetry.unit_cell(), ("parameters", "fractionalize"), "unit cell")
+        n_grid = _sequence(getattr(full, "unit_cell_grid", None), "map grid")
+        if len(n_grid) != 3 or any(
+                isinstance(v, (bool, np.bool_)) for v in n_grid):
+            raise ValueError("difference map grid must be three dimensions")
+        try:
+            import operator
+            n_grid = tuple(operator.index(v) for v in n_grid)
+        except TypeError as exc:
+            raise ValueError("difference map grid must be three dimensions") from exc
+        if any(v <= 0 for v in n_grid):
+            raise ValueError("difference map grid must be three dimensions")
+        edges = _sequence(unit_cell.parameters(), "unit cell parameters")
+        if len(edges) != 6 or any(
+                isinstance(v, (bool, np.bool_)) for v in edges) \
+                or not np.isfinite(np.asarray(edges, dtype=float)).all():
+            raise ValueError("unit cell parameters must be six finite numbers")
         frac = unit_cell.fractionalize(tuple(float(c) for c in center))
         lower, upper = [], []
         for axis in range(3):
@@ -364,8 +479,11 @@ class LiveDifferenceMap:
         # model sites in the viewer already moved into the working frame, so a map
         # carrying only that shift streams to the browser at the wrong position.
         # Explicit map_data().origin() is placement the affine encoder always uses.
-        data = full.map_data()
+        data = _require_interface(
+            _map_data(full.map_data()), ("origin",), "difference map data")
         source_origin = np.asarray(data.origin(), dtype=np.int64)
+        if source_origin.shape != (3,):
+            raise ValueError("difference map origin must be three indices")
         source = data.as_numpy_array()
         indices = [
             (np.arange(lo, hi, dtype=np.int64) - source_origin[axis]) % n_grid[axis]
@@ -393,12 +511,12 @@ class LiveDifferenceMap:
 
     @property
     def r_work(self) -> float:
-        return self._fmodel.r_work()
+        return _finite_result(self._fmodel.r_work(), "R-work")
 
     @property
     def r_free(self) -> float:
         """R-free against the frozen scales — a fixed reference, not re-fit to the model."""
-        return self._fmodel.r_free()
+        return _finite_result(self._fmodel.r_free(), "R-free")
 
 
 def _as_vec3(sites: Any) -> Any:
@@ -445,7 +563,8 @@ class ReflectionData:
         name: str = "reflections",
         path: Optional[Any] = None,
     ):
-        self.arrays: List[Any] = _sequence(arrays, "miller arrays")
+        self.arrays: List[Any] = [
+            _miller_array(array) for array in _sequence(arrays, "miller arrays")]
         self.labels: List[str] = [
             _nonempty_text(label, "reflection label") for label in
             _sequence(labels, "reflection labels")]
@@ -478,7 +597,10 @@ class ReflectionData:
             "data manager")
         name = str(source)
         dm.process_miller_array_file(name)
-        coefficients = dm.get_map_coefficients_labels(name) if dm.has_map_coefficients() else []
+        coefficients = (dm.get_map_coefficients_labels(name)
+                        if _strict_bool(
+                            dm.has_map_coefficients(), "map-coefficient result")
+                        else [])
         return cls(
             dm.get_miller_arrays(filename=name),
             dm.get_miller_array_labels(name),
@@ -507,19 +629,51 @@ class ReflectionData:
 
     @property
     def crystal_symmetry(self) -> Any:
-        return self.arrays[0].crystal_symmetry() if self.arrays else None
+        if not self.arrays:
+            return None
+        return _require_interface(
+            self.arrays[0].crystal_symmetry(), ("unit_cell", "space_group"),
+            "reflection symmetry")
 
     @property
     def resolution_range(self) -> Optional[tuple]:
         """``(d_max, d_min)`` in Angstrom across every array, or None if empty."""
-        ranges = [a.d_max_min() for a in self.arrays if a.size()]
+        ranges = []
+        for array in self.arrays:
+            try:
+                import operator
+                count = operator.index(array.size())
+            except TypeError as exc:
+                raise ValueError("miller array size must be an integer") from exc
+            if isinstance(array.size(), (bool, np.bool_)) or count < 0:
+                raise ValueError("miller array size must be a nonnegative integer")
+            if not count:
+                continue
+            pair = _sequence(array.d_max_min(), "reflection resolution range")
+            if len(pair) != 2:
+                raise ValueError("reflection resolution range must be (d_max, d_min)")
+            d_max = _finite_number(pair[0], "reflection d_max")
+            d_min = _finite_number(pair[1], "reflection d_min")
+            if d_max <= 0 or d_min <= 0 or d_max < d_min:
+                raise ValueError("reflection resolution range is malformed")
+            ranges.append((d_max, d_min))
         if not ranges:
             return None
         return max(r[0] for r in ranges), min(r[1] for r in ranges)
 
     @property
     def n_reflections(self) -> int:
-        return max((a.size() for a in self.arrays), default=0)
+        counts = []
+        for array in self.arrays:
+            try:
+                import operator
+                count = operator.index(array.size())
+            except TypeError as exc:
+                raise ValueError("miller array size must be an integer") from exc
+            if isinstance(array.size(), (bool, np.bool_)) or count < 0:
+                raise ValueError("miller array size must be a nonnegative integer")
+            counts.append(count)
+        return max(counts, default=0)
 
     def summary(self) -> str:
         """One line for the status bar / object list."""
@@ -536,5 +690,11 @@ class ReflectionData:
 
 def _label_of(array: Any) -> str:
     """The label cctbx knows an array by, matching DataManager's label strings."""
-    info = array.info()
-    return info.label_string() if info is not None else ""
+    info = _miller_array(array).info()
+    if info is None:
+        return ""
+    label = _require_interface(info, ("label_string",), "miller array info")
+    value = label.label_string()
+    if not isinstance(value, str):
+        raise ValueError("miller array label must be text")
+    return value

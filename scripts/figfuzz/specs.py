@@ -2046,6 +2046,47 @@ def corpus(data_dir, seed=0):
               "with malformed managers, models, probes, shells and scores. "
               "Bad inputs must fail before cctbx scoring or output arrays.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("al01-topology-boundaries", "Topology wire boundaries",
+              "Exercise AtomArrays and BinaryCIF topology construction with "
+              "finite values that overflow their declared wire type, malformed "
+              "integer columns and secondary-structure rows. Bad inputs must "
+              "fail before binary payload construction.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("al02-analysis-boundaries", "Shared analysis boundaries",
+              "Exercise ModelAnalysis with malformed model hierarchies, atom "
+              "element results, analysis collaborators and hydrogen/probe "
+              "selection. Bad inputs must fail before analyzer or reduce2 work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("al03-ligand-build-boundaries", "Ligand build boundaries",
+              "Exercise ideal ligand coordinates and model assembly with "
+              "malformed monomer columns, names, elements, coordinates and "
+              "collaborator results. Bad inputs must fail before model "
+              "construction or restraint parsing.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("al04-ligand-fit-boundaries", "Ligand fit boundaries",
+              "Exercise coarse orientation, density fitting, unknown-ligand "
+              "detection and generated restraints with malformed models, maps, "
+              "hierarchies, atom indices and collaborator results. Bad inputs "
+              "must fail before scoring, temp directories or rdkit work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("al05-reflection-boundaries", "Reflection map boundaries",
+              "Exercise ReflectionData, coefficient transforms, phased maps and "
+              "live difference maps with malformed arrays, controls, data "
+              "managers and fmodel/map results. Bad inputs must fail before "
+              "file processing or FFT work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("al06-fetch-boundaries", "Fetch stream boundaries",
+              "Exercise fetch_entry streaming and staged outputs with malformed "
+              "responses, byte chunks, unsafe existing paths and callback "
+              "results. Bad inputs must fail before writes or leave no partial "
+              "output behind.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

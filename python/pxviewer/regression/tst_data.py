@@ -155,9 +155,11 @@ def exercise_malformed_atom_columns_and_options_are_rejected():
         {"element": "CC"}, {"element": ["C", 3]}, {"element": {"C": 1}},
         {"resseq": [[1], [2]]}, {"resseq": [1, 1.5]},
         {"x": [[0.0], [1.0]]}, {"x": [0.0, float("nan")]},
+        {"x": [0.0, 1e100]}, {"resseq": [1, 2 ** 40]},
         {"y": [0.0, "bad"]}, {"id": [1]}, {"id": [1, True]},
-        {"altloc": ["A"]}, {"b": [1.0]}, {"occ": [1.0]},
-        {"occ": [1.0, float("inf")]},
+        {"id": [1, 2 ** 40]}, {"altloc": ["A"]}, {"b": [1.0]},
+        {"b": [1.0, 1e100]}, {"occ": [1.0]},
+        {"occ": [1.0, float("inf")]}, {"occ": [1.0, 1e100]},
     ):
         with raises(ValueError):
             AtomArrays(**dict(base, **updates))

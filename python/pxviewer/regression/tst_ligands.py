@@ -87,8 +87,9 @@ def exercise_ligand_factories_validate_their_arguments():
     for call in (
         lambda: ligands.available(None), lambda: ligands.available(3),
         lambda: ligands.available(True), lambda: ligands.available("bad code"),
+        lambda: ligands.available("A/B"),
         lambda: ligands.ideal_atoms(None), lambda: ligands.ideal_atoms(3),
-        lambda: ligands.ideal_atoms("bad code"),
+        lambda: ligands.ideal_atoms("bad code"), lambda: ligands.ideal_atoms("A\\B"),
         lambda: ligands.build_ligand_model(None, good_center),
         lambda: ligands.build_ligand_model("GOL", None),
         lambda: ligands.build_ligand_model("GOL", 3),
@@ -161,6 +162,60 @@ def exercise_ligand_fit_and_restraint_boundaries():
         with raises(ValueError):
             call()
     assert model.get_restraint_objects() in (None, [])
+
+
+def exercise_ligand_collaborator_results_validate_before_expensive_work():
+    """Malformed model, hierarchy, map and selected-model results fail as
+    ValueError before scoring, pdb_interpretation or rdkit gets them."""
+    class Sites(object):
+        def as_numpy_array(self):
+            return np.zeros((1, 3))
+
+    class Map(object):
+        def __init__(self, shape=(2, 2, 2), array=None):
+            self._shape = shape
+            self._array = np.zeros(shape) if array is None else array
+        def all(self):
+            return self._shape
+        def as_numpy_array(self):
+            return self._array
+
+    class Model(object):
+        def get_hierarchy(self): return object()
+        def get_sites_cart(self): return Sites()
+        def set_sites_cart(self, sites): pass
+        def crystal_symmetry(self): return object()
+        def get_xray_structure(self): return object()
+        def get_restraints_manager(self): return object()
+        def get_restraint_objects(self): return []
+        def select(self, indices): return object()
+
+    bad_map = Map(array=np.zeros(4))
+    for call in (
+        lambda: ligands.coarse_orient(Model(), Map()),
+        lambda: ligands.coarse_orient(Model(), bad_map),
+        lambda: ligands.fit_into_density(Model(), Map()),
+        lambda: ligands.fit_into_density(Model(), bad_map),
+        lambda: ligands.unknown_ligands(Model()),
+        lambda: ligands.restraints_from_residue(Model(), [0], "L01"),
+        lambda: ligands._residue_pdb_block(Model(), [0]),
+    ):
+        with raises(ValueError):
+            call()
+
+    class RestraintObjects(Model):
+        def get_restraint_objects(self): return ["malformed"]
+        def set_restraint_objects(self, objects):
+            raise AssertionError("malformed restraint objects were accepted")
+
+    with raises(ValueError):
+        ligands.apply_generated_restraints(
+            RestraintObjects(), {"L01": "data_malformed\n"})
+
+    carried = Model()
+    carried._pxviewer_restraints_cif = 3
+    with raises(ValueError):
+        ligands.restraints_cif_text(carried)
 
 
 def exercise_a_smiles_ligand_carries_a_cif_with_rdkit_provenance():

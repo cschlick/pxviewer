@@ -93,6 +93,60 @@ def exercise_analysis_arguments_validate_before_analyzer_work():
     assert a._cache == {}, "a rejected probe flag still created cached work"
 
 
+def exercise_analysis_hierarchy_results_validate_before_analyzer_work():
+    """The shared cache treats model.get_hierarchy() as a collaborator result:
+    malformed hierarchy, atom or element objects must fail as ValueError before
+    ramalyze, rotalyze or reduce2 receives them."""
+    class Atoms(object):
+        def __init__(self, elements=()):
+            self._elements = elements
+        def extract_element(self):
+            return self._elements
+        def extract_i_seq(self):
+            return type("ISeqs", (), {"all_eq": lambda self, value: False})()
+        def size(self):
+            return len(self._elements)
+
+    class Hierarchy(object):
+        def __init__(self, atoms):
+            self._atoms = atoms
+        def atoms(self):
+            return self._atoms
+        def overall_counts(self):
+            return object()
+        def as_pdb_string(self, **kwargs):
+            return "ATOM\n"
+
+    class Model(object):
+        def __init__(self, hierarchy):
+            self._hierarchy = hierarchy
+        def get_hierarchy(self):
+            return self._hierarchy
+        def get_sites_cart(self):
+            return object()
+        def model_as_pdb(self):
+            return "ATOM\n"
+
+    malformed = (
+        Model(None),
+        Model(object()),
+        Model(Hierarchy(None)),
+        Model(Hierarchy(object())),
+    )
+    for bad_model in malformed:
+        shared = analysis.ModelAnalysis(bad_model)
+        for call in (shared.ramalyze, shared.rotalyze, shared._add_hydrogens):
+            with raises(ValueError):
+                call()
+        assert shared._cache == {}, "a malformed hierarchy created a cache entry"
+
+    for elements in ("C", ["C", 3]):
+        shared = analysis.ModelAnalysis(Model(Hierarchy(Atoms(elements))))
+        with raises(ValueError):
+            shared._add_hydrogens()
+        assert shared._cache == {}, "malformed atom elements created a cache entry"
+
+
 # -- what the sharing is for --------------------------------------------------
 
 

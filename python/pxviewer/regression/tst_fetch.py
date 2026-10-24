@@ -35,6 +35,7 @@ class FakeResponse:
     def __init__(self, payload, *, declare_length=True):
         self._payload = payload
         self._offset = 0
+        self.closed = False
         self.headers = {"Content-Length": str(len(payload))} if declare_length else {}
 
     def read(self, size=-1):
@@ -43,6 +44,9 @@ class FakeResponse:
         chunk = self._payload[self._offset:self._offset + size]
         self._offset += len(chunk)
         return chunk
+
+    def close(self):
+        self.closed = True
 
 
 class patched_fetch:
@@ -135,6 +139,60 @@ def exercise_a_failed_download_leaves_nothing_to_mistake_for_a_finished_one():
             leftovers = sorted(p.name for p in work.iterdir()) if hasattr(work, "iterdir") \
                 else os.listdir(str(work))
             assert not leftovers, "left %r behind" % (leftovers,)
+
+
+def exercise_streams_validate_and_close_before_leaving_state():
+    """A response must produce bytes and be closed; unsafe existing .part or
+    destination paths must fail before the download starts."""
+    responses = []
+
+    def malformed_chunk(*args, **kwargs):
+        response = type("BadResponse", (), {
+            "headers": {},
+            "read": lambda self, size=-1: "not bytes",
+            "close": lambda self: setattr(self, "closed", True)})()
+        response.closed = False
+        responses.append(response)
+        return response
+
+    with patched_fetch(malformed_chunk):
+        with tmp_dir() as work:
+            with raises(F.FetchError):
+                F.fetch_entry(entities=["model"], work_dir=work, pdb_id="9r04")
+            assert responses[0].closed
+            assert os.listdir(work) == []
+
+    calls = []
+    with patched_fetch(lambda *a, **k: calls.append(1) or FakeResponse(b"MODEL")):
+        with tmp_dir() as work:
+            outside = os.path.join(work, "outside")
+            with open(outside, "w") as handle:
+                handle.write("keep")
+            for staged_name in ("9r04.cif.part", "emd_1234.map.part2"):
+                link = os.path.join(work, staged_name)
+                os.symlink(outside, link)
+                entities = ["model"] if staged_name.startswith("9") else ["map"]
+                kwargs = {"pdb_id": "9r04"} if entities == ["model"] else \
+                    {"emdb_number": "1234"}
+                with raises(ValueError):
+                    F.fetch_entry(entities=entities, work_dir=work, **kwargs)
+                os.unlink(link)
+                assert open(outside).read() == "keep"
+            assert not calls, "an unsafe staging path still started a download"
+
+            destination_dir = os.path.join(work, "9r04.cif")
+            os.mkdir(destination_dir)
+            with raises(ValueError):
+                F.fetch_entry(entities=["model"], work_dir=work, pdb_id="9r04")
+            assert not calls
+
+            os.rmdir(destination_dir)
+            destination_link = os.path.join(work, "9r04.cif")
+            os.symlink(outside, destination_link)
+            out = F.fetch_entry(entities=["model"], work_dir=work, pdb_id="9r04")
+            assert calls
+            assert os.path.isfile(out["model"]) and not os.path.islink(out["model"])
+            assert open(outside).read() == "keep"
 
 
 def exercise_failures_say_which_file_and_what_to_do():

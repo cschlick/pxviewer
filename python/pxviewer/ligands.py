@@ -20,6 +20,7 @@ import math
 import os
 import shutil
 import tempfile
+from collections.abc import Mapping
 from typing import Any, List, Optional, Tuple
 
 import numpy as np
@@ -43,7 +44,8 @@ def _component_code(code: Any, *, required: bool = True,
     normalized = code.strip().upper()
     if required and not normalized:
         raise ValueError("ligand code must be a non-empty string")
-    if "\0" in normalized or any(c.isspace() for c in normalized):
+    if "\0" in normalized or "/" in normalized or "\\" in normalized \
+            or any(c.isspace() for c in normalized):
         raise ValueError(f"ligand code must be one CIF-safe token, got {code!r}")
     if max_length is not None and len(normalized) > max_length:
         raise ValueError(
@@ -74,7 +76,7 @@ def _center(value: Any) -> np.ndarray:
 
 
 def _finite_number(value: Any, label: str) -> float:
-    if isinstance(value, (bool, str, bytes)):
+    if isinstance(value, (bool, np.bool_, str, bytes)):
         raise ValueError(f"{label} must be a finite number, got {value!r}")
     try:
         number = float(value)
@@ -104,16 +106,120 @@ def _strict_bool(value: Any, label: str) -> bool:
     return value
 
 
-def _model(model: Any, label: str = "model") -> Any:
+def _model(model: Any, label: str = "model", extra_methods: tuple = ()) -> Any:
     return _require_interface(
         model,
         ("get_hierarchy", "get_sites_cart", "set_sites_cart", "crystal_symmetry",
-         "get_xray_structure"),
+         "get_xray_structure") + tuple(extra_methods),
         label)
 
 
+def _sequence(value: Any, label: str) -> list:
+    if isinstance(value, (str, bytes, Mapping)):
+        raise ValueError(f"{label} must be a sequence, got {value!r}")
+    try:
+        return list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence, got {value!r}") from exc
+
+
+def _text_list(value: Any, label: str) -> List[str]:
+    items = _sequence(value, label)
+    if not items or not all(
+            isinstance(item, str) and item.strip() and "\0" not in item
+            for item in items):
+        raise ValueError(f"{label} must contain non-empty strings")
+    return items
+
+
+def _coordinate_array(value: Any, label: str = "model sites") -> np.ndarray:
+    try:
+        array = np.asarray(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite (N, 3) coordinate array") from exc
+    if array.ndim != 2 or array.shape[1] != 3 or array.dtype.kind not in "iuf" \
+            or not np.isfinite(array).all():
+        raise ValueError(f"{label} must be a finite (N, 3) coordinate array")
+    return array
+
+
+def _sites_array(sites: Any, label: str = "model sites") -> np.ndarray:
+    sites = _require_interface(sites, ("as_numpy_array",), label)
+    return _coordinate_array(sites.as_numpy_array(), label)
+
+
+def _model_sites(model: Any) -> np.ndarray:
+    return _sites_array(model.get_sites_cart())
+
+
+def _unit_cell(model: Any) -> Any:
+    symmetry = model.crystal_symmetry()
+    if symmetry is None:
+        return None
+    symmetry = _require_interface(
+        symmetry, ("unit_cell", "space_group"), "crystal symmetry")
+    unit_cell = _require_interface(
+        symmetry.unit_cell(), ("parameters", "fractionalize"), "unit cell")
+    parameters = _sequence(unit_cell.parameters(), "unit cell parameters")
+    if len(parameters) != 6 or any(
+            isinstance(v, (bool, np.bool_)) for v in parameters) \
+            or not np.isfinite(np.asarray(parameters, dtype=float)).all():
+        raise ValueError("unit cell parameters must be six finite numbers")
+    return unit_cell
+
+
 def _map_data(map_data: Any) -> Any:
-    return _require_interface(map_data, ("all", "as_numpy_array"), "map data")
+    map_data = _require_interface(map_data, ("all", "as_numpy_array"), "map data")
+    values = _sequence(map_data.all(), "map dimensions")
+    if len(values) != 3:
+        raise ValueError("map dimensions must be three positive integers")
+    shape = []
+    for value in values:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError("map dimensions must be three positive integers")
+        try:
+            import operator
+            value = operator.index(value)
+        except TypeError as exc:
+            raise ValueError("map dimensions must be three positive integers") from exc
+        if value <= 0:
+            raise ValueError("map dimensions must be three positive integers")
+        shape.append(int(value))
+    array = np.asarray(map_data.as_numpy_array())
+    if array.ndim != 3 or tuple(array.shape) != tuple(shape) \
+            or array.dtype.kind not in "iuf" or not np.isfinite(array).all():
+        raise ValueError("map data must be a finite 3-D array matching its dimensions")
+    return map_data
+
+
+def _hierarchy(model: Any) -> Any:
+    hierarchy = _require_interface(
+        model.get_hierarchy(), ("atoms", "as_pdb_string"), "model hierarchy")
+    atoms = _require_interface(
+        hierarchy.atoms(), ("size", "__len__", "__getitem__"), "hierarchy atoms")
+    size = atoms.size()
+    if isinstance(size, (bool, np.bool_)):
+        raise ValueError("hierarchy atoms must report a nonnegative size")
+    try:
+        count = int(size)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("hierarchy atoms must report a nonnegative size") from exc
+    if count < 0:
+        raise ValueError("hierarchy atoms must report a nonnegative size")
+    return hierarchy
+
+
+def _restraint_objects(model: Any) -> list:
+    objects = _sequence(
+        model.get_restraint_objects() or [], "model restraint objects")
+    out = []
+    for item in objects:
+        pair = _sequence(item, "model restraint object")
+        if len(pair) != 2 or not isinstance(pair[0], str) or not pair[0] \
+                or "\0" in pair[0] or pair[1] is None:
+            raise ValueError("model restraint objects must be (filename, object) pairs")
+        out.append((pair[0], pair[1]))
+    return out
 
 
 def _monomer_root() -> Optional[str]:
@@ -152,15 +258,19 @@ def ideal_atoms(code: Any) -> Tuple[List[str], List[str], np.ndarray]:
         raise ValueError(f"no monomer '{code.upper()}' in the library")
     block = iotbx.cif.reader(file_path=path).model()[f"comp_{code.upper()}"]
     try:
-        names = list(block["_chem_comp_atom.atom_id"])
-        elements = list(block["_chem_comp_atom.type_symbol"])
+        names = _text_list(block["_chem_comp_atom.atom_id"], "monomer atom names")
+        elements = _text_list(
+            block["_chem_comp_atom.type_symbol"], "monomer element symbols")
         xyz = np.array(
             [[float(x), float(y), float(z)] for x, y, z in zip(
                 block["_chem_comp_atom.x"], block["_chem_comp_atom.y"],
                 block["_chem_comp_atom.z"])],
             dtype=float)
-    except KeyError as exc:  # pragma: no cover - malformed / coordinate-free entry
+    except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"monomer '{code.upper()}' has no ideal coordinates") from exc
+    if len(names) != len(elements) or xyz.shape != (len(names), 3) \
+            or not np.isfinite(xyz).all():
+        raise ValueError(f"monomer '{code.upper()}' has malformed ideal coordinates")
     return names, elements, xyz
 
 
@@ -240,7 +350,10 @@ def restraints_cif_text(model: Any) -> Optional[str]:
     """The geostd-style restraint CIF that built ``model``'s geometry, if one is carried
     (SMILES-derived ligands, and library ligands via :func:`build_ligand_model`). ``None``
     for an ordinary model whose restraints come from the library at large."""
-    return getattr(model, _RESTRAINTS_CIF_ATTR, None)
+    text = getattr(model, _RESTRAINTS_CIF_ATTR, None)
+    if text is not None and not isinstance(text, str):
+        raise ValueError("carried ligand restraints must be CIF text or None")
+    return text
 
 
 def _assemble_model(placed: np.ndarray, names: List[str], elements: List[str], code: str,
@@ -257,18 +370,28 @@ def _assemble_model(placed: np.ndarray, names: List[str], elements: List[str], c
     from . import cctbx_io
     import mmtbx.model
 
+    names = _text_list(names, "ligand atom names")
+    elements = _text_list(elements, "ligand element symbols")
+    if len(names) != len(elements):
+        raise ValueError("ligand atom names and elements must have the same length")
+    placed = _coordinate_array(placed, "ligand coordinates")
     n = len(names)
+    if placed.shape[0] != n:
+        raise ValueError("ligand coordinates must match their atom names")
     base = cctbx_io.model_from_sites(
         placed, elements=elements, names=names,
         resnames=[code] * n, chains=["A"] * n, resseqs=[900] * n,
         label=code, data_manager=data_manager)
+    _model(base, "assembled model", ("crystal_symmetry",))
     model = mmtbx.model.manager(
         model_input=None,
         pdb_hierarchy=base.get_hierarchy(),
         crystal_symmetry=crystal_symmetry or base.crystal_symmetry(),
         restraint_objects=restraint_objects,
         log=None)
+    _model(model, "assembled model", ("process",))
     model.process(make_restraints=True)
+    _model(model, "assembled model")
     return model
 
 
@@ -301,9 +424,14 @@ def _smiles_restraints(smiles: str, code: str
         pass
 
     conf = mol.GetConformer()
-    xyz = np.array([[conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y,
-                     conf.GetAtomPosition(i).z] for i in range(mol.GetNumAtoms())])
-    elements = [a.GetSymbol() for a in mol.GetAtoms()]
+    xyz = _coordinate_array(
+        np.array([[conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y,
+                   conf.GetAtomPosition(i).z] for i in range(mol.GetNumAtoms())]),
+        "embedded ligand coordinates")
+    elements = _text_list(
+        [a.GetSymbol() for a in mol.GetAtoms()], "embedded ligand elements")
+    if xyz.shape[0] != len(elements):
+        raise ValueError("rdkit produced mismatched ligand coordinates and elements")
     # Unique PDB-style names: element symbol + a per-element running index (C1, C2, O1…).
     counts: dict = {}
     names = []
@@ -509,14 +637,19 @@ def coarse_orient(model: Any, map_data: Any, *, step_deg: int = 30) -> Any:
     from cctbx.array_family import flex
     from scitbx.math import euler_angles
 
-    unit_cell = model.crystal_symmetry().unit_cell()
+    unit_cell = _unit_cell(model)
+    if unit_cell is None:
+        raise ValueError("ligand orientation needs a model with crystal symmetry")
     sites = model.get_sites_cart()
-    centered = sites.as_numpy_array() - sites.as_numpy_array().mean(axis=0)
-    center = sites.as_numpy_array().mean(axis=0)
+    sites_xyz = _sites_array(sites)
+    centered = sites_xyz - sites_xyz.mean(axis=0)
+    center = sites_xyz.mean(axis=0)
 
     def score(sc):
-        return maptbx.real_space_target_simple(
+        value = maptbx.real_space_target_simple(
             unit_cell=unit_cell, density_map=map_data, sites_cart=sc)
+        value = _finite_number(value, "orientation score")
+        return value
 
     best_score, best_sites = score(sites), sites  # baseline: leave it as placed
     for a in range(0, 360, step_deg):
@@ -547,8 +680,16 @@ def fit_into_density(model: Any, map_data: Any, *, resolution: float = 3.0,
     fitted sites as an ``(N, 3)`` numpy array (also written back onto ``model``). No
     boxing needed.
     """
-    model = _model(model)
+    model = _model(model, extra_methods=("get_restraints_manager",))
     map_data = _map_data(map_data)
+    hierarchy = _hierarchy(model)
+    xray_structure = _require_interface(
+        model.get_xray_structure(), ("sites_cart",), "xray structure")
+    restraints = model.get_restraints_manager()
+    if restraints is None or getattr(restraints, "geometry", None) is None:
+        raise ValueError("restraints manager must provide a geometry")
+    if _unit_cell(model) is None:
+        raise ValueError("ligand fitting needs a model with crystal symmetry")
     resolution = _finite_number(resolution, "ligand fit resolution")
     if resolution <= 0:
         raise ValueError("ligand fit resolution must be positive")
@@ -568,10 +709,10 @@ def fit_into_density(model: Any, map_data: Any, *, resolution: float = 3.0,
     try:
         os.chdir(tmp)
         ear = explode_and_refine.run(
-            xray_structure=model.get_xray_structure(),
-            pdb_hierarchy=model.get_hierarchy(),
+            xray_structure=xray_structure,
+            pdb_hierarchy=hierarchy,
             map_data=map_data,
-            restraints_manager=model.get_restraints_manager(),
+            restraints_manager=restraints,
             resolution=resolution,
             number_of_trials=number_of_trials,
             nproc=nproc,
@@ -585,9 +726,15 @@ def fit_into_density(model: Any, map_data: Any, *, resolution: float = 3.0,
     finally:
         os.chdir(cwd)
         shutil.rmtree(tmp, ignore_errors=True)
-    sites = ear.xray_structure.sites_cart()
+    ear_xray = _require_interface(
+        getattr(ear, "xray_structure", None), ("sites_cart",),
+        "ligand fit result")
+    sites = ear_xray.sites_cart()
+    result = _sites_array(sites, "ligand fit sites")
+    if result.shape != _model_sites(model).shape:
+        raise ValueError("ligand fit result changed the atom count")
     model.set_sites_cart(sites)
-    return np.asarray(sites)
+    return result
 
 
 # -- ligands the monomer library does not know --------------------------------
@@ -613,22 +760,27 @@ def unknown_ligands(model: Any) -> List[dict]:
     Empty when the model interprets cleanly, which is the usual case and costs one
     interpretation pass to establish.
     """
-    model = _model(model)
+    model = _model(model, extra_methods=("get_restraint_objects",))
+    hierarchy = _hierarchy(model)
+    _unit_cell(model)
+    pdb_text = hierarchy.as_pdb_string(
+        crystal_symmetry=model.crystal_symmetry())
+    if not isinstance(pdb_text, str) or not pdb_text.strip() or "\0" in pdb_text:
+        raise ValueError("model hierarchy must serialize to non-empty PDB text")
 
     import mmtbx.monomer_library.pdb_interpretation as pdb_interpretation
     import mmtbx.monomer_library.server
 
     import iotbx.pdb
 
-    hierarchy = model.get_hierarchy()
     pdb_inp = iotbx.pdb.input(
         source_info=None,
-        lines=hierarchy.as_pdb_string(crystal_symmetry=model.crystal_symmetry()).splitlines())
+        lines=pdb_text.splitlines())
 
     # Any dictionary the model already carries is registered first, or a ligand that has
     # just been given restraints would be reported as still needing them.
     mon_lib_srv = mmtbx.monomer_library.server.server()
-    for file_name, cif_object in (model.get_restraint_objects() or []):
+    for file_name, cif_object in _restraint_objects(model):
         try:
             mon_lib_srv.process_cif_object(cif_object, file_name=file_name)
         except Exception:  # pragma: no cover - a dictionary cctbx will reject anyway
@@ -640,24 +792,45 @@ def unknown_ligands(model: Any) -> List[dict]:
             ener_lib=mmtbx.monomer_library.server.ener_lib(),
             pdb_inp=pdb_inp,
             log=devnull)
-    chain_proxies = processed.all_chain_proxies
-    registry = chain_proxies.nonbonded_energy_type_registry
-    atoms = registry.get_unknown_atoms(chain_proxies.pdb_atoms, return_iseqs=True)
-    if atoms is None or not len(atoms):
+    chain_proxies = getattr(processed, "all_chain_proxies", None)
+    registry = getattr(chain_proxies, "nonbonded_energy_type_registry", None)
+    pdb_atoms = getattr(chain_proxies, "pdb_atoms", None)
+    if registry is None or pdb_atoms is None or not callable(
+            getattr(registry, "get_unknown_atoms", None)):
+        raise ValueError("ligand interpretation returned malformed chain proxies")
+    raw_atoms = _sequence(
+        registry.get_unknown_atoms(pdb_atoms, return_iseqs=True) or [],
+        "unknown atom indices")
+    atoms = []
+    for index in raw_atoms:
+        if isinstance(index, (bool, np.bool_)):
+            raise ValueError("unknown atom indices must be integers")
+        try:
+            import operator
+            atoms.append(int(operator.index(index)))
+        except TypeError as exc:
+            raise ValueError("unknown atom indices must be integers") from exc
+    if not atoms:
         return []
 
     # The registry flags the atoms it could not type, which is usually only part of the
     # residue -- hydrogens often type fine while their heavy atoms do not. A dictionary
     # has to describe the whole residue, and perceiving chemistry from a subset of a
     # molecule fails outright, so each flagged atom is widened to its whole atom group.
-    hierarchy_atoms = model.get_hierarchy().atoms()
+    hierarchy_atoms = hierarchy.atoms()
+    if min(atoms) < 0 or max(atoms) >= int(hierarchy_atoms.size()):
+        raise ValueError("unknown atom index outside the model")
     grouped: dict = {}
     for i_seq in atoms:
         group = hierarchy_atoms[int(i_seq)].parent()
         residue = group.parent()
-        key = (residue.parent().id.strip(), residue.resseq.strip(), group.resname.strip())
-        grouped.setdefault(key, set()).update(
-            int(a.i_seq) for a in group.atoms())
+        try:
+            key = (residue.parent().id.strip(), residue.resseq.strip(),
+                   group.resname.strip())
+            i_seqs = [int(a.i_seq) for a in group.atoms()]
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise ValueError("model hierarchy returned malformed residue atoms") from exc
+        grouped.setdefault(key, set()).update(i_seqs)
     return [{"chain": chain, "resseq": resseq, "code": code,
              "i_seqs": sorted(i_seqs), "n_atoms": len(i_seqs)}
             for (chain, resseq, code), i_seqs in sorted(grouped.items())]
@@ -679,9 +852,11 @@ def restraints_from_residue(model: Any, i_seqs: List[int], code: str) -> Tuple[s
     The names in the dictionary are the model's own, so cctbx matches the two without the
     caller renaming anything.
     """
-    model = _model(model)
+    model = _model(model, extra_methods=("select",))
+    hierarchy = _hierarchy(model)
+    hierarchy_atoms = hierarchy.atoms()
     code = _component_code(code)
-    if isinstance(i_seqs, (str, bytes)):
+    if isinstance(i_seqs, (str, bytes, Mapping)):
         raise ValueError("ligand atom indices must be a sequence of integers")
     try:
         raw_indices = list(i_seqs)
@@ -698,8 +873,7 @@ def restraints_from_residue(model: Any, i_seqs: List[int], code: str) -> Tuple[s
             raise ValueError("ligand atom indices must be integers") from exc
     if not selected:
         raise ValueError("no atoms given for %s" % code)
-    hierarchy_atoms = model.get_hierarchy().atoms()
-    if min(selected) < 0 or max(selected) >= hierarchy_atoms.size():
+    if min(selected) < 0 or max(selected) >= int(hierarchy_atoms.size()):
         raise ValueError("ligand atom index outside the model")
     if len(set(selected)) != len(selected):
         raise ValueError("ligand atom indices must be unique")
@@ -729,12 +903,21 @@ def restraints_from_residue(model: Any, i_seqs: List[int], code: str) -> Tuple[s
     except Exception:  # pragma: no cover - force field simply not parameterized
         pass
 
-    names = [hierarchy_atoms[i].name.strip() for i in selected]
-    elements = [hierarchy_atoms[i].element.strip() for i in selected]
+    names = _text_list(
+        [hierarchy_atoms[i].name.strip() for i in selected],
+        "selected ligand atom names")
+    elements = _text_list(
+        [hierarchy_atoms[i].element.strip() for i in selected],
+        "selected ligand elements")
     conformer = ideal.GetConformer()
-    xyz = np.array([[conformer.GetAtomPosition(i).x, conformer.GetAtomPosition(i).y,
-                     conformer.GetAtomPosition(i).z]
-                    for i in range(ideal.GetNumAtoms())])
+    xyz = _coordinate_array(
+        np.array([[conformer.GetAtomPosition(i).x,
+                   conformer.GetAtomPosition(i).y,
+                   conformer.GetAtomPosition(i).z]
+                  for i in range(ideal.GetNumAtoms())]),
+        "ideal ligand coordinates")
+    if xyz.shape[0] != len(names):
+        raise ValueError("rdkit produced a different ligand atom count")
 
     provenance = _rdkit_provenance(ideal, smiles)
     provenance["derived_from"] = "model coordinates (bond perception)"
@@ -751,8 +934,15 @@ def _residue_pdb_block(model: Any, i_seqs: List[int]) -> str:
     """
     from scitbx.array_family import flex
 
-    selected = model.select(flex.size_t([int(i) for i in i_seqs]))
-    return selected.get_hierarchy().as_pdb_string()
+    selected = _require_interface(
+        model.select(flex.size_t([int(i) for i in i_seqs])),
+        ("get_hierarchy",), "selected ligand model")
+    hierarchy = _require_interface(
+        selected.get_hierarchy(), ("as_pdb_string",), "selected ligand hierarchy")
+    text = hierarchy.as_pdb_string()
+    if not isinstance(text, str) or not text.strip() or "\0" in text:
+        raise ValueError("selected ligand must serialize to non-empty PDB text")
+    return text
 
 
 def apply_generated_restraints(model: Any, dictionaries: dict) -> None:
@@ -766,16 +956,17 @@ def apply_generated_restraints(model: Any, dictionaries: dict) -> None:
 
     model = _require_interface(
         model, ("get_restraint_objects", "set_restraint_objects"), "model")
-    if not isinstance(dictionaries, dict) or not dictionaries:
+    if not isinstance(dictionaries, Mapping) or not dictionaries:
         raise ValueError("generated restraints must be a non-empty code->CIF mapping")
     parsed = []
-    for code, cif_text in sorted(dictionaries.items()):
-        code = _component_code(code)
+    for raw_code, cif_text in dictionaries.items():
+        code = _component_code(raw_code)
         if not isinstance(cif_text, str) or not cif_text.strip():
             raise ValueError(f"restraints for {code} must be non-empty CIF text")
         parsed.append((code, iotbx.cif.reader(input_string=cif_text).model()))
+    parsed.sort(key=lambda item: item[0])
 
-    existing = list(model.get_restraint_objects() or [])
+    existing = _restraint_objects(model)
     known = {name for name, _obj in existing}
     for code, cif_object in parsed:
         filename = "%s.cif" % code

@@ -47,8 +47,16 @@ def _numeric_column(value, label: str, dtype, *, integer: bool = False) -> np.nd
         raise ValueError(f"{label} must contain real numbers")
     if not np.isfinite(array).all():
         raise ValueError(f"{label} must contain only finite values")
-    if integer and array.size and not np.equal(array, np.floor(array)).all():
-        raise ValueError(f"{label} must contain integer values")
+    if array.size:
+        target = np.dtype(dtype)
+        if integer:
+            if not np.equal(array, np.floor(array)).all():
+                raise ValueError(f"{label} must contain integer values")
+            limits = np.iinfo(target)
+        else:
+            limits = np.finfo(target)
+        if array.min() < limits.min or array.max() > limits.max:
+            raise ValueError(f"{label} values do not fit the wire type")
     return np.asarray(array, dtype=dtype)
 
 

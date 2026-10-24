@@ -181,7 +181,19 @@ def exercise_reflection_factories_and_labels_validate_first():
     from pxviewer.reflections import (ReflectionData, is_difference_map,
                                       root_label)
 
-    array = object()
+    class Info(object):
+        def label_string(self): return "A"
+
+    class Symmetry(object):
+        def unit_cell(self): return object()
+        def space_group(self): return object()
+
+    array = type("MillerArray", (), {
+        "info": lambda self: Info(),
+        "crystal_symmetry": lambda self: Symmetry(),
+        "d_max_min": lambda self: (10.0, 2.0),
+        "size": lambda self: 1,
+    })()
     with tmp_dir() as work:
         directory = os.path.join(work, "dir")
         os.mkdir(directory)
@@ -192,6 +204,7 @@ def exercise_reflection_factories_and_labels_validate_first():
             lambda: ReflectionData(3, ["A"]),
             lambda: ReflectionData("ABC", ["A"]),
             lambda: ReflectionData({"a": array}, ["A"]),
+            lambda: ReflectionData([object()], ["A"]),
             lambda: ReflectionData([array], None),
             lambda: ReflectionData([array], "A"),
             lambda: ReflectionData([array], [None]),
@@ -240,6 +253,8 @@ def exercise_map_calls_validate_before_the_expensive_work():
             lambda: map_from_coefficients(3),
             lambda: map_from_coefficients(coefficients, resolution_factor=None),
             lambda: map_from_coefficients(coefficients, resolution_factor=True),
+            lambda: map_from_coefficients(
+                coefficients, resolution_factor=np.bool_(True)),
             lambda: map_from_coefficients(coefficients, resolution_factor="1/3"),
             lambda: map_from_coefficients(coefficients, resolution_factor=float("nan")),
             lambda: map_from_coefficients(coefficients, resolution_factor=0),
@@ -262,6 +277,7 @@ def exercise_map_calls_validate_before_the_expensive_work():
             lambda: phased_maps(model, path, map_types=["nonsense"]),
             lambda: phased_maps(model, path, resolution_factor=None),
             lambda: phased_maps(model, path, resolution_factor=True),
+            lambda: phased_maps(model, path, resolution_factor=np.bool_(True)),
             lambda: phased_maps(model, path, resolution_factor="1/3"),
             lambda: phased_maps(model, path, resolution_factor=float("nan")),
             lambda: phased_maps(model, path, resolution_factor=0),
@@ -300,6 +316,88 @@ def exercise_map_calls_validate_before_the_expensive_work():
                 call()
         assert live.recompute(sites_cart=sites).map_data().all()
         assert live.recompute_local(tuple(sites[0]), radius=3.0).map_data().all()
+
+
+def exercise_reflection_result_boundaries():
+    """Malformed DataManager, miller-array, FFT and fmodel results fail as
+    ValueError instead of being read as empty metadata or reaching the next
+    collaborator."""
+    from pxviewer.cctbx_io import read_model
+    from pxviewer.reflections import (LiveDifferenceMap, ReflectionData,
+                                      map_from_coefficients, phased_maps)
+
+    class Info(object):
+        def __init__(self, label="A"): self._label = label
+        def label_string(self): return self._label
+
+    class Symmetry(object):
+        def unit_cell(self): return object()
+        def space_group(self): return object()
+
+    class Array(object):
+        def info(self): return Info()
+        def crystal_symmetry(self): return Symmetry()
+        def d_max_min(self): return (10.0, 2.0)
+        def size(self): return 1
+
+    bad_info = type("BadInfo", (), {
+        "info": lambda self: object(),
+        "crystal_symmetry": Array.crystal_symmetry,
+        "d_max_min": Array.d_max_min,
+        "size": Array.size})()
+    with raises(ValueError):
+        ReflectionData([bad_info], ["A"], ["A"]).map_coefficient_arrays()
+
+    bad_symmetry = type("BadSymmetry", (), {
+        "info": Array.info,
+        "crystal_symmetry": lambda self: object(),
+        "d_max_min": Array.d_max_min,
+        "size": Array.size})()
+    with raises(ValueError):
+        ReflectionData([bad_symmetry], ["A"]).crystal_symmetry
+
+    for size in (True, "many", -1):
+        bad_size = type("BadSize", (), {
+            "info": Array.info,
+            "crystal_symmetry": Array.crystal_symmetry,
+            "d_max_min": Array.d_max_min,
+            "size": lambda self, value=size: value})()
+        with raises(ValueError):
+            ReflectionData([bad_size], ["A"]).n_reflections
+
+    bad_range = type("BadRange", (), {
+        "info": Array.info,
+        "crystal_symmetry": Array.crystal_symmetry,
+        "d_max_min": lambda self: (2.0, 10.0),
+        "size": Array.size})()
+    with raises(ValueError):
+        ReflectionData([bad_range], ["A"]).resolution_range
+
+    class BadCoefficients(object):
+        def crystal_symmetry(self): return Symmetry()
+        def fft_map(self, **kwargs): return object()
+
+    with raises(ValueError):
+        map_from_coefficients(BadCoefficients())
+
+    class DataManager(object):
+        def __init__(self, fmodel): self._fmodel = fmodel
+        def add_model(self, name, model): pass
+        def process_miller_array_file(self, path): pass
+        def get_fmodel(self, **kwargs): return self._fmodel
+
+    model = read_model(MODEL)
+    with tmp_dir() as work:
+        path = os.path.join(work, "empty.mtz")
+        open(path, "w").close()
+        for call in (
+            lambda: phased_maps(
+                model, path, data_manager=DataManager(object())),
+            lambda: LiveDifferenceMap(
+                model, path, data_manager=DataManager(object())),
+        ):
+            with raises(ValueError):
+                call()
 
 
 def run():

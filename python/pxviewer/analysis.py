@@ -20,6 +20,7 @@ scoring them on a model without hydrogens misses most of them (52 flagged atoms 
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Callable
 
 import numpy as np
@@ -39,6 +40,36 @@ def _data_manager(value: Any) -> Any:
     if not callable(getattr(value, "add_model", None)):
         raise ValueError("data_manager must provide add_model()")
     return value
+
+
+def _hierarchy(model: Any) -> Any:
+    hierarchy = model.get_hierarchy()
+    if hierarchy is None or not all(
+            callable(getattr(hierarchy, name, None))
+            for name in ("atoms", "overall_counts", "as_pdb_string")):
+        raise ValueError("model hierarchy must provide atoms(), overall_counts() "
+                         "and as_pdb_string()")
+    atoms = hierarchy.atoms()
+    if atoms is None or not all(callable(getattr(atoms, name, None)) for name in (
+            "extract_element", "extract_i_seq", "size")):
+        raise ValueError("model hierarchy atoms must provide extract_element(), "
+                         "extract_i_seq() and size()")
+    i_seqs = atoms.extract_i_seq()
+    if i_seqs is None or not callable(getattr(i_seqs, "all_eq", None)):
+        raise ValueError("model hierarchy atom indices must provide all_eq()")
+    return hierarchy
+
+
+def _element_symbols(value: Any) -> list:
+    if isinstance(value, (str, bytes, Mapping)):
+        raise ValueError("atom elements must be a sequence of strings")
+    try:
+        elements = list(value)
+    except TypeError as exc:
+        raise ValueError("atom elements must be a sequence of strings") from exc
+    if not all(isinstance(element, str) for element in elements):
+        raise ValueError("atom elements must contain only strings")
+    return elements
 
 
 def _strict_bool(value: Any, label: str) -> bool:
@@ -71,7 +102,7 @@ class ModelAnalysis:
 
         return self._memo(
             "ramalyze",
-            lambda: ramalyze(pdb_hierarchy=self.model.get_hierarchy(), outliers_only=False))
+            lambda: ramalyze(pdb_hierarchy=_hierarchy(self.model), outliers_only=False))
 
     def rotalyze(self) -> Any:
         """The full rotalyze result (all residues, not outliers-only)."""
@@ -79,7 +110,7 @@ class ModelAnalysis:
 
         return self._memo(
             "rotalyze",
-            lambda: rotalyze(pdb_hierarchy=self.model.get_hierarchy(), outliers_only=False))
+            lambda: rotalyze(pdb_hierarchy=_hierarchy(self.model), outliers_only=False))
 
     def hydrogenated(self) -> Any:
         """This model with explicit hydrogens added by reduce2 — memoized, because it is one of
@@ -95,7 +126,7 @@ class ModelAnalysis:
     def _add_hydrogens(self) -> Any:
         from .hydrogens import add_hydrogens, hydrogens_available
 
-        elements = self.model.get_hierarchy().atoms().extract_element()
+        elements = _element_symbols(_hierarchy(self.model).atoms().extract_element())
         if any(e.strip().upper() in ("H", "D") for e in elements):
             return self.model            # already hydrogenated; nothing to do
         if not hydrogens_available():

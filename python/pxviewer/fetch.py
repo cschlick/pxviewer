@@ -145,30 +145,47 @@ def _content_length(response) -> Optional[int]:
     the header would describe the compressed size anyway, not what we are about to write.
     """
     headers = getattr(response, "headers", None)
-    if headers is None:
+    if headers is None or not callable(getattr(headers, "get", None)):
         return None
     try:
         value = headers.get("Content-Length")
-        return int(value) if value else None
+        parsed = int(value) if value else None
+        return parsed if parsed is None or parsed >= 0 else None
     except (TypeError, ValueError):
         return None
 
 
+def _staging_path(path: Path) -> Path:
+    if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+        raise ValueError(f"download staging path is not a regular file: {path}")
+    return path
+
+
 def _stream_to_file(response, path: Path, *, entity: str, progress: Optional[ProgressFn]):
     """Copy ``response`` to ``path`` in chunks, reporting progress. Returns bytes written."""
+    if not callable(getattr(response, "read", None)):
+        raise ValueError("download response must provide read()")
+    path = _staging_path(path)
     total = _content_length(response)
     done = 0
-    if progress:
-        progress(entity, "downloading", 0, total)
-    with open(path, "wb") as handle:
-        while True:
-            chunk = response.read(_CHUNK)
-            if not chunk:
-                break
-            handle.write(chunk)
-            done += len(chunk)
-            if progress:
-                progress(entity, "downloading", done, total)
+    try:
+        if progress:
+            progress(entity, "downloading", 0, total)
+        with open(path, "wb") as handle:
+            while True:
+                chunk = response.read(_CHUNK)
+                if not chunk:
+                    break
+                if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                    raise ValueError("download response must produce bytes")
+                handle.write(chunk)
+                done += len(chunk)
+                if progress:
+                    progress(entity, "downloading", done, total)
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
     return done
 
 # Our entity keys -> (iotbx.pdb.fetch entity name, filename template). The templates use
@@ -398,7 +415,8 @@ def fetch_entry(
         filename = filename_tpl.format(pdb=pdb_id, emdb=emdb_number)
         path = work_dir / filename
 
-        if reuse_existing and path.is_file() and path.stat().st_size > 0:
+        if reuse_existing and path.is_file() and not path.is_symlink() \
+                and path.stat().st_size > 0:
             if progress:
                 size = path.stat().st_size
                 progress(entity, "cached", size, size)
@@ -406,6 +424,8 @@ def fetch_entry(
                 print(f"reusing {entity} <- {path}", file=log)
             out[entity] = path
             continue
+        if os.path.lexists(path) and not path.is_file() and not path.is_symlink():
+            raise ValueError(f"download destination is not a regular file: {path}")
 
         url = None
         try:
@@ -415,7 +435,10 @@ def fetch_entry(
         except Exception:
             pass  # only used to make an error message better
 
-        part = path.with_name(path.name + ".part")
+        part = _staging_path(path.with_name(path.name + ".part"))
+        unpacked = path.with_name(path.name + ".part2")
+        if entity in _EM_ENTITIES:
+            unpacked = _staging_path(unpacked)
         try:
             response = F.fetch(pdb_id or _EMDB_ONLY_PDB_ID, entity=iotbx_name,
                                mirror=mirror, emdb_number=emdb_number)
@@ -426,7 +449,6 @@ def fetch_entry(
             if entity in _EM_ENTITIES:
                 if progress:
                     progress(entity, "decompressing", 0, None)
-                unpacked = path.with_name(path.name + ".part2")
                 try:
                     with gzip.open(part, "rb") as src, open(unpacked, "wb") as dst:
                         shutil.copyfileobj(src, dst, _CHUNK)
