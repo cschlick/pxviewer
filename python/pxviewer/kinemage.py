@@ -74,7 +74,12 @@ def _parse_point(chunk: str):
             if not math.isfinite(radius) or radius <= 0:
                 raise ValueError(f"kinemage ball radius must be positive: {tok!r}")
         elif tok.startswith("width="):
-            continue
+            try:
+                width = int(tok.split("=", 1)[1])
+            except ValueError as exc:
+                raise ValueError(f"kinemage point width must be an integer: {tok!r}") from exc
+            if width <= 0:
+                raise ValueError(f"kinemage point width must be positive: {tok!r}")
         elif tok in _FLAGS:
             flags.add(tok)
         else:
@@ -83,6 +88,9 @@ def _parse_point(chunk: str):
             except ValueError:
                 if tok.lower() in _KIN_COLORS:
                     color = _KIN_COLORS[tok.lower()]
+                else:
+                    raise ValueError(
+                        f"kinemage point has an unknown token: {tok!r}") from None
     if coords and len(coords) != 3:
         raise ValueError(f"kinemage point needs three coordinates, got {coords!r}")
     if any(not math.isfinite(c) for c in coords):
@@ -93,10 +101,14 @@ def _parse_point(chunk: str):
 
 def _points_in_line(line: str):
     """Yield (flags, xyz, radius, color) for every ``{label} … x y z`` point."""
-    for chunk in _POINT_RE.findall(line):
+    chunks = _POINT_RE.findall(line)
+    if not chunks:
+        raise ValueError(f"kinemage point line has no labeled point: {line!r}")
+    for chunk in chunks:
         flags, xyz, radius, color = _parse_point(chunk)
-        if xyz is not None:
-            yield flags, xyz, radius, color
+        if xyz is None:
+            raise ValueError(f"kinemage point is missing coordinates: {line!r}")
+        yield flags, xyz, radius, color
 
 
 def _resolve_colors(points, header_color):
@@ -147,6 +159,8 @@ def parse_kinemage(text: str) -> List[dict]:
 
     if not isinstance(text, str):
         raise ValueError(f"kinemage markup must be text, got {text!r}")
+    if any((ord(c) < 32 and c not in "\t\n\r") or ord(c) == 127 for c in text):
+        raise ValueError("kinemage markup must not contain control characters")
     prims: List[dict] = []
     kind = None
     name = ""

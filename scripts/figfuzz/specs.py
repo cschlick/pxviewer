@@ -1974,6 +1974,42 @@ def corpus(data_dir, seed=0):
               "validator selections. Bad inputs must fail before analyzer "
               "work or misleading output.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("aj01-model-helper-boundaries", "Model helper boundaries",
+              "Exercise cctbx_io model helpers with malformed models, "
+              "hierarchies and attribute owners. Bad inputs must fail "
+              "explicitly before being treated as valid empty structures.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aj02-model-io-boundaries", "Model I/O boundaries",
+              "Exercise read/load/attribute/model-data boundaries with "
+              "malformed data managers, models, arrays and output paths. Bad "
+              "inputs must fail before file reads, mmCIF generation or writes.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aj03-volume-stage-boundaries", "Volume stage boundaries",
+              "Exercise create_volume_file_view with malformed inputs, unsafe "
+              "output names, symlinks and interrupted writes. Bad inputs must "
+              "fail before copies or scene replacement.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aj04-kinemage-boundaries", "Kinemage boundaries",
+              "Exercise kinemage parsing with NUL/control text, malformed "
+              "headers, unknown point tokens and invalid geometry. Bad text "
+              "must fail explicitly rather than being silently skipped.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aj05-edit-boundaries", "Edit boundaries",
+              "Exercise restraint-edit selections and hierarchy collaborators "
+              "with malformed objects, newline injection and bad atom state. "
+              "Bad inputs must fail before PHIL generation or restraint use.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aj06-geometry-boundaries", "Geometry boundaries",
+              "Exercise geometry restraint construction and accessors with "
+              "malformed models, restraints, sites, proxies and selections. "
+              "Bad inputs must fail before proxy reads or table output.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

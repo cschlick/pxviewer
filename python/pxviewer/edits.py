@@ -127,8 +127,9 @@ def _sequence(value: Any, label: str) -> list:
 
 
 def _text(value: Any, label: str) -> str:
-    if not isinstance(value, str) or not value or "\0" in value:
-        raise ValueError(f"{label} must be a non-empty string, got {value!r}")
+    if (not isinstance(value, str) or not value or "\0" in value
+            or any(ord(c) < 32 or ord(c) == 127 for c in value)):
+        raise ValueError(f"{label} must be a non-empty string without control characters, got {value!r}")
     return value
 
 
@@ -185,12 +186,15 @@ def edits_from_phil(text: str, model: Any = None) -> Any:
     planarity restraints were counted and discarded. The file the user wrote is now handed
     to cctbx as-is and the proxies fall out of it normally.
     """
-    import iotbx.phil
-
-    if not isinstance(text, str) or "\0" in text:
+    if (not isinstance(text, str) or "\0" in text
+            or any((ord(c) < 32 and c not in "\t\n\r") or ord(c) == 127
+                   for c in text)):
         raise ValueError(f"edits PHIL must be text, got {text!r}")
     if model is not None:
         model = _model(model)
+
+    import iotbx.phil
+
     master = _master_scope(model) if model is not None else _standalone_master()
     extracted = master.fetch(sources=[iotbx.phil.parse(text)]).extract()
     return extracted.geometry_restraints.edits
@@ -263,7 +267,7 @@ def selections_of(kind: str, obj: Any) -> List[str]:
     selections = [getattr(obj, f) for f in fields]
     if any(not isinstance(s, str) or not s.strip() for s in selections):
         raise ValueError(f"{kind} edit has an empty atom selection")
-    return selections
+    return [_text(s, f"{kind} atom selection") for s in selections]
 
 
 def summarize(kind: str, obj: Any) -> str:
@@ -402,13 +406,16 @@ def edits_as_phil(scope: Any, model: Any = None) -> str:
     diff = master.fetch_diff(source=master.format(python_object=params))
     block = diff.get_without_substitution("geometry_restraints.edits")
     block = block[0] if isinstance(block, list) else block
+    text = _require_interface(block, ("as_str",), "edits PHIL block").as_str()
+    if not isinstance(text, str) or not text:
+        raise ValueError("edits PHIL serialization did not produce text")
     return "\n".join([
         "# Custom geometry-restraints edits, written by pxviewer.",
         "# Bond/angle/dihedral restraints added on top of the monomer-library defaults \u2014",
         "# e.g. a covalent-ligand link or metal coordination the library does not know.",
         "# Read by cctbx/phenix (refinement.geometry_restraints.edits) and by pxviewer.",
         "geometry_restraints {",
-        block.as_str().rstrip(),
+        text.rstrip(),
         "}",
         "",
     ])
@@ -434,25 +441,44 @@ def selection_for_atom(model: Any, atom_index: int) -> str:
     """A cctbx atom-selection string uniquely naming one atom of ``model`` — chain, residue
     and atom name (plus altloc if any) — for authoring an edit from a picked atom."""
     model = _require_interface(model, ("get_hierarchy",), "model")
-    atoms = model.get_hierarchy().atoms()
+    hierarchy = _require_interface(model.get_hierarchy(), ("atoms",), "model hierarchy")
+    atoms = _require_interface(
+        hierarchy.atoms(), ("size", "__getitem__"), "model atoms")
     if isinstance(atom_index, (bool, np.bool_)):
         raise ValueError(f"atom index must be an integer, got {atom_index!r}")
     try:
         atom_index = operator.index(atom_index)
     except TypeError as exc:
         raise ValueError(f"atom index must be an integer, got {atom_index!r}") from exc
-    if not 0 <= atom_index < atoms.size():
+    size = atoms.size()
+    if isinstance(size, (bool, np.bool_)) or not isinstance(size, (int, np.integer)) or size < 0:
+        raise ValueError("model atoms must report a non-negative size")
+    if not 0 <= atom_index < size:
         raise IndexError(f"no atom at index {atom_index}")
     atom = atoms[atom_index]
-    ag = atom.parent()             # atom_group: resname, altloc
-    rg = ag.parent()               # residue_group: resseq, icode
-    chain = rg.parent()            # chain: id
-    terms = [f"chain {chain.id.strip() or 'A'}",
-             f"resseq {rg.resseq.strip()}",
-             f"name {atom.name.strip()}"]
-    if ag.altloc.strip():
-        terms.append(f"altloc {ag.altloc.strip()}")
-    icode = rg.icode.strip()
+    try:
+        ag = atom.parent()             # atom_group: resname, altloc
+        rg = ag.parent()               # residue_group: resseq, icode
+        chain = rg.parent()            # chain: id
+        chain_id = chain.id.strip() or "A"
+        resseq = rg.resseq.strip()
+        atom_name = atom.name.strip()
+        altloc = ag.altloc.strip()
+        icode = rg.icode.strip()
+    except (AttributeError, TypeError) as exc:
+        raise ValueError("model atom does not provide selection labels") from exc
+    for label, text in (("chain", chain_id), ("resseq", resseq),
+                        ("atom name", atom_name), ("altloc", altloc),
+                        ("icode", icode)):
+        if label in ("chain", "resseq", "atom name") and not text:
+            raise ValueError(f"model atom has no {label} label")
+        if text:
+            _text(text, f"model atom {label} label")
+            if any(c.isspace() for c in text):
+                raise ValueError(f"model atom {label} label must be a single token")
+    terms = [f"chain {chain_id}", f"resseq {resseq}", f"name {atom_name}"]
+    if altloc:
+        terms.append(f"altloc {altloc}")
     if icode:
         terms.append(f"icode {icode}")
     return " and ".join(terms)

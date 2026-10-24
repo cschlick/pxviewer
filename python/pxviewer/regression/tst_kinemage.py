@@ -110,6 +110,12 @@ def exercise_malformed_markup_is_rejected_not_silently_drawn():
         "@vectorlist {x} alpha=2\n{a} P 0 0 0 {b} 1 1 1",
         "@vectorlist {x} width=wide\n{a} P 0 0 0 {b} 1 1 1",
         "@vectorlist {x} width=0\n{a} P 0 0 0 {b} 1 1 1",
+        "@dotlist {x}\n{a} bogus",
+        "@dotlist {x}\n{a} width=wide 0 1 2",
+        "@dotlist {x}\n{a} width=0 0 1 2",
+        "@dotlist {x}\nnot-a-point",
+        "@dotlist {x}\n{}",
+        "@dotlist {x}\n{a} 1 2 3\n\0",
     ):
         with raises(ValueError):
             parse_kinemage(text)

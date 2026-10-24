@@ -516,6 +516,10 @@ def exercise_helper_arguments_validate_before_scope_or_model_mutation():
          "sigma": True},
         {"kind": "bond", "selections": ["name ZN", "name O"], "ideal": 2.0,
          "sigma": 0.1, "periodicity": 2},
+        {"kind": "bond", "selections": ["name ZN\n sigma = 999", "name O"],
+         "ideal": 2.0, "sigma": 0.1},
+        {"kind": "bond", "selections": ["name ZN\x01", "name O"],
+         "ideal": 2.0, "sigma": 0.1},
     ):
         try:
             edits.new_entry(model, **kwargs)
@@ -523,6 +527,29 @@ def exercise_helper_arguments_validate_before_scope_or_model_mutation():
             pass
         else:
             raise AssertionError("new_entry accepted %r" % (kwargs,))
+
+    class BadModel:
+        def get_hierarchy(self):
+            return object()
+    class BadAtoms:
+        def size(self):
+            return 1
+        def __getitem__(self, index):
+            return object()
+    class BadHierarchy:
+        def atoms(self):
+            return BadAtoms()
+    class BadAtomModel:
+        def get_hierarchy(self):
+            return BadHierarchy()
+    for bad_model in (object(), BadModel(), BadAtomModel()):
+        try:
+            edits.selection_for_atom(bad_model, 0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("selection_for_atom accepted a malformed model")
+
     for flags in ({"make_restraints": "yes"}, {"force": 1}):
         try:
             edits.build_restraints(model, **flags)

@@ -141,6 +141,37 @@ def exercise_lookup_arguments_validate_before_traversal_or_row_access():
         with raises(ValueError):
             origin_name(value)
 
+    class BadGeometryModel:
+        def get_restraints_manager(self):
+            return type("R", (), {"geometry": object()})()
+        def get_sites_cart(self):
+            return type("Sites", (), {"size": staticmethod(lambda: 10)})()
+    with raises(ValueError):
+        GeometryRestraints(BadGeometryModel())
+
+    class BadProxies:
+        def size(self):
+            return 1
+        def __getitem__(self, index):
+            return object()
+    class BadGeometry:
+        def get_all_bond_proxies(self):
+            return [BadProxies()]
+        def get_all_angle_proxies(self):
+            return BadProxies()
+        def get_dihedral_proxies(self):
+            return BadProxies()
+        chirality_proxies = BadProxies()
+        planarity_proxies = BadProxies()
+    class BadProxyModel(BadGeometryModel):
+        def get_restraints_manager(self):
+            return type("R", (), {"geometry": BadGeometry()})()
+    geo = GeometryRestraints(BadProxyModel())
+    with raises(ValueError):
+        geo.row("bond", 0)
+    with raises(ValueError):
+        geo.origins("bond")
+
     if not have_monlib():
         return
     geo = GeometryRestraints(model())

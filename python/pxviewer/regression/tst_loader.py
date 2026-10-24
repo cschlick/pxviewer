@@ -129,6 +129,18 @@ def exercise_loader_paths_validate_before_staging():
                 create_volume_file_view(src, out_dir=out_dir)
             assert not os.path.exists(os.path.join(work, "scene.mvsj"))
 
+        if hasattr(os, "symlink"):
+            out = os.path.join(work, "linked")
+            os.mkdir(out)
+            outside = os.path.join(work, "outside.txt")
+            with open(outside, "w") as fh:
+                fh.write("keep")
+            os.symlink(outside, os.path.join(out, "density.mrc"))
+            with raises(ValueError):
+                create_volume_file_view(src, out_dir=out)
+            with open(outside) as fh:
+                assert fh.read() == "keep"
+
         # In-place staging is a valid caller shape: there is no copy to make,
         # only the sibling MVSJ to write.
         scene = create_volume_file_view(src, out_dir=work)

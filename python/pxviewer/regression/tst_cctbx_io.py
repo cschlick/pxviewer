@@ -19,10 +19,12 @@ import numpy as np                                   # noqa: E402
 import websockets                                    # noqa: E402
 from iotbx.data_manager import DataManager           # noqa: E402
 
-from pxviewer.cctbx_io import (ModelData, first_model, load_model,   # noqa: E402
-                               model_from_sites, model_is_polymer,
-                               model_secondary_structure, model_to_arrays,
-                               read_model)
+from pxviewer.cctbx_io import (ModelData, attributes_from_cif,       # noqa: E402
+                               custom_atom_site_attributes, first_model,
+                               load_model, model_from_sites,
+                               model_is_polymer, model_secondary_structure,
+                               model_to_arrays, read_model,
+                               write_model_with_attributes)
 from pxviewer.data import encode_bcif_arrays         # noqa: E402
 from pxviewer.live import LiveSession                # noqa: E402
 
@@ -112,6 +114,97 @@ def exercise_polymer_and_secondary_structure():
         assert isinstance(beg, int) and isinstance(end, int)
         assert beg <= end
         assert chain == "A"
+
+
+def exercise_model_helpers_validate_before_collaborator_work():
+    """Malformed models and collaborators fail as ValueError before cctbx,
+    file or mmCIF work -- never as an AttributeError or a silent empty result."""
+    for call in (
+        lambda: first_model(object()),
+        lambda: model_to_arrays(object()),
+        lambda: model_secondary_structure(object()),
+        lambda: model_is_polymer(object()),
+        lambda: custom_atom_site_attributes(object()),
+        lambda: attributes_from_cif("missing.cif", object()),
+        lambda: read_model(UBIQUITIN, data_manager=object()),
+    ):
+        with raises(ValueError):
+            call()
+
+    class Array:
+        def __init__(self, values):
+            self.values = np.asarray(values)
+        def as_numpy_array(self):
+            return self.values
+    class Atoms:
+        def size(self):
+            return 2
+        def extract_xyz(self):
+            return Array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
+        def extract_element(self):
+            return ["C", "C"]
+        def extract_name(self):
+            return ["C1", "C2"]
+        def extract_b(self):
+            return Array([0.0, 0.0])
+        def extract_occ(self):
+            return Array([1.0, 1.0])
+    class Hierarchy:
+        def atoms(self):
+            return Atoms()
+        def atoms_with_labels(self):
+            return [object()]
+    class ShortLabelModel:
+        def get_hierarchy(self):
+            return Hierarchy()
+    with raises(ValueError):
+        model_to_arrays(ShortLabelModel())
+
+    with tmp_dir() as work:
+        out = os.path.join(work, "attrs.cif")
+        with raises(ValueError):
+            write_model_with_attributes(object(), {"x": [1.0]}, out)
+        assert not os.path.exists(out)
+        model = read_model(UBIQUITIN)
+        with raises(ValueError):
+            write_model_with_attributes(model, {"x": [1.0]}, out)
+        assert not os.path.exists(out)
+
+    arrays = model_to_arrays(read_model(UBIQUITIN))
+    with raises(ValueError):
+        ModelData(object())
+    with raises(ValueError):
+        ModelData(arrays, model=object())
+    with raises(ValueError):
+        ModelData(arrays, polymer="yes")
+    with raises(ValueError):
+        ModelData(arrays, secondary_structure=[("A", 2, 1, "helix")])
+    with raises(ValueError):
+        ModelData(arrays, attributes={"x": [1.0]})
+
+    data = ModelData(arrays, model=read_model(UBIQUITIN))
+    for expression in (None, 3, "", "bad\0expr"):
+        with raises(ValueError):
+            data.selection_indices(expression)
+    for tol in (True, "1e-3", -1.0, float("nan")):
+        with raises(ValueError):
+            data.diff(tol)
+
+    class BadSelectionModel:
+        def get_hierarchy(self):
+            return object()
+        def selection(self, expression, optional=True):
+            return object()
+    with raises(ValueError):
+        ModelData(arrays, model=BadSelectionModel()).selection_indices("all")
+
+    class BadSitesModel:
+        def get_hierarchy(self):
+            return object()
+        def get_sites_cart(self):
+            return object()
+    with raises(ValueError):
+        ModelData(arrays, model=BadSitesModel()).diff()
 
 
 def exercise_arrays_encode_to_binarycif_roundtrip():

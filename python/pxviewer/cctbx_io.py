@@ -19,6 +19,7 @@ from __future__ import annotations
 import itertools
 import os
 import re
+import tempfile
 import threading
 import warnings
 from collections.abc import Mapping
@@ -109,15 +110,51 @@ def _require_interface(value: Any, methods: Tuple[str, ...], label: str) -> Any:
     return value
 
 
+def _model(model: Any, methods: Tuple[str, ...] = ()) -> Any:
+    return _require_interface(model, ("get_hierarchy",) + tuple(methods), "model")
+
+
+def _hierarchy(model: Any, methods: Tuple[str, ...] = ()) -> Any:
+    hierarchy = _model(model).get_hierarchy()
+    return _require_interface(
+        hierarchy, ("atoms", "atoms_with_labels") + tuple(methods),
+        "model hierarchy")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """Replace ``path`` only after its full replacement text has been written."""
+    fd, temp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.replace(temp_name, path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _cif_block(model: Any) -> Any:
     """The raw mmCIF block behind a cctbx model, or None (e.g. a PDB-loaded model)."""
-    return getattr(model.get_model_input(), "cif_block", None)
+    get_input = getattr(_model(model), "get_model_input", None)
+    if not callable(get_input):
+        return None
+    return getattr(get_input(), "cif_block", None)
 
 
 def _column_to_float(col: Any) -> Optional[np.ndarray]:
     """Cast a CIF string column to float ('.'/'?' -> nan); None if any real string."""
+    try:
+        iterator = iter(col)
+    except TypeError as exc:
+        raise ValueError("mmCIF column must be iterable") from exc
     out = np.empty(len(col), dtype=float)
-    for i, s in enumerate(col):
+    for i, s in enumerate(iterator):
+        if not isinstance(s, str):
+            return None
         s = s.strip()
         if s in (".", "?", ""):
             out[i] = np.nan
@@ -131,14 +168,20 @@ def _column_to_float(col: Any) -> Optional[np.ndarray]:
 
 def _custom_columns_from_block(block: Any, n_expected: int) -> dict:
     """Numeric ``_atom_site.*`` columns beyond the standard set -> {name: float array}."""
+    _require_interface(block, ("keys", "__getitem__"), "mmCIF block")
+    if isinstance(n_expected, bool) or not isinstance(n_expected, (int, np.integer)) or n_expected < 0:
+        raise ValueError("atom count must be a non-negative integer")
     attrs: dict = {}
     for key in block.keys():
+        if not isinstance(key, str):
+            raise ValueError(f"mmCIF block key must be text, got {key!r}")
         if not key.startswith("_atom_site."):
             continue
         name = key[len("_atom_site."):]
-        if name in _STANDARD_ATOM_SITE:
+        if not name or name in _STANDARD_ATOM_SITE:
             continue
-        col = block[key]
+        col = _require_interface(
+            block[key], ("__len__",), f"mmCIF column {name!r}")
         if len(col) != n_expected:
             continue
         vals = _column_to_float(col)
@@ -155,18 +198,47 @@ def custom_atom_site_attributes(model: Any) -> dict:
     a PDB-loaded model (no room for custom columns). The model must not be a
     multi-MODEL ensemble here (reduce to model 1 first).
     """
+    hierarchy = _hierarchy(model)
     block = _cif_block(model)
     if block is None:
         return {}
-    return _custom_columns_from_block(block, model.get_hierarchy().atoms().size())
+    return _custom_columns_from_block(block, hierarchy.atoms().size())
+
+
+def _text_column(values: Any, label: str) -> List[str]:
+    """One model atom-text column as plain stripped strings."""
+    if isinstance(values, (str, bytes, Mapping)):
+        raise ValueError(f"{label} must be a sequence of strings")
+    try:
+        out = list(values)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of strings") from exc
+    for i, value in enumerate(out):
+        if not isinstance(value, str):
+            raise ValueError(f"{label} item {i} must be text, got {value!r}")
+        out[i] = value.strip()
+    return out
 
 
 def _identity_keys(model: Any) -> List[tuple]:
     """A hashable identity per atom (chain, resseq, icode, altloc, name) in atom order."""
-    return [
-        (a.chain_id.strip(), a.resseq_as_int(), a.icode.strip(), a.altloc.strip(), a.name.strip())
-        for a in model.get_hierarchy().atoms_with_labels()
-    ]
+    atoms = _require_interface(
+        _hierarchy(model).atoms_with_labels(), ("__iter__",),
+        "model atom labels")
+    keys = []
+    for i, atom in enumerate(atoms):
+        try:
+            key = (atom.chain_id.strip(), atom.resseq_as_int(),
+                   atom.icode.strip(), atom.altloc.strip(),
+                   atom.name.strip())
+        except (AttributeError, TypeError) as exc:
+            raise ValueError(f"model atom {i} does not provide identity labels") from exc
+        if (not all(isinstance(v, str) for v in (key[0], key[2], key[3], key[4]))
+                or isinstance(key[1], bool)
+                or not isinstance(key[1], (int, np.integer))):
+            raise ValueError(f"model atom {i} has malformed identity labels")
+        keys.append(key)
+    return keys
 
 
 def attributes_from_cif(path: str | Path, target_model: Any, *, data_manager: Any = None) -> dict:
@@ -177,6 +249,7 @@ def attributes_from_cif(path: str | Path, target_model: Any, *, data_manager: An
     the same order, and atoms absent from the file get ``nan``. Returns
     ``{name: float array}`` of length ``target_model``'s atom count.
     """
+    target_keys = _identity_keys(target_model)  # validate before touching the file
     source = first_model(read_model(path, data_manager=data_manager))
     block = _cif_block(source)
     if block is None:
@@ -185,7 +258,6 @@ def attributes_from_cif(path: str | Path, target_model: Any, *, data_manager: An
     if not columns:
         raise ValueError(f"{path} has no custom _atom_site columns")
     source_keys = _identity_keys(source)
-    target_keys = _identity_keys(target_model)
     result = {}
     for name, values in columns.items():
         by_id = dict(zip(source_keys, values))
@@ -199,19 +271,28 @@ def write_model_with_attributes(model: Any, attributes: dict, path: str | Path) 
     Each attribute becomes a custom ``_atom_site.<name>`` column, aligned to the
     model's atom order (``nan`` -> the CIF null ``.``). Uses cctbx's mmCIF writer.
     """
-    import iotbx.cif
-    from cctbx.array_family import flex
-
     path = _normalized_output_path(path, "attribute CIF path")
     if not isinstance(attributes, Mapping):
         raise ValueError("attributes must be a mapping of names to value arrays")
+    _model(model, ("crystal_symmetry",))
+    hierarchy = _hierarchy(model)
+    atoms = _require_interface(hierarchy.atoms(), ("size",), "model atoms")
+    n_atoms = atoms.size()
+    if isinstance(n_atoms, bool) or not isinstance(n_atoms, (int, np.integer)) or n_atoms < 0:
+        raise ValueError("model atom count must be a non-negative integer")
     resolved = {}
     for name, values in attributes.items():
         name = _normalized_attribute_name(name)
         raw = np.asarray(values)
         if raw.ndim != 1 or raw.dtype == bool or raw.dtype.kind not in "iuf":
             raise ValueError(f"attribute {name!r} must be a one-dimensional numeric array")
+        if raw.shape[0] != n_atoms:
+            raise ValueError(
+                f"attribute {name!r} has {raw.shape[0]} values but the model has {n_atoms} atoms")
         resolved[name] = raw.astype(float, copy=False)
+
+    import iotbx.cif
+    from cctbx.array_family import flex
 
     # The hierarchy's mmCIF, not model_as_mmcif(): that computes geometry
     # statistics whenever restraints exist — every minimized model here has
@@ -221,18 +302,21 @@ def write_model_with_attributes(model: Any, attributes: dict, path: str | Path) 
     cif_model = iotbx.cif.reader(input_string=model.get_hierarchy().as_mmcif_string(
         crystal_symmetry=model.crystal_symmetry())).model()
     block_name = list(cif_model.keys())[0]
-    block = cif_model[block_name]
-    loop = block.get_loop("_atom_site")
+    block = _require_interface(
+        cif_model[block_name], ("get_loop", "add_loop"), "atom_site block")
+    loop = _require_interface(
+        block.get_loop("_atom_site"), ("n_rows", "add_column"), "atom_site loop")
     n = loop.n_rows()
+    if n != n_atoms:
+        raise ValueError(
+            f"model mmCIF has {n} atom rows for {n_atoms} hierarchy atoms")
     for name, arr in resolved.items():
-        if arr.shape[0] != n:
-            raise ValueError(f"attribute {name!r} has {arr.shape[0]} values but the model has {n} atoms")
         col = flex.std_string(["." if not np.isfinite(v) else "%.6g" % v for v in arr])
         loop.add_column(f"_atom_site.{name}", col)
     block.add_loop(loop)
     out = iotbx.cif.model.cif()
     out[block_name] = block
-    path.write_text(str(out))
+    _write_text_atomic(path, str(out))
 
 
 def _label_column(value: Any, n: int, default: str, label: str) -> List[str]:
@@ -241,6 +325,8 @@ def _label_column(value: Any, n: int, default: str, label: str) -> List[str]:
         return [default] * n
     if isinstance(value, str):
         values = [value] * n
+    elif isinstance(value, (bytes, Mapping)):
+        raise ValueError(f"{label} must be text or a sequence of {n} text labels")
     else:
         try:
             values = list(value)
@@ -259,6 +345,8 @@ def _resseq_column(value: Any, n: int) -> List[int]:
     """A scalar or per-atom sequence of residue sequence integers."""
     if value is None:
         return list(range(1, n + 1))
+    if isinstance(value, (str, bytes, Mapping)):
+        raise ValueError(f"resseqs must be an integer or a sequence of {n} integers")
     values = [value] * n if isinstance(value, (int, np.integer)) and not isinstance(value, bool) else None
     if values is None:
         try:
@@ -369,6 +457,10 @@ def data_manager(existing: Any = None) -> Any:
 _dm = data_manager
 
 
+def _operation_data_manager(existing: Any, methods: Tuple[str, ...]) -> Any:
+    return _require_interface(_dm(existing), methods, "data manager")
+
+
 def read_model(path: str | Path, *, data_manager: Any = None) -> Any:
     """Read a model file (PDB or mmCIF) and return its ``mmtbx.model.manager``.
 
@@ -376,7 +468,8 @@ def read_model(path: str | Path, *, data_manager: Any = None) -> Any:
     model it produced (see :func:`data_manager`).
     """
     path = _normalized_input_path(path, "model path")
-    dm = _dm(data_manager)
+    dm = _operation_data_manager(
+        data_manager, ("process_model_file", "get_model"))
     dm.process_model_file(str(path))
     return dm.get_model(str(path))
 
@@ -390,7 +483,10 @@ def first_model(model: Any) -> Any:
     with cctbx selections. (Treating the models as trajectory frames is a possible
     future opt-in — they share a topology.)
     """
-    models = model.get_hierarchy().models()
+    hierarchy = _require_interface(
+        _model(model, ("select",)).get_hierarchy(), ("models",), "model hierarchy")
+    models = _require_interface(
+        hierarchy.models(), ("__len__", "__getitem__"), "model hierarchy")
     if len(models) <= 1:
         return model
     # Not silent: two-thirds of a staged ensemble vanishing without a word reads
@@ -400,7 +496,13 @@ def first_model(model: Any) -> Any:
     warnings.warn(
         f"model file has {len(models)} MODEL records — only model 1 is shown "
         "(multi-model ensembles are not yet switchable)")
-    return model.select(models[0].atoms().extract_i_seq())
+    atoms = _require_interface(
+        _require_interface(models[0], ("atoms",), "first model").atoms(),
+        ("extract_i_seq",), "first-model atoms")
+    indices = _require_interface(
+        atoms.extract_i_seq(), ("as_numpy_array",), "first-model atom indices")
+    selected = model.select(indices)
+    return _model(selected)
 
 
 def model_to_arrays(model: Any) -> AtomArrays:
@@ -411,25 +513,64 @@ def model_to_arrays(model: Any) -> AtomArrays:
     altloc need one ordered pass over ``atoms_with_labels`` (cctbx exposes no
     vectorized accessor for those). Both walks follow the same atom order.
     """
-    hierarchy = model.get_hierarchy()
-    atoms = hierarchy.atoms()
+    hierarchy = _hierarchy(model)
+    atoms = _require_interface(
+        hierarchy.atoms(),
+        ("extract_xyz", "extract_element", "extract_name", "extract_b",
+         "extract_occ", "size"),
+        "model atoms")
 
-    xyz = atoms.extract_xyz().as_numpy_array()  # (N, 3) float64
-    element = [e.strip() for e in atoms.extract_element()]
-    name = [n.strip() for n in atoms.extract_name()]
-    b = atoms.extract_b().as_numpy_array()
-    occ = atoms.extract_occ().as_numpy_array()
+    xyz_obj = _require_interface(
+        atoms.extract_xyz(), ("as_numpy_array",), "model coordinates")
+    b_obj = _require_interface(
+        atoms.extract_b(), ("as_numpy_array",), "model B factors")
+    occ_obj = _require_interface(
+        atoms.extract_occ(), ("as_numpy_array",), "model occupancies")
+    xyz = np.asarray(xyz_obj.as_numpy_array())  # (N, 3) float64
+    b = np.asarray(b_obj.as_numpy_array())
+    occ = np.asarray(occ_obj.as_numpy_array())
+    element = _text_column(atoms.extract_element(), "model elements")
+    name = _text_column(atoms.extract_name(), "model atom names")
+    if (xyz.ndim != 2 or xyz.shape[1] != 3 or xyz.dtype == bool
+            or xyz.dtype.kind not in "iuf" or not np.isfinite(xyz).all()):
+        raise ValueError("model coordinates must be a finite (N, 3) array")
+    if (b.ndim != 1 or occ.ndim != 1 or b.dtype == bool or occ.dtype == bool
+            or b.dtype.kind not in "iuf" or occ.dtype.kind not in "iuf"
+            or not np.isfinite(b).all() or not np.isfinite(occ).all()):
+        raise ValueError("model B factors and occupancies must be finite 1-D arrays")
 
-    n = len(element)
+    n = atoms.size()
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 0:
+        raise ValueError("model atom count must be a non-negative integer")
+    if xyz.shape[0] != n or len(element) != n or len(name) != n or \
+            len(b) != n or len(occ) != n:
+        raise ValueError("model atom columns do not share one length")
+    if any(not isinstance(v, str) for v in element + name):
+        raise ValueError("model atom elements and names must be text")
+    atom_labels = _require_interface(
+        hierarchy.atoms_with_labels(), ("__iter__",), "model atom labels")
+    rows = list(atom_labels)
+    if len(rows) != n:
+        raise ValueError("model atom labels do not match the atom count")
     resname: List[str] = [""] * n
     chain: List[str] = [""] * n
     resseq = np.empty(n, dtype=np.int32)
     altloc: List[str] = [""] * n
-    for i, a in enumerate(hierarchy.atoms_with_labels()):
-        resname[i] = a.resname.strip()
-        chain[i] = a.chain_id.strip()
-        resseq[i] = a.resseq_as_int()
-        altloc[i] = a.altloc.strip()
+    for i, a in enumerate(rows):
+        try:
+            resname_value = a.resname.strip()
+            chain_value = a.chain_id.strip()
+            resseq_value = a.resseq_as_int()
+            altloc_value = a.altloc.strip()
+        except (AttributeError, TypeError) as exc:
+            raise ValueError(f"model atom {i} does not provide atom labels") from exc
+        if (not all(isinstance(v, str)
+                    for v in (resname_value, chain_value, altloc_value))
+                or isinstance(resseq_value, bool)
+                or not isinstance(resseq_value, (int, np.integer))):
+            raise ValueError(f"model atom {i} has malformed atom labels")
+        resname[i], chain[i], resseq[i], altloc[i] = (
+            resname_value, chain_value, resseq_value, altloc_value)
 
     return AtomArrays(
         element=element,
@@ -453,25 +594,54 @@ def model_secondary_structure(model: Any) -> List[Tuple[str, int, int, str]]:
     assignment); ``kind`` is ``"helix"`` or ``"sheet"``, ready for the BinaryCIF
     encoder so Mol* can render cartoon. Returns ``[]`` when no annotation exists.
     """
+    hierarchy = _hierarchy(model)
+    get_annotation = getattr(_model(model), "get_ss_annotation", None)
+    if not callable(get_annotation):
+        return []
     try:
-        annotation = model.get_ss_annotation()
+        annotation = get_annotation()
     except Exception:  # pragma: no cover - defensive; some models have no SS machinery
         annotation = None
     if annotation is None:
         return []
 
     rows: List[Tuple[str, int, int, str]] = []
-    for helix in annotation.helices:
-        rows.append(
-            (helix.start_chain_id.strip(), helix.get_start_resseq_as_int(),
-             helix.get_end_resseq_as_int(), "helix")
-        )
-    for sheet in annotation.sheets:
-        for strand in sheet.strands:
-            rows.append(
-                (strand.start_chain_id.strip(), strand.get_start_resseq_as_int(),
-                 strand.get_end_resseq_as_int(), "sheet")
-            )
+    helices = getattr(annotation, "helices", None)
+    sheets = getattr(annotation, "sheets", None)
+    try:
+        helices = list(helices)
+        sheets = list(sheets)
+    except TypeError as exc:
+        raise ValueError(
+            "secondary-structure annotation must provide helices and sheets") from exc
+
+    def ss_row(obj: Any, label: str) -> Tuple[str, int, int]:
+        _require_interface(
+            obj, ("get_start_resseq_as_int", "get_end_resseq_as_int"), label)
+        chain_id = getattr(obj, "start_chain_id", None)
+        try:
+            chain_id = chain_id.strip()
+        except (AttributeError, TypeError) as exc:
+            raise ValueError(f"{label} must provide a text chain ID") from exc
+        beg = obj.get_start_resseq_as_int()
+        end = obj.get_end_resseq_as_int()
+        if (not isinstance(chain_id, str)
+                or isinstance(beg, bool) or isinstance(end, bool)
+                or not isinstance(beg, (int, np.integer))
+                or not isinstance(end, (int, np.integer)) or beg > end):
+            raise ValueError(f"{label} has a malformed residue range")
+        return chain_id, int(beg), int(end)
+
+    for helix in helices:
+        rows.append(ss_row(helix, "helix annotation") + ("helix",))
+    for sheet in sheets:
+        strands = getattr(sheet, "strands", None)
+        try:
+            strands = list(strands)
+        except TypeError as exc:
+            raise ValueError("sheet annotation must provide strands") from exc
+        for strand in strands:
+            rows.append(ss_row(strand, "strand annotation") + ("sheet",))
 
     # Depositors routinely annotate SS on only one member of an NCS-related
     # chain set (e.g. 6CVM declares _struct_conf rows for chain A alone). Mol*
@@ -487,13 +657,30 @@ def model_secondary_structure(model: Any) -> List[Tuple[str, int, int, str]]:
         polymer = {"common_amino_acid", "modified_amino_acid",
                    "common_rna_dna", "modified_rna_dna"}
         signatures = {}
-        for chain in model.get_hierarchy().chains():
-            seq = tuple(
-                (rg.atom_groups()[0].resname.strip(), rg.resseq_as_int())
-                for rg in chain.residue_groups()
-                if get_class(rg.atom_groups()[0].resname) in polymer)
+        chains = _require_interface(hierarchy, ("chains",), "model hierarchy")
+        for chain in chains.chains():
+            residue_groups = getattr(chain, "residue_groups", None)
+            chain_id = getattr(chain, "id", None)
+            if not callable(residue_groups) or not isinstance(chain_id, str):
+                raise ValueError("model hierarchy must provide chains and residue groups")
+            seq = []
+            for rg in residue_groups():
+                atom_groups = getattr(rg, "atom_groups", None)
+                if not callable(atom_groups):
+                    raise ValueError("model residue must provide atom groups")
+                groups = list(atom_groups())
+                if not groups or not isinstance(getattr(groups[0], "resname", None), str):
+                    raise ValueError("model residue must provide a residue name")
+                if get_class(groups[0].resname) in polymer:
+                    resseq_getter = getattr(rg, "resseq_as_int", None)
+                    if not callable(resseq_getter):
+                        raise ValueError("model residue must provide a residue number")
+                    resseq = resseq_getter()
+                    if isinstance(resseq, bool) or not isinstance(resseq, (int, np.integer)):
+                        raise ValueError("model residue must provide an integer residue number")
+                    seq.append((groups[0].resname.strip(), int(resseq)))
             if seq:
-                signatures[chain.id.strip()] = seq
+                signatures[chain_id.strip()] = tuple(seq)
         templates = {cid for cid in signatures if cid in annotated}
         base = list(rows)
         for cid, seq in signatures.items():
@@ -510,19 +697,32 @@ def model_is_polymer(model: Any) -> bool:
     residues in one chain — which is what cartoon can trace. A lone amino acid, or a handful
     of isolated residues (a metal site's coordinating histidines, say), is not a polymer:
     cartoon has nothing to draw, so those default to ball-and-stick."""
+    hierarchy = _require_interface(
+        _model(model).get_hierarchy(), ("chains",), "model hierarchy")
     try:
         from iotbx.pdb import common_residue_names_get_class as get_class
-
-        polymer = {"common_amino_acid", "modified_amino_acid",
-                   "common_rna_dna", "modified_rna_dna"}
-        for chain in model.get_hierarchy().chains():
-            n = sum(1 for rg in chain.residue_groups()
-                    if get_class(rg.atom_groups()[0].resname) in polymer)
-            if n >= 2:
-                return True
-        return False
     except Exception:  # pragma: no cover - defensive
         return False
+
+    polymer = {"common_amino_acid", "modified_amino_acid",
+               "common_rna_dna", "modified_rna_dna"}
+    for chain in hierarchy.chains():
+        residue_groups = getattr(chain, "residue_groups", None)
+        if not callable(residue_groups):
+            raise ValueError("model chain must provide residue_groups()")
+        n = 0
+        for rg in residue_groups():
+            atom_groups = getattr(rg, "atom_groups", None)
+            if not callable(atom_groups):
+                raise ValueError("model residue must provide atom_groups()")
+            groups = atom_groups()
+            if not groups or not isinstance(getattr(groups[0], "resname", None), str):
+                raise ValueError("model residue must contain a named atom group")
+            if get_class(groups[0].resname) in polymer:
+                n += 1
+        if n >= 2:
+            return True
+    return False
 
 
 class ModelData:
@@ -548,19 +748,65 @@ class ModelData:
         secondary_structure: Optional[List[Tuple[str, int, int, str]]] = None,
         attributes: Optional[dict] = None,
     ):
+        if not isinstance(arrays, AtomArrays):
+            raise ValueError(f"arrays must be AtomArrays, got {arrays!r}")
+        if model is not None:
+            _model(model)
+        if not isinstance(polymer, bool):
+            raise ValueError(f"polymer must be a bool, got {polymer!r}")
+        if secondary_structure is None:
+            structure = []
+        elif isinstance(secondary_structure, (str, bytes, Mapping)):
+            raise ValueError("secondary_structure must be a sequence of rows")
+        else:
+            try:
+                structure = list(secondary_structure)
+            except TypeError as exc:
+                raise ValueError("secondary_structure must be a sequence of rows") from exc
+        for i, row in enumerate(structure):
+            if isinstance(row, (str, bytes, Mapping)):
+                raise ValueError(f"secondary-structure row {i} must be a 4-tuple")
+            try:
+                chain, beg, end, kind = row
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"secondary-structure row {i} must be a 4-tuple") from exc
+            if not isinstance(chain, str) or not isinstance(kind, str):
+                raise ValueError(f"secondary-structure row {i} needs text chain/kind")
+            if isinstance(beg, bool) or isinstance(end, bool) or \
+                    not isinstance(beg, (int, np.integer)) or \
+                    not isinstance(end, (int, np.integer)) or beg > end:
+                raise ValueError(f"secondary-structure row {i} has invalid residue range")
+
+        attrs = {}
+        if attributes is not None:
+            if not isinstance(attributes, Mapping):
+                raise ValueError("attributes must be a mapping of names to arrays")
+            for name, values in attributes.items():
+                _normalized_attribute_name(name)
+                raw = np.asarray(values)
+                if (raw.ndim != 1 or raw.dtype == bool
+                        or raw.dtype.kind not in "iuf"):
+                    raise ValueError(
+                        f"attribute {name!r} must be a one-dimensional numeric array")
+                if raw.shape[0] != len(arrays):
+                    raise ValueError(
+                        f"attribute {name!r} has {raw.shape[0]} values for "
+                        f"{len(arrays)} atoms")
+                attrs[name] = raw
+
         self.arrays = arrays
         self.model = model
         self.polymer = polymer
-        self.secondary_structure = secondary_structure or []
+        self.secondary_structure = structure
         # Custom per-atom scalar columns auto-detected from the model's mmCIF.
-        self.attributes: dict = attributes or {}
+        self.attributes: dict = attrs
         self._cache: Any = None
         self._process_for_selection: Optional[bool] = None
         # RLock, not Lock: building restraints resolves the edit phil's own
         # selection strings through model.selection, and the wrapper below
         # re-enters this same lock when one of those lookups fails.
         self._lock = threading.RLock()
-        if model is not None and hasattr(model, "selection"):
+        if model is not None and callable(getattr(model, "selection", None)):
             self._wrap_model_selection(model)
 
     def _ensure_processed_for_selection(self) -> None:
@@ -617,11 +863,26 @@ class ModelData:
         """
         # Extract custom columns before reducing, then apply the same reduction.
         extras = custom_atom_site_attributes(model)
-        models = model.get_hierarchy().models()
+        hierarchy = _require_interface(
+            _model(model, ("select",)).get_hierarchy(), ("models",),
+            "model hierarchy")
+        models = _require_interface(
+            hierarchy.models(), ("__len__", "__getitem__"), "model hierarchy")
         if len(models) > 1:
-            sel = models[0].atoms().extract_i_seq()
-            idx = sel.as_numpy_array()
-            model = model.select(sel)
+            atoms = _require_interface(
+                _require_interface(models[0], ("atoms",), "first model").atoms(),
+                ("extract_i_seq",), "first-model atoms")
+            sel = atoms.extract_i_seq()
+            idx_obj = _require_interface(
+                sel, ("as_numpy_array",), "first-model atom indices")
+            idx = np.asarray(idx_obj.as_numpy_array())
+            if idx.ndim != 1 or idx.dtype.kind not in "iu":
+                raise ValueError("first-model atom indices must be a 1-D integer array")
+            if extras:
+                n_atoms = len(next(iter(extras.values())))
+                if idx.size and (idx.min() < 0 or idx.max() >= n_atoms):
+                    raise ValueError("first-model atom indices are outside the model")
+            model = _model(model.select(sel))
             extras = {k: v[idx] for k, v in extras.items()}
         return cls(
             model_to_arrays(model),
@@ -667,15 +928,30 @@ class ModelData:
                 "cctbx selection strings require a model-backed session "
                 "(build it via LiveSession.from_model_file / from_cctbx_model)"
             )
+        if not isinstance(expression, str) or not expression or "\0" in expression:
+            raise ValueError(
+                f"selection expression must be non-empty text, got {expression!r}")
         with self._lock:
             self._ensure_processed_for_selection()
-            if hasattr(self.model, "selection"):
+            if callable(getattr(self.model, "selection", None)):
                 bsel = self.model.selection(expression)  # flex.bool
             else:  # raw hierarchy — bare cache, no spatial keywords
                 if self._cache is None:
-                    self._cache = self.model.get_hierarchy().atom_selection_cache()
+                    hierarchy = _require_interface(
+                        self.model.get_hierarchy(), ("atom_selection_cache",),
+                        "model hierarchy")
+                    self._cache = _require_interface(
+                        hierarchy.atom_selection_cache(), ("selection",),
+                        "atom selection cache")
                 bsel = self._cache.selection(expression)
-        return bsel.iselection().as_numpy_array()
+        selection = _require_interface(bsel, ("iselection",), "selection result")
+        indices_obj = _require_interface(
+            selection.iselection(), ("as_numpy_array",), "selection indices")
+        indices = np.asarray(indices_obj.as_numpy_array())
+        if indices.ndim != 1 or indices.dtype.kind not in "iu" or \
+                (indices.size and (indices.min() < 0 or indices.max() >= self.n_atoms)):
+            raise ValueError("selection result must be in-range 1-D atom indices")
+        return indices
 
     def diff(self, tol: float = 1e-3) -> Optional[str]:
         """None if the cached columns still match the model, else a drift message.
@@ -684,10 +960,26 @@ class ModelData:
         refinement step moved atoms): compares atom count and coordinates against
         ``model.get_sites_cart()``. Cheap enough to call before relying on the cache.
         """
+        if isinstance(tol, (bool, np.bool_, str, bytes)):
+            raise ValueError(f"drift tolerance must be a finite number, got {tol!r}")
+        try:
+            tol = float(tol)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"drift tolerance must be a finite number, got {tol!r}") from exc
+        if tol < 0 or not np.isfinite(tol):
+            raise ValueError(f"drift tolerance must be non-negative and finite, got {tol!r}")
         if self.model is None:
             return None
+        _require_interface(self.model, ("get_sites_cart",), "model")
         with self._lock:
-            sites = self.model.get_sites_cart().as_numpy_array()
+            sites_obj = _require_interface(
+                self.model.get_sites_cart(), ("as_numpy_array",),
+                "model coordinates")
+            sites = np.asarray(sites_obj.as_numpy_array())
+        if (sites.ndim != 2 or sites.shape[1] != 3
+                or sites.dtype == bool or sites.dtype.kind not in "iuf"
+                or not np.isfinite(sites).all()):
+            return "malformed model coordinates: expected a finite (N, 3) array"
         if sites.shape[0] != self.n_atoms:
             return f"atom-count drift: model has {sites.shape[0]}, cache has {self.n_atoms}"
         cached = np.stack([self.arrays.x, self.arrays.y, self.arrays.z], axis=1)
@@ -844,10 +1136,11 @@ def load_model(path: str | Path, *, data_manager: Any = None) -> ModelData:
     while ``_pdbx_struct_assembly`` declares the complete 240-subunit shell.
     """
     path = str(_normalized_input_path(path, "model path"))
+    dm = _operation_data_manager(
+        data_manager, ("process_model_file", "get_model"))
     plan = _assembly_plan(path)
-    dm = _dm(data_manager)
     if plan is not None:
-        opts = dm.custom_options
+        opts = getattr(dm, "custom_options", None)
         if not isinstance(opts, list):
             opts = []
         if "model_skip_expand_with_mtrix" not in opts:
@@ -855,6 +1148,8 @@ def load_model(path: str | Path, *, data_manager: Any = None) -> ModelData:
         dm.custom_options = opts
     dm.process_model_file(path)
     model = first_model(dm.get_model(path))
-    if plan is not None and not model.mtrix_expanded():
-        _expand_to_assembly(model, plan)
+    if plan is not None:
+        _require_interface(model, ("mtrix_expanded",), "model")
+        if not model.mtrix_expanded():
+            _expand_to_assembly(model, plan)
     return ModelData.from_model(model)

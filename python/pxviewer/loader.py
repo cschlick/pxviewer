@@ -8,10 +8,13 @@ file-kind detection used to route a dropped file, and the bundled sample.
 
 from __future__ import annotations
 
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
-from .cctbx_io import (_normalized_filesystem_path, _normalized_input_path)
+from .cctbx_io import (
+    _normalized_filesystem_path, _normalized_input_path, _write_text_atomic)
 from .volume import Volume, create_volume_view
 
 __all__ = [
@@ -127,17 +130,31 @@ def create_volume_file_view(path: str | Path, *, out_dir: str | Path) -> Path:
         raise ValueError(f"volume output directory is not a directory: {out}")
     copy = out / src.name
     mvsj_path = out / "scene.mvsj"
-    if copy.is_dir():
-        raise ValueError(f"volume output name is a directory: {copy}")
-    if mvsj_path.is_dir():
-        raise ValueError(f"volume scene output is a directory: {mvsj_path}")
-    out.mkdir(parents=True, exist_ok=True)
-    if copy.resolve() != src.resolve():
-        shutil.copyfile(src, copy)
+    if copy.is_symlink() or (copy.exists() and not copy.is_file()):
+        raise ValueError(f"volume output name is not a regular file: {copy}")
+    if mvsj_path.is_symlink() or (mvsj_path.exists() and not mvsj_path.is_file()):
+        raise ValueError(f"volume scene output is not a regular file: {mvsj_path}")
 
     mvsj = create_volume_view(
         volumes=[Volume(url=copy.name, ref="volume-0", isosurface_kind="relative", isosurface_value=2.0)],
         title=src.name,
     )
-    mvsj_path.write_text(mvsj)
+    if not isinstance(mvsj, str) or not mvsj or "\0" in mvsj:
+        raise ValueError("volume scene did not produce MVSJ text")
+
+    out.mkdir(parents=True, exist_ok=True)
+    if copy.resolve() != src.resolve():
+        fd, temp_name = tempfile.mkstemp(
+            prefix=copy.name + ".", suffix=".part", dir=out)
+        os.close(fd)
+        try:
+            shutil.copyfile(src, temp_name)
+            os.replace(temp_name, copy)
+        except Exception:
+            try:
+                os.unlink(temp_name)
+            except OSError:
+                pass
+            raise
+    _write_text_atomic(mvsj_path, mvsj)
     return mvsj_path

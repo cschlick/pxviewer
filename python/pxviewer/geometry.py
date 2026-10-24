@@ -73,6 +73,18 @@ def _integer(value: Any, label: str) -> int:
     return int(number)
 
 
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, (bool, np.bool_, str, bytes, Mapping)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return number
+
+
 def _selected_atoms(selected: Any) -> Optional[set]:
     if selected is None:
         raise ValueError("selected atoms must be an iterable of atom indices")
@@ -279,7 +291,8 @@ def monomer_cif_path(resname: str) -> Optional[str]:
 
 
 def _sigma(weight: float) -> float:
-    return 1.0 / math.sqrt(weight) if weight and weight > 0 else float("nan")
+    weight = _finite_number(weight, "restraint weight")
+    return 1.0 / math.sqrt(weight) if weight > 0 else float("nan")
 
 
 # Each restraint category: how to fetch its proxy array from the geometry manager,
@@ -395,17 +408,49 @@ class GeometryRestraints:
             restraints = model.get_restraints_manager()
         if restraints is None or not hasattr(restraints, "geometry"):
             raise ValueError("model did not produce geometry restraints")
+        geometry = restraints.geometry
+        if (geometry is None
+                or any(not callable(getattr(geometry, name, None)) for name in
+                       ("get_all_bond_proxies", "get_all_angle_proxies",
+                        "get_dihedral_proxies"))
+                or any(not hasattr(geometry, name) for name in
+                       ("chirality_proxies", "planarity_proxies"))):
+            raise ValueError("model returned malformed geometry restraints")
+        sites = model.get_sites_cart()
+        if sites is None or not callable(getattr(sites, "size", None)):
+            raise ValueError("model sites must provide size()")
+        site_count = sites.size()
+        if isinstance(site_count, (bool, np.bool_)) or \
+                not isinstance(site_count, (int, np.integer)) or site_count < 0:
+            raise ValueError("model sites must report a non-negative size")
         self.model = model
-        self.geometry = restraints.geometry
-        self.sites = model.get_sites_cart()
+        self.geometry = geometry
+        self.sites = sites
         self._proxy_cache: Dict[str, Any] = {}
+
+    @staticmethod
+    def _proxy_array(proxies: Any, category: str) -> Any:
+        if proxies is None:
+            return None
+        if not callable(getattr(proxies, "size", None)) or \
+                not hasattr(proxies, "__getitem__"):
+            raise ValueError(f"{category} restraints must be an indexable proxy array")
+        size = proxies.size()
+        if isinstance(size, (bool, np.bool_)) or not isinstance(size, (int, np.integer)) or size < 0:
+            raise ValueError(f"{category} restraints must report a non-negative size")
+        return proxies
 
     def _proxies(self, category: str):
         category = _category(category)
         if category not in self._proxy_cache:
             g = self.geometry
             if category == "bond":
-                proxies = g.get_all_bond_proxies()[0]  # simple (covalent) bonds
+                bonds = g.get_all_bond_proxies()
+                if (isinstance(bonds, (str, bytes, Mapping))
+                        or not hasattr(bonds, "__len__")
+                        or not hasattr(bonds, "__getitem__") or len(bonds) < 1):
+                    raise ValueError("bond restraints must return a non-empty proxy list")
+                proxies = bonds[0]  # simple (covalent) bonds
             elif category == "angle":
                 proxies = g.get_all_angle_proxies()
             elif category == "dihedral":
@@ -416,8 +461,30 @@ class GeometryRestraints:
                 proxies = g.planarity_proxies
             else:  # pragma: no cover - _category guards this
                 raise ValueError(f"unknown restraint category {category!r}")
-            self._proxy_cache[category] = proxies
+            self._proxy_cache[category] = self._proxy_array(proxies, category)
         return self._proxy_cache[category]
+
+    def _proxy_atom_indices(self, category: str, index: int) -> List[int]:
+        proxy = self._proxies(category)[index]
+        atom_indices = getattr(proxy, "i_seqs", None)
+        if isinstance(atom_indices, (str, bytes, Mapping)):
+            raise ValueError(f"{category} restraint {index} has malformed atom indices")
+        try:
+            atom_indices = list(atom_indices)
+        except TypeError as exc:
+            raise ValueError(f"{category} restraint {index} has malformed atom indices") from exc
+        out = []
+        for atom_index in atom_indices:
+            atom_index = _integer(atom_index, f"{category} restraint atom index")
+            if not 0 <= atom_index < self.sites.size():
+                raise ValueError(f"{category} restraint atom index is outside the model")
+            out.append(atom_index)
+        return out
+
+    def _proxy(self, category: str, index: int) -> Any:
+        proxy = self._proxies(category)[index]
+        self._proxy_atom_indices(category, index)
+        return proxy
 
     def count(self, category: str) -> int:
         proxies = self._proxies(category)
@@ -425,15 +492,14 @@ class GeometryRestraints:
 
     def row(self, category: str, index: int) -> Tuple[Tuple[int, ...], Dict[str, float]]:
         """``(i_seqs, {column: value})`` for one restraint, computed on demand."""
-        import cctbx.geometry_restraints as gr
-
         category = _category(category)
         proxies = self._proxies(category)
         index = _integer(index, "restraint index")
         size = proxies.size() if proxies is not None else 0
         if not 0 <= index < size:
             raise IndexError(f"no {category} restraint at index {index}")
-        proxy = proxies[index]
+        proxy = self._proxy(category, index)
+        import cctbx.geometry_restraints as gr
         return _ROW_FUNCS[category](gr, self.sites, proxy)
 
     def origins(self, category: str) -> List[Tuple[int, str, int]]:
@@ -448,7 +514,10 @@ class GeometryRestraints:
             return []
         counts: Dict[int, int] = {}
         for i in range(proxies.size()):
-            oid = getattr(proxies[i], "origin_id", 0)
+            proxy = self._proxy(category, i)
+            oid = _integer(getattr(proxy, "origin_id", None), "restraint origin")
+            if oid < 0:
+                raise ValueError(f"restraint origin must be non-negative, got {oid}")
             counts[oid] = counts.get(oid, 0) + 1
         return [(oid, origin_name(oid), counts[oid]) for oid in sorted(counts)]
 
@@ -463,8 +532,16 @@ class GeometryRestraints:
         proxies = self._proxies(category)
         if proxies is None:
             return []
-        return [i for i in range(proxies.size())
-                if getattr(proxies[i], "origin_id", 0) == origin_id]
+        out = []
+        for i in range(proxies.size()):
+            oid = _integer(
+                getattr(self._proxy(category, i), "origin_id", None),
+                "restraint origin")
+            if oid < 0:
+                raise ValueError(f"restraint origin must be non-negative, got {oid}")
+            if oid == origin_id:
+                out.append(i)
+        return out
 
     def indices_within(self, category: str, selected) -> List[int]:
         """Indices of restraints whose atoms are all in ``selected`` (a set of i_seqs).
@@ -472,8 +549,9 @@ class GeometryRestraints:
         Reads each proxy's ``i_seqs`` directly — no value objects built — so it's a
         cheap O(restraints) scan used to filter a category to the current selection.
         """
-        proxies = self._proxies(category)
+        category = _category(category)
         selected = _selected_atoms(selected)
+        proxies = self._proxies(category)
         if proxies is None or not selected:
             return []
         upper = self.sites.size()
@@ -481,7 +559,7 @@ class GeometryRestraints:
             raise ValueError(f"selected atom index must be below {upper}")
         out: List[int] = []
         for i in range(proxies.size()):
-            if all(s in selected for s in proxies[i].i_seqs):
+            if all(s in selected for s in self._proxy_atom_indices(category, i)):
                 out.append(i)
         return out
 
