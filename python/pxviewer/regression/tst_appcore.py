@@ -237,6 +237,60 @@ def exercise_fetch_controls_validate_before_starting_a_job():
                     pass
             assert app.work_dir() == directory
             assert app.job_state() == before
+        for call in (
+            lambda: app.fetch_and_load(pdb_id="0ubq", entities=["model"]),
+            lambda: app.fetch_and_load(pdb_id="1ub\nq", entities=["model"]),
+            lambda: app.fetch_and_load(emdb_number="EMD-12x",
+                                       entities=["map"]),
+            lambda: app.fetch_and_compute_resolution(pdb_id="0ubq"),
+            lambda: app.fetch_and_compute_resolution(emdb_number="bad id"),
+        ):
+            try:
+                call()
+                raise AssertionError("malformed accession was accepted")
+            except ValueError:
+                pass
+        assert app.job_state() == before
+    finally:
+        app.stop()
+
+
+def exercise_lifecycle_jobs_validate_and_fail_atomic():
+    """A job cannot enter the busy registry before its thread actually starts,
+    and a worker failure lands in job_state instead of dying silently."""
+    import threading
+    import time
+
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+
+    app = AppCore(port=0)
+    try:
+        before = app.job_state()
+        for call in (
+            lambda: app.run_background(lambda: None, name=" ", label="x"),
+            lambda: app.run_background(lambda: None, name="x", label=" "),
+            lambda: app.run_background(lambda: None, name="x\0y", label="x"),
+            lambda: app.run_background(lambda: None, name="x", label="x\0y"),
+        ):
+            with raises(ValueError):
+                call()
+        assert app.job_state() == before
+
+        done = threading.Event()
+        def bad_work():
+            done.set()
+            raise RuntimeError("worker exploded")
+        app.run_background(bad_work, name="bad", label="Bad work")
+        assert done.wait(5.0)
+        deadline = time.time() + 5.0
+        while app.job_state()["busy"] and time.time() < deadline:
+            time.sleep(0.01)
+        state = app.job_state()
+        assert state["busy"] == []
+        assert state["errors"][-1]["name"] == "bad"
+        assert "worker exploded" in state["errors"][-1]["error"]
     finally:
         app.stop()
 
@@ -1697,7 +1751,9 @@ def exercise_job_and_demo_calls_validate_before_starting_work():
             lambda: app.load_real_space_refinement_demo(shake=-1),
             lambda: app.fetch_map_model_pair(pdb_id=None),
             lambda: app.fetch_map_model_pair(pdb_id=""),
+            lambda: app.fetch_map_model_pair(pdb_id="0ubq"),
             lambda: app.fetch_map_model_pair(pdb_id="1ubq", emdb_number=3),
+            lambda: app.fetch_map_model_pair(pdb_id="1ubq", emdb_number="bad id"),
             lambda: app.fetch_map_model_pair(
                 pdb_id="1ubq", displace=("resseq 1", [0, 0, float("nan")])),
             lambda: app.fetch_map_model_pair(
@@ -1828,6 +1884,173 @@ def exercise_load_and_remove_calls_validate_their_objects_first():
                  app._active_model_id, app.job_state())
         assert state == before
         assert app.session_for("model-99") is None
+    finally:
+        app.stop()
+
+
+def exercise_failed_group_load_rolls_back_new_objects():
+    """A multi-file open is a transaction: when a later member cannot parse,
+    the model or maps that did parse cannot remain half-loaded."""
+    import tempfile
+    from pathlib import Path
+
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        baseline = (app._object_ids(), dict(app._groups), app._active_model_id)
+        with tempfile.TemporaryDirectory() as work:
+            bad = Path(work) / "bad.mtz"
+            bad.write_text("not a reflection file")
+            with raises(Exception):
+                app.load_files([str(sample_structure_path()), str(bad)])
+        assert app._object_ids() == baseline[0]
+        assert dict(app._groups) == baseline[1]
+        assert app._active_model_id == baseline[2]
+    finally:
+        app.stop()
+
+
+def exercise_failed_pairing_restores_origin_and_registry_state():
+    """A map_model_manager failure is not allowed to consume a map's external
+    origin, its grid origin, a saved hint, or either object's group state."""
+    import numpy as np
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+    from pxviewer.volume_io import VolumeData
+
+    class BadMap:
+        origin_shift_grid_units = (1, 2, 3)
+        external_origin = (1.0, 2.0, 3.0)
+        def map_data(self):
+            return None
+        def crystal_symmetry(self):
+            return None
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        mid = app._models[0]["id"]
+        volume = VolumeData.from_numpy(np.ones((8, 8, 8)), name="bad-map")
+        vid = app._add_volume(volume, "bad-map")
+        fake = BadMap()
+        app._volume_entry(vid)["data"].map_manager = fake
+        app._volume_entry(vid)["external_origin_hint"] = (1.0, 2.0, 3.0)
+        sites_before = np.asarray(
+            app._model_entry(mid)["session"].model.get_sites_cart().as_numpy_array())
+        state_before = (dict(app._model_entry(mid)), dict(app._volume_entry(vid)),
+                        dict(app._groups))
+        with raises(ValueError):
+            app.pair_model_with_map(mid, vid)
+        assert fake.origin_shift_grid_units == (1, 2, 3)
+        assert fake.external_origin == (1.0, 2.0, 3.0)
+        assert app._model_entry(mid) == state_before[0]
+        assert app._volume_entry(vid) == state_before[1]
+        assert app._groups == state_before[2]
+        np.testing.assert_allclose(
+            app._model_entry(mid)["session"].model.get_sites_cart().as_numpy_array(),
+            sites_before)
+    finally:
+        app.stop()
+
+
+def exercise_model_state_updates_validate_before_mutating():
+    """Empty numeric color ranges and malformed hidden-atom state fail before
+    an entry's representation metadata is replaced."""
+    import numpy as np
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        mid = app._models[0]["id"]
+        entry = app._model_entry(mid)
+        atoms = entry["session"].model.get_hierarchy().atoms()
+        for atom in atoms:
+            atom.b = float("nan")
+        attribute_before = entry.get("attribute")
+        with raises(ValueError):
+            app.color_model_by_property(mid, "bfactor")
+        assert entry.get("attribute") == attribute_before
+
+        entry["hidden_atoms"] = "not-a-set"
+        app._scene_selection[mid] = [0]
+        with raises(ValueError):
+            app.hide_selected()
+        assert entry["hidden_atoms"] == "not-a-set"
+        entry["hidden_atoms"] = set()
+        app._scene_selection[mid] = [entry["session"]._n_atoms]
+        with raises(IndexError):
+            app.hide_selected()
+        assert entry["hidden_atoms"] == set()
+    finally:
+        app.stop()
+
+
+def exercise_output_payloads_validate_and_publish_atomically():
+    """Screenshots and performance logs are complete payloads on disk only:
+    malformed bytes are refused, and a successful write replaces atomically."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    import pxviewer.appcore as appcore
+    from pxviewer.appcore import AppCore
+
+    class BadShot:
+        def screenshot(self):
+            return b"not a png"
+
+    class GoodShot:
+        def screenshot(self):
+            return appcore._PNG_SIGNATURE + appcore._PNG_END
+
+    class PerfViewport:
+        def __init__(self, result):
+            self.result = result
+        def run_javascript(self, script, callback=None):
+            if callback is not None:
+                callback(self.result)
+        def close(self):
+            pass
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        with tempfile.TemporaryDirectory() as work:
+            target = Path(work) / "shot.png"
+            app._dummy = BadShot()
+            app.run_background = lambda work, *, name, label: work()
+            statuses = []
+            app._status = statuses.append
+            app.save_screenshot(target)
+            assert not target.exists()
+            app._dummy = GoodShot()
+            app.save_screenshot(target)
+            assert target.read_bytes() == appcore._PNG_SIGNATURE + appcore._PNG_END
+
+            calls = []
+            app._viewport = PerfViewport("[]")
+            app.stop_perf_capture(on_saved=calls.append)
+            assert calls == []
+            app._viewport = PerfViewport(json.dumps({"meta": {"samples": 2}, "rows": []}))
+            app.stop_perf_capture(on_saved=calls.append)
+            assert len(calls) == 1 and Path(calls[0]).is_file()
+            saved = json.loads(Path(calls[0]).read_text())
+            assert saved["meta"]["samples"] == 2
+            Path(calls[0]).unlink()
     finally:
         app.stop()
 

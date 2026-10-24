@@ -2207,6 +2207,42 @@ def corpus(data_dir, seed=0):
               "writers. Bad saves must not leave partial JSON or bundled-data "
               "artifacts.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ap01-job-lifecycle-boundaries", "Job lifecycle boundaries",
+              "Exercise background jobs with malformed work, names, labels "
+              "and startup failures. Bad jobs must fail before the busy "
+              "registry changes and must report worker failures honestly.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ap02-pair-transaction-boundaries", "Pair transaction boundaries",
+              "Exercise model-map pairing with malformed ids, flags, models, "
+              "maps and failing manager constructors. Bad pairs must not "
+              "mutate origins, hints, groups, frames or registries.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ap03-load-transaction-boundaries", "Load transaction boundaries",
+              "Exercise grouped model, map and reflection loads where one "
+              "member is malformed or a collaborator fails. Bad multi-object "
+              "loads must not leave partial registries, sessions or groups.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ap04-output-transaction-boundaries", "Output transaction boundaries",
+              "Exercise model, screenshot and performance-log writes with "
+              "unsafe paths, malformed payloads and failing destinations. "
+              "Bad writes must validate first and publish atomically.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ap05-fetch-preflight-boundaries", "Fetch preflight boundaries",
+              "Exercise fetch requests with malformed accessions, entity "
+              "sequences and work directories. Bad requests must fail before "
+              "a background job, status change or network work starts.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ap06-model-state-boundaries", "Model state boundaries",
+              "Exercise model color domains, all-empty numeric attributes, "
+              "hidden-atom sets and multi-entry state updates. Bad values "
+              "must fail before registries or representations mutate.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

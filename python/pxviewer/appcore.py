@@ -50,6 +50,7 @@ from .loader import (
     sample_structure_path,
 )
 from .volume import (
+    _finite_vector,
     _normalized_finite,
     _normalized_volume_opacity,
     _normalized_volume_style,
@@ -191,6 +192,43 @@ def _normalized_output_path(path: Any, label: str) -> Path:
     if not target.parent.is_dir():
         raise ValueError(f"{label} directory does not exist: {target.parent}")
     return target
+
+
+def _write_bytes_atomic(path: Path, data: Any, label: str = "output data") -> bytes:
+    """Publish complete bytes only: failures leave the old file byte-for-byte."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise ValueError(f"{label} must be bytes, got {data!r}")
+    payload = bytes(data)
+    import tempfile
+    fd, temp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+        os.replace(temp_name, path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+        raise
+    return payload
+
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_END = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+
+
+def _validated_png(data: Any, label: str = "screenshot data") -> bytes:
+    """The viewport contract is a complete PNG, not just any truthy bytes."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise ValueError(f"{label} must be PNG bytes, got {data!r}")
+    payload = bytes(data)
+    if (len(payload) < len(_PNG_SIGNATURE) + len(_PNG_END)
+            or not payload.startswith(_PNG_SIGNATURE)
+            or not payload.endswith(_PNG_END)):
+        raise ValueError(f"{label} is not a complete PNG")
+    return payload
 
 
 class _NullViewport:
@@ -905,9 +943,9 @@ class AppCore:
         """
         if not callable(work):
             raise ValueError(f"background work must be callable, got {work!r}")
-        if not isinstance(name, str) or not name:
+        if not isinstance(name, str) or not name.strip() or "\0" in name:
             raise ValueError(f"background job name must be a non-empty string, got {name!r}")
-        if not isinstance(label, str) or not label:
+        if not isinstance(label, str) or not label.strip() or "\0" in label:
             raise ValueError(f"background job label must be a non-empty string, got {label!r}")
 
         def wrapped() -> None:
@@ -924,8 +962,13 @@ class AppCore:
             finally:
                 self._end_busy(label)
 
+        thread = threading.Thread(target=wrapped, name=name, daemon=True)
         self._begin_busy(label)
-        threading.Thread(target=wrapped, name=name, daemon=True).start()
+        try:
+            thread.start()
+        except Exception:
+            self._end_busy(label)
+            raise
 
 
     # Both of these emit *while holding the lock*, deliberately. Emitting after releasing it
@@ -1145,6 +1188,25 @@ class AppCore:
         return {e["id"] for e in (*self._models, *self._volumes, *self._reflections)}
 
 
+    def _discard_object_ids(self, ids) -> None:
+        """Undo objects a failed load added, including the display maps they wrote."""
+        for oid in ids:
+            if self._model_entry(oid, missing_ok=True) is not None:
+                self.remove_model(oid)
+                continue
+            if self._volume_entry(oid, missing_ok=True) is not None:
+                self.remove_volume(oid)
+                vols_dir = self._webapp.volume_dir / "vols"
+                for stale in vols_dir.glob(f"{oid}*.map"):
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+                continue
+            if self._reflection_entry(oid, missing_ok=True) is not None:
+                self.remove_reflections(oid)
+
+
     def _group_loaded_together(self, before: set, name: str,
                                label: str = "model + data") -> None:
         """Group the objects this load just added (anything new and still ungrouped).
@@ -1321,19 +1383,51 @@ class AppCore:
         model = getattr(mentry["session"], "model", None)
         if model is None:
             raise ValueError("that object has no cctbx model to pair")
-
-        # Preserve a non-grid MRC external origin before map_model_manager calls shift_origin:
-        # cctbx otherwise warns, ignores it, and then clears it. It cannot be represented as
-        # integer origin_shift_grid_units, but it remains a valid Cartesian shift hypothesis.
-        source_map = ventry["data"].map_manager
-        external = tuple(
-            getattr(source_map, "_pxviewer_external_origin",
-                    getattr(source_map, "external_origin", (0, 0, 0))) or (0, 0, 0))
-        ventry["external_origin_hint"] = external
+        for method in ("get_sites_cart", "set_sites_cart", "crystal_symmetry",
+                       "set_crystal_symmetry", "get_hierarchy"):
+            if not callable(getattr(model, method, None)):
+                raise ValueError("that object has no usable cctbx model to pair")
+        source_map = getattr(ventry.get("data"), "map_manager", None)
+        if source_map is None or not all(callable(getattr(source_map, method, None))
+                for method in ("map_data", "crystal_symmetry")):
+            raise ValueError("that volume has no usable cctbx map to pair")
+        sites_before_obj = model.get_sites_cart()
+        if (not callable(getattr(sites_before_obj, "deep_copy", None))
+                or not callable(getattr(sites_before_obj, "as_numpy_array", None))):
+            raise ValueError("that object has no usable cctbx model sites to pair")
+        sites_before = sites_before_obj.deep_copy()
+        symmetry_before = model.crystal_symmetry()
+        shift_before = getattr(model, "_shift_cart", None)
+        unit_cell_symmetry_before = getattr(model, "_unit_cell_crystal_symmetry", None)
+        origin_before = _finite_vector(
+            getattr(source_map, "origin_shift_grid_units", (0, 0, 0)),
+            3, "map origin")
+        external_before = _finite_vector(
+            getattr(source_map, "external_origin", (0, 0, 0)),
+            3, "map external origin")
+        external = _finite_vector(
+            getattr(source_map, "_pxviewer_external_origin", external_before)
+            or (0, 0, 0), 3, "map external origin")
+        px_origin_sentinel = object()
+        px_origin_before = getattr(
+            source_map, "_pxviewer_external_origin", px_origin_sentinel)
+        hint_sentinel = object()
+        entry_hint_before = ventry.get("external_origin_hint", hint_sentinel)
+        entry_used_before = ventry.get("external_origin_hint_used", hint_sentinel)
+        model_shift_before = mentry.get("detected_shift_cart", hint_sentinel)
+        mentry_group_before = mentry.get("group")
+        ventry_group_before = ventry.get("group")
         external_hint = None
-        if detect_shift and any(abs(float(v)) > 1e-6 for v in external):
-            if not source_map.external_origin_is_compatible_with_gridding():
-                external_hint = tuple(-float(v) for v in external)
+        if detect_shift and any(abs(v) > 1e-6 for v in external):
+            compatible = getattr(
+                source_map, "external_origin_is_compatible_with_gridding", None)
+            if not callable(compatible):
+                raise ValueError("that map cannot report external-origin compatibility")
+            is_compatible = compatible()
+            if not isinstance(is_compatible, bool):
+                raise ValueError("that map returned invalid external-origin compatibility")
+            if not is_compatible:
+                external_hint = tuple(-v for v in external)
                 source_map.external_origin = (0, 0, 0)
 
         from . import edits
@@ -1344,43 +1438,74 @@ class AppCore:
         # is silently overwritten — leaving sites in working coords against a
         # molecule-bounding cell, and every sites_frac consumer (masks, refine,
         # spatial selections) computing in the wrong frame (figfuzz n04).
-        with edits.RESTRAINT_BUILD_LOCK:
-            mmm = map_model_manager(
-                model=model, map_manager=source_map,
-                ignore_symmetry_conflicts=True)
-
-        detected = None
-        if detect_shift:
-            detected = self._detect_map_model_shift(
-                mmm.model(), mmm.map_manager(),
-                initial_shift=external_hint)
-            if max(abs(v) for v in detected) > 1e-6:
-                # This is deliberately not set_sites_cart: the exact Cartesian translation
-                # may be sub-voxel and therefore cannot honestly be stored as the map's integer
-                # origin_shift_grid_units. Record it on the model with cctbx's shift-aware API;
-                # normal model output can undo it and recover the source coordinates.
-                with edits.RESTRAINT_BUILD_LOCK:
-                    mmm.model().shift_model_and_set_crystal_symmetry(
-                        shift_cart=detected,
-                        crystal_symmetry=mmm.map_manager().crystal_symmetry())
-                self._invalidate_model_state(mentry)
-            mentry["detected_shift_cart"] = detected
-            ventry["external_origin_hint_used"] = True
-
-        # Reuse whichever group these two are already shown in (a model grouped with its
-        # reflections, say), so pairing fills that group in rather than starting a second
-        # one and stranding the rest of it.
-        gid = mentry.get("group") or ventry.get("group")
-        if gid is None:
+        gid = None
+        try:
+            with edits.RESTRAINT_BUILD_LOCK:
+                mmm = map_model_manager(
+                    model=model, map_manager=source_map,
+                    ignore_symmetry_conflicts=True)
+            detected = None
+            if detect_shift:
+                detected = _finite_vector(
+                    self._detect_map_model_shift(
+                        mmm.model(), mmm.map_manager(), initial_shift=external_hint),
+                    3, "detected map/model shift")
+                if max(abs(v) for v in detected) > 1e-6:
+                    # This is deliberately not set_sites_cart: the exact Cartesian translation
+                    # may be sub-voxel and therefore cannot honestly be stored as the map's integer
+                    # origin_shift_grid_units. Record it on the model with cctbx's shift-aware API;
+                    # normal model output can undo it and recover the source coordinates.
+                    with edits.RESTRAINT_BUILD_LOCK:
+                        mmm.model().shift_model_and_set_crystal_symmetry(
+                            shift_cart=detected,
+                            crystal_symmetry=mmm.map_manager().crystal_symmetry())
+                    self._invalidate_model_state(mentry)
+                mentry["detected_shift_cart"] = detected
+                ventry["external_origin_hint_used"] = True
+            ventry["external_origin_hint"] = external
             gid = self._new_group(f"{mentry['name']} + {ventry['name']}")
-        self._groups[gid]["mmm"] = mmm
-        mentry["group"] = gid
-        ventry["group"] = gid
-        # cctbx moves the model (and possibly the map) into the shared frame, so show
-        # where they now are rather than where they were loaded.
-        mentry["session"].push(model.get_sites_cart().as_numpy_array())
-        self._write_display_map(vid, ventry["data"])
-        self._reload_viewport()
+            self._groups[gid]["mmm"] = mmm
+            mentry["group"] = gid
+            ventry["group"] = gid
+            # cctbx moves the model (and possibly the map) into the shared frame, so show
+            # where they now are rather than where they were loaded.
+            mentry["session"].push(model.get_sites_cart().as_numpy_array())
+            self._write_display_map(vid, ventry["data"])
+            self._reload_viewport()
+        except Exception as exc:
+            if gid is not None:
+                self._groups.pop(gid, None)
+            mentry["group"] = mentry_group_before
+            ventry["group"] = ventry_group_before
+            for key, old in (("external_origin_hint", entry_hint_before),
+                             ("external_origin_hint_used", entry_used_before)):
+                if old is hint_sentinel:
+                    ventry.pop(key, None)
+                else:
+                    ventry[key] = old
+            if model_shift_before is hint_sentinel:
+                mentry.pop("detected_shift_cart", None)
+            else:
+                mentry["detected_shift_cart"] = model_shift_before
+            try:
+                model.set_sites_cart(sites_before)
+                model.set_crystal_symmetry(symmetry_before)
+                model._shift_cart = shift_before
+                model._unit_cell_crystal_symmetry = unit_cell_symmetry_before
+                source_map.origin_shift_grid_units = origin_before
+                source_map.external_origin = external_before
+                if px_origin_before is px_origin_sentinel:
+                    try:
+                        delattr(source_map, "_pxviewer_external_origin")
+                    except AttributeError:
+                        pass
+                else:
+                    source_map._pxviewer_external_origin = px_origin_before
+            except Exception:
+                pass
+            if isinstance(exc, (AssertionError, TypeError, AttributeError)):
+                raise ValueError(f"could not pair model and map: {exc}") from exc
+            raise
         self._emit_loaded_changed()
         suffix = ""
         if detected is not None:
@@ -2050,21 +2175,35 @@ class AppCore:
     def _set_selected_hidden(self, hide: bool) -> None:
         """Add the selection to (or remove it from) each model's hidden-atoms set and
         redraw — the same partial-representation path structure-type hiding uses."""
-        changed = False
+        pending = []
         for mid, indices in self._scene_selection.items():
             entry = self._model_entry(mid)
             if entry is None or not indices:
                 continue
-            hidden = entry.setdefault("hidden_atoms", set())
-            before = len(hidden)
-            if hide:
-                hidden.update(indices)
-            else:
-                hidden.difference_update(indices)
-            if len(hidden) != before:
+            session = entry.get("session")
+            selected = set(self._atom_indices(
+                indices, getattr(session, "_n_atoms", 0)))
+            hidden = entry.get("hidden_atoms")
+            if not isinstance(hidden, set):
+                raise ValueError(f"hidden atom state for {mid} is invalid")
+            updated = hidden | selected if hide else hidden - selected
+            if updated != hidden:
+                pending.append((entry, hidden, updated))
+        applied = []
+        try:
+            for entry, old, updated in pending:
+                entry["hidden_atoms"] = updated
                 self._apply_model_rep(entry)
-                changed = True
-        if not changed:
+                applied.append((entry, old))
+        except Exception:
+            for entry, old in reversed(applied):
+                entry["hidden_atoms"] = old
+                try:
+                    self._apply_model_rep(entry)
+                except Exception:
+                    pass
+            raise
+        if not pending:
             self._status("select some atoms first" if not self._scene_selection
                          else ("already hidden" if hide else "already shown"))
 
@@ -2135,6 +2274,8 @@ class AppCore:
             default = (0.0, 1.0)   # its natural scale; percentiles of all-1.0 collapse
         else:
             finite = values[np.isfinite(values)]
+            if not finite.size:
+                raise ValueError(f"{kind} has no finite values to color by")
             lo, hi = float(np.percentile(finite, 2)), float(np.percentile(finite, 98))
             if hi <= lo:
                 hi = lo + 0.1
@@ -4550,14 +4691,29 @@ class AppCore:
                 self._status("performance capture: nothing recorded")
                 return
             try:
+                if not isinstance(result, str):
+                    raise ValueError("capture result is not JSON text")
                 data = _json.loads(result)
-            except Exception:
-                self._status("performance capture: could not read the log")
+                if not isinstance(data, Mapping):
+                    raise ValueError("capture result is not an object")
+                meta = data.get("meta", {})
+                if meta is None:
+                    meta = {}
+                if not isinstance(meta, Mapping):
+                    raise ValueError("capture metadata is not an object")
+                n = meta.get("samples", 0)
+                if isinstance(n, bool):
+                    raise ValueError("capture sample count is not an integer")
+                n = operator.index(n)
+                if n < 0:
+                    raise ValueError("capture sample count is negative")
+                stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                path = Path(tempfile.gettempdir()) / f"pxviewer-perf-{stamp}.json"
+                from .cctbx_io import _write_text_atomic
+                _write_text_atomic(path, _json.dumps(data, indent=2))
+            except Exception as exc:
+                self._status(f"performance capture: could not save the log ({_first_line(exc)})")
                 return
-            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-            path = Path(tempfile.gettempdir()) / f"pxviewer-perf-{stamp}.json"
-            path.write_text(_json.dumps(data, indent=2))
-            n = data.get("meta", {}).get("samples", 0)
             self._status(f"performance capture saved: {path} ({n} frames)")
             if on_saved is not None:
                 on_saved(str(path))
@@ -4578,7 +4734,8 @@ class AppCore:
         ``.map``/``.ccp4``/``.mrc`` for a CCP4 map. Anything else is refused
         rather than writing one format under another's name (figfuzz k07).
         """
-        p = str(_normalized_output_path(path, "output path"))
+        target = _normalized_output_path(path, "output path")
+        p = str(target)
         if kind == "model":
             entry = self._model_entry(ident, missing_ok=True)
             model = entry["session"].model if entry else None
@@ -4600,8 +4757,10 @@ class AppCore:
                 # the coordinates + cell, matching the PDB branch, and never invokes Probe.
                 text = model.get_hierarchy().as_mmcif_string(
                     crystal_symmetry=model.crystal_symmetry())
-            with open(p, "w") as fh:
-                fh.write(text)
+            if not isinstance(text, str) or not text:
+                raise ValueError("model serialization produced no text")
+            from .cctbx_io import _write_text_atomic
+            _write_text_atomic(target, text)
         elif kind == "volume":
             entry = self._volume_entry(ident, missing_ok=True)
             if entry is None:
@@ -5251,16 +5410,13 @@ class AppCore:
 
         def work():
             try:
-                png = session.screenshot()
+                png = _validated_png(session.screenshot())
             except Exception as exc:  # pragma: no cover - viewer-side errors
                 self._status(f"screenshot failed: {exc}")
                 return
-            if not png:
-                self._status("screenshot failed: the viewport did not answer")
-                return
             try:
-                target.write_bytes(png)
-            except OSError as exc:
+                _write_bytes_atomic(target, png, "screenshot data")
+            except (OSError, ValueError) as exc:
                 self._status(f"could not write {name}: {exc}")
                 return
             self._status(f"Saved {name} ({len(png) // 1024} kB)")
@@ -6357,15 +6513,8 @@ class AppCore:
         color = self._boolean(color, "resolution coloring")
         reuse_existing = self._boolean(reuse_existing, "resolution cache reuse")
         with_model = self._boolean(with_model, "resolution model fetch")
-        if pdb_id is not None:
-            if not isinstance(pdb_id, str) or not pdb_id.strip():
-                raise ValueError(f"pdb_id must be a PDB accession, got {pdb_id!r}")
-            pdb_id = pdb_id.strip().lower()
-        if emdb_number is not None:
-            if not isinstance(emdb_number, str) or not emdb_number.strip():
-                raise ValueError(
-                    f"emdb_number must be an EMDB accession, got {emdb_number!r}")
-            emdb_number = emdb_number.strip()
+        pdb_id = fetchmod._normalized_pdb_id(pdb_id)
+        emdb_number = fetchmod._normalized_emdb_number(emdb_number)
         if not (pdb_id or emdb_number):
             raise ValueError("a PDB id or EMDB number is needed for local resolution")
         target = (self._normalized_work_dir(work_dir, "resolution work directory")
@@ -6923,15 +7072,8 @@ class AppCore:
                              f"{unknown}")
         if not entities:
             raise ValueError("nothing selected to fetch")
-        if pdb_id is not None:
-            if not isinstance(pdb_id, str) or not pdb_id.strip():
-                raise ValueError(f"pdb_id must be a PDB accession, got {pdb_id!r}")
-            pdb_id = pdb_id.strip().lower()
-        if emdb_number is not None:
-            if not isinstance(emdb_number, str) or not emdb_number.strip():
-                raise ValueError(
-                    f"emdb_number must be an EMDB accession, got {emdb_number!r}")
-            emdb_number = emdb_number.strip()
+        pdb_id = fetchmod._normalized_pdb_id(pdb_id)
+        emdb_number = fetchmod._normalized_emdb_number(emdb_number)
         if any(e in ("model", "reflections") for e in entities) and not pdb_id:
             raise ValueError("a PDB id is needed for the model or reflections")
         if "map" in entities and not (emdb_number or pdb_id):
@@ -6955,27 +7097,34 @@ class AppCore:
 
             def add_on_main():
                 names = []
+                before = self._object_ids()
                 with self._batch_load():
-                    if full_map is not None:
-                        iso_sigma = self._sigma_iso(full_map, contour)
-                        vid = self._add_volume(
-                            full_map, paths["map"].name,
-                            **({"iso": iso_sigma} if iso_sigma is not None else {}))
-                        # The archive file IS on disk now — restore reads it as a
-                        # plain file rather than re-downloading. The ids stay as
-                        # metadata for anything that wants the remote provenance.
-                        self._volume_entry(vid)["source"] = {
-                            "kind": "file",
-                            "path": str(Path(paths["map"]).resolve()),
-                            "fetched": {"pdb_id": pdb_id,
-                                        "emdb_number": emdb_number}}
-                        names.append(paths["map"].name)
-                    if "model" in paths:
-                        self._load_model_file(str(paths["model"]))
-                        names.append(paths["model"].name)
-                    if "reflections" in paths:
-                        self._load_reflection_file(str(paths["reflections"]))
-                        names.append(paths["reflections"].name)
+                    try:
+                        if full_map is not None:
+                            iso_sigma = self._sigma_iso(full_map, contour)
+                            vid = self._add_volume(
+                                full_map, paths["map"].name,
+                                **({"iso": iso_sigma} if iso_sigma is not None else {}))
+                            # The archive file IS on disk now — restore reads it as a
+                            # plain file rather than re-downloading. The ids stay as
+                            # metadata for anything that wants the remote provenance.
+                            self._volume_entry(vid)["source"] = {
+                                "kind": "file",
+                                "path": str(Path(paths["map"]).resolve()),
+                                "fetched": {"pdb_id": pdb_id,
+                                            "emdb_number": emdb_number}}
+                            names.append(paths["map"].name)
+                        if "model" in paths:
+                            self._load_model_file(str(paths["model"]))
+                            names.append(paths["model"].name)
+                        if "reflections" in paths:
+                            self._load_reflection_file(str(paths["reflections"]))
+                            names.append(paths["reflections"].name)
+                    except Exception:
+                        try:
+                            self._discard_object_ids(self._object_ids() - before)
+                        finally:
+                            raise
                 self._status(f"fetched {', '.join(names)} into {target}")
                 self._emit_loaded_changed()
 
@@ -7783,10 +7932,16 @@ class AppCore:
             before = self._object_ids()
             name = Path(models[0]).name if models else Path(reflections[0]).name
             with self._batch_load():
-                for path in models:
-                    self._load_model_file(path)
-                for path in reflections:
-                    self._load_reflection_file(path)
+                try:
+                    for path in models:
+                        self._load_model_file(path)
+                    for path in reflections:
+                        self._load_reflection_file(path)
+                except Exception:
+                    try:
+                        self._discard_object_ids(self._object_ids() - before)
+                    finally:
+                        raise
                 self._group_loaded_together(before, f"{name} + reflections",
                                             label="not yet phased")
             self._status(f"Loaded {name} with {len(reflections)} reflection file(s)")
@@ -7802,14 +7957,24 @@ class AppCore:
         gid = self._new_group(group_name, mmm=mmm)
         group_source = {
             "kind": "files", "paths": [str(Path(p).resolve()) for p in paths]}
+        added = []
         with self._batch_load():
-            if model_data is not None and model_data.model is not None:
-                session = self._model_session(model_data.model, group_name)
-                mid = self._add_model(session, group_name, group=gid)
-                self._model_entry(mid)["source"] = dict(group_source)
-            for vd in volumes:
-                vid = self._add_volume(vd, vd.name, group=gid)
-                self._volume_entry(vid)["source"] = dict(group_source)
+            try:
+                if model_data is not None and model_data.model is not None:
+                    session = self._model_session(model_data.model, group_name)
+                    mid = self._add_model(session, group_name, group=gid)
+                    added.append(mid)
+                    self._model_entry(mid)["source"] = dict(group_source)
+                for vd in volumes:
+                    vid = self._add_volume(vd, vd.name, group=gid)
+                    added.append(vid)
+                    self._volume_entry(vid)["source"] = dict(group_source)
+            except Exception:
+                try:
+                    self._discard_object_ids(reversed(added))
+                    self._groups.pop(gid, None)
+                finally:
+                    raise
         self._status(f"Loaded group: {group_name} ({len(volumes)} map(s), model={'yes' if model_data else 'no'})")
         return "group"
 
@@ -8130,14 +8295,10 @@ class AppCore:
         from . import fetch as fetchmod
         from .live import _finite_vec3, _normalized_wire_color
 
-        if not isinstance(pdb_id, str) or not pdb_id.strip():
-            raise ValueError(f"pdb_id must be a PDB accession, got {pdb_id!r}")
-        pdb_id = pdb_id.strip().lower()
-        if emdb_number is not None:
-            if not isinstance(emdb_number, str) or not emdb_number.strip():
-                raise ValueError(
-                    f"emdb_number must be an EMDB accession, got {emdb_number!r}")
-            emdb_number = emdb_number.strip()
+        pdb_id = fetchmod._normalized_pdb_id(pdb_id)
+        if pdb_id is None:
+            raise ValueError("pdb_id must be a PDB accession, got None")
+        emdb_number = fetchmod._normalized_emdb_number(emdb_number)
         if displace is not None:
             try:
                 selection, delta = displace
