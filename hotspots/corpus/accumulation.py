@@ -39,16 +39,20 @@ import time
 import traceback
 
 import numpy as np
+from collections.abc import Mapping
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hotspots"))
 sys.path.insert(0, HERE)
 
 from concern import build_concern_fields, molprobity_concern_events  # noqa: E402
-from events import ALL_METRICS, extract_all, load_model  # noqa: E402
+from events import (ALL_METRICS, _positive_finite, _strict_integer,  # noqa: E402
+                    _validated_events, extract_all, load_model)
 from figure_data import (HOT, MAX_ATOMS, MAX_VOXELS, SIGMA, SPACING,  # noqa: E402
-                         _arm_timeout, _Timeout, MODEL_TIMEOUT_S, figure_c,
-                         heavy_mask, hot_voxel_xyz, model_path, wait_for_memory)
+                         _arm_timeout, _field, _hierarchy, _output_dir, _pdb_id,
+                         _shared_events, _sites, _Timeout, MODEL_TIMEOUT_S,
+                         figure_c, heavy_mask, hot_voxel_xyz, model_path,
+                         read_ids, wait_for_memory)
 
 #: Channels the accumulation field is built from. Clash is held out so it can serve as the
 #: signal the field was never told about -- the same structure as figure C.
@@ -61,6 +65,31 @@ HELD_OUT = "clash"
 FLAGGED = 1.0
 
 
+def _input_dir(value):
+    path = _output_dir(value)
+    if not os.path.isdir(path):
+        raise ValueError(f"result directory does not exist: {value!r}")
+    return path
+
+
+def _shard(value):
+    if not isinstance(value, str) or "/" not in value:
+        raise ValueError(f"shard must be K/N, got {value!r}")
+    try:
+        k, n = (int(x) for x in value.split("/", 1))
+    except ValueError as exc:
+        raise ValueError(f"shard must be K/N, got {value!r}") from exc
+    if n <= 0 or not 0 <= k < n:
+        raise ValueError(f"shard must satisfy 0 <= K < N, got {value!r}")
+    return k, n
+
+
+def _combine(value):
+    if value not in ("max", "family"):
+        raise ValueError(f"unknown combination mode {value!r}")
+    return value
+
+
 def _fields_from(events, spacing, sigma, combine, p, grid_events):
     """Fields for a subset of events, on the grid ``grid_events`` defines.
 
@@ -68,6 +97,12 @@ def _fields_from(events, spacing, sigma, combine, p, grid_events):
     full field, and a subset left to pick its own bounding box lands on different voxels and
     silently compares as empty.
     """
+    events = _validated_events(events)
+    spacing = _positive_finite(spacing, "field spacing")
+    sigma = _positive_finite(sigma, "field sigma")
+    combine = _combine(combine)
+    p = _positive_finite(p, "combination p")
+    grid_events = _validated_events(grid_events, "grid events")
     by_metric = {}
     for e in events:
         if e.severity > 0:
@@ -79,6 +114,12 @@ def _fields_from(events, spacing, sigma, combine, p, grid_events):
 
 
 def run_one(pdb_id, *, spacing=SPACING, sigma=SIGMA, combine="family", p=1.0, seed=0):
+    pdb_id = _pdb_id(pdb_id)
+    spacing = _positive_finite(spacing, "field spacing")
+    sigma = _positive_finite(sigma, "field sigma")
+    combine = _combine(combine)
+    p = _positive_finite(p, "combination p")
+    seed = _strict_integer(seed, "random seed")
     started = time.time()
     rec = {"id": pdb_id, "combine": combine, "p": p}
     _arm_timeout(MODEL_TIMEOUT_S)
@@ -181,12 +222,24 @@ def _heldout_enrichment(field, novel_mask, extras, seed):
     as a field whose hot set is exactly the accumulated voxels, so the null construction,
     inclusion rule and p-value all mean the same thing they mean in figure C.
     """
-    shared_clash = extras.get("shared_clash") or []
+    field = _field(field)
+    novel_mask = np.asarray(novel_mask)
+    if novel_mask.shape != field.data.shape or novel_mask.dtype != bool:
+        raise ValueError("novel mask must be a bool array matching the field shape")
+    if not isinstance(extras, Mapping):
+        raise ValueError(f"extras must be a mapping, got {extras!r}")
+    seed = _strict_integer(seed, "random seed")
+    shared_clash = extras.get("shared_clash")
     clash_model = extras.get("clash_model")
-    if not shared_clash or clash_model is None:
+    if shared_clash is None or clash_model is None:
         return None
-    ch = clash_model.get_hierarchy()
-    sites = np.asarray(ch.atoms().extract_xyz()).reshape(-1, 3)
+    shared_clash = _shared_events(shared_clash, "clash events")
+    if not shared_clash:
+        return None
+    if not callable(getattr(clash_model, "get_hierarchy", None)):
+        raise ValueError(f"clash model must provide a hierarchy, got {clash_model!r}")
+    ch = _hierarchy(clash_model.get_hierarchy())
+    sites = _sites(ch.atoms().extract_xyz(), "clash atom sites")
     heavy = heavy_mask(ch)
     masked = type(field)(np.where(novel_mask, field.data, 0.0), field.origin.copy(),
                          field.spacing, field.sigma, field.reference_level)
@@ -199,6 +252,7 @@ def _done(rec, started):
 
 
 def report(out_dir):
+    out_dir = _input_dir(out_dir)
     recs = []
     for p in sorted(glob.glob(os.path.join(out_dir, "accum*.jsonl"))):
         with open(p) as fh:
@@ -256,19 +310,24 @@ def main():
     ap.add_argument("--report", action="store_true")
     args = ap.parse_args()
 
-    if args.report:
-        report(args.out_dir)
-        return
-
-    ids = [l.strip() for l in open(args.ids) if l.strip()]
-    shard = None
-    if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
-        shard = (k, n)
+    try:
+        if args.report:
+            report(args.out_dir)
+            return
+        ids = read_ids(args.ids)
+        shard = _shard(args.shard) if args.shard is not None else None
+        out_dir = _output_dir(args.out_dir)
+        spacing = _positive_finite(args.spacing, "output pixel size")
+        combine = _combine(args.combine)
+        p = _positive_finite(args.norm_p, "normalization power")
+    except ValueError as exc:
+        ap.error(str(exc))
+    if shard is not None:
+        k, n = shard
         ids = [x for i, x in enumerate(ids) if i % n == k]
-    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     tag = "" if shard is None else ".shard%dof%d" % shard
-    path = os.path.join(args.out_dir, "accum%s.jsonl" % tag)
+    path = os.path.join(out_dir, "accum%s.jsonl" % tag)
     done = set()
     if os.path.exists(path):
         with open(path) as fh:
@@ -279,7 +338,7 @@ def main():
 
     for n, pid in enumerate(todo, 1):
         seed = int(hashlib.sha256(pid.encode()).hexdigest()[:8], 16)
-        rec = run_one(pid, spacing=args.spacing, combine=args.combine, p=args.norm_p,
+        rec = run_one(pid, spacing=spacing, combine=combine, p=p,
                       seed=seed)
         with open(path, "a") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")

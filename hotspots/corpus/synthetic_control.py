@@ -33,10 +33,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hotspots"))
 sys.path.insert(0, HERE)
 
 from outlier_neighborhood import (  # noqa: E402
-    CONTROL_TRIALS, DIST_EDGES, MIN_SEQ_SEP, _dist_profile_seqfar, _residue_ca,
+    CONTROL_TRIALS, DIST_EDGES, MIN_SEQ_SEP, _ca_map, _dist_profile_seqfar,
+    _residue_ca,
 )
-from events import load_model  # noqa: E402
-from figure_data import MAX_ATOMS, model_path  # noqa: E402
+from events import _strict_integer, load_model  # noqa: E402
+from figure_data import (MAX_ATOMS, _pdb_id, model_path, read_ids)  # noqa: E402
 
 #: Planted halo. The radius sits in the 4-6 A bin because that is where the real data puts its
 #: only surviving through-space signal, so this asks whether the instrument is sensitive
@@ -52,8 +53,18 @@ BACKGROUND_JITTER = 0.10
 CENTER_FRACTION = 0.025
 
 
+def _rng(value):
+    if not isinstance(value, (np.random.Generator, np.random.RandomState)):
+        raise ValueError(f"rng must be a NumPy random generator, got {value!r}")
+    return value
+
+
 def plant(ca, rng):
     """Return (concern_by_residue, centers) with a known sequence-far spatial halo."""
+    ca = _ca_map(ca)
+    rng = _rng(rng)
+    if not ca:
+        raise ValueError("residue sites must not be empty")
     keys = list(ca)
     xyz = np.array([ca[k] for k in keys])
     n_centers = max(3, int(round(CENTER_FRACTION * len(keys))))
@@ -83,6 +94,8 @@ def plant(ca, rng):
 
 
 def run_one(pdb_id, seed=0):
+    pdb_id = _pdb_id(pdb_id)
+    seed = _strict_integer(seed, "random seed")
     model = load_model(model_path(pdb_id))
     hierarchy = model.get_hierarchy()
     if hierarchy.atoms_size() > MAX_ATOMS:
@@ -119,7 +132,12 @@ def main():
     ap.add_argument("--n", type=int, default=40)
     args = ap.parse_args()
 
-    ids = [l.strip() for l in open(args.ids) if l.strip()][:args.n]
+    try:
+        ids = read_ids(args.ids)
+        n = _strict_integer(args.n, "structure limit")
+    except ValueError as exc:
+        ap.error(str(exc))
+    ids = ids[:n]
     recs = []
     for i, pid in enumerate(ids, 1):
         try:

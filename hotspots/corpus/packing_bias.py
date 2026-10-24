@@ -43,8 +43,10 @@ sys.path.insert(0, HERE)
 from concern import molprobity_concern_events  # noqa: E402
 from density import (DEFAULT_RADIUS, KNEE, atom_density,  # noqa: E402
                      build_density_fields, compute_density)
-from events import ALL_METRICS, extract_all, load_model  # noqa: E402
-from figure_data import MAX_ATOMS, MAX_VOXELS, heavy_mask, model_path  # noqa: E402
+from events import (ALL_METRICS, _positive_finite, extract_all,  # noqa: E402
+                    load_model)
+from figure_data import (MAX_ATOMS, MAX_VOXELS, _output_dir, _pdb_id,  # noqa: E402
+                         heavy_mask, model_path, read_ids)
 
 SPACING = 1.0
 
@@ -54,7 +56,29 @@ SPACING = 1.0
 ENVELOPE_MIN_ATOMS = 1.0
 
 
+def _input_dir(value):
+    path = _output_dir(value)
+    if not os.path.isdir(path):
+        raise ValueError(f"result directory does not exist: {value!r}")
+    return path
+
+
+def _shard(value):
+    if not isinstance(value, str) or "/" not in value:
+        raise ValueError(f"shard must be K/N, got {value!r}")
+    try:
+        k, n = (int(x) for x in value.split("/", 1))
+    except ValueError as exc:
+        raise ValueError(f"shard must be K/N, got {value!r}") from exc
+    if n <= 0 or not 0 <= k < n:
+        raise ValueError(f"shard must satisfy 0 <= K < N, got {value!r}")
+    return k, n
+
+
 def run_one(pdb_id, spacing=SPACING, radius=DEFAULT_RADIUS):
+    pdb_id = _pdb_id(pdb_id)
+    spacing = _positive_finite(spacing, "field spacing")
+    radius = _positive_finite(radius, "density radius")
     started = time.time()
     rec = {"id": pdb_id}
     try:
@@ -184,6 +208,7 @@ def _done(rec, started):
 
 
 def report(out_dir):
+    out_dir = _input_dir(out_dir)
     recs = []
     for p in sorted(glob.glob(os.path.join(out_dir, "packing*.jsonl"))):
         with open(p) as fh:
@@ -295,19 +320,22 @@ def main():
     ap.add_argument("--report", action="store_true")
     args = ap.parse_args()
 
-    if args.report:
-        report(args.out_dir)
-        return
-
-    ids = [l.strip() for l in open(args.ids) if l.strip()]
-    shard = None
-    if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
-        shard = (k, n)
+    try:
+        if args.report:
+            report(args.out_dir)
+            return
+        ids = read_ids(args.ids)
+        shard = _shard(args.shard) if args.shard is not None else None
+        out_dir = _output_dir(args.out_dir)
+        radius = _positive_finite(args.radius, "density radius")
+    except ValueError as exc:
+        ap.error(str(exc))
+    if shard is not None:
+        k, n = shard
         ids = [x for i, x in enumerate(ids) if i % n == k]
-    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     tag = "" if shard is None else ".shard%dof%d" % shard
-    path = os.path.join(args.out_dir, "packing%s.jsonl" % tag)
+    path = os.path.join(out_dir, "packing%s.jsonl" % tag)
     done = set()
     if os.path.exists(path):
         with open(path) as fh:
@@ -317,7 +345,7 @@ def main():
         len(ids), " (shard %d/%d)" % shard if shard else "", path), flush=True)
 
     for n, pid in enumerate(todo, 1):
-        rec = run_one(pid, radius=args.radius)
+        rec = run_one(pid, radius=radius)
         with open(path, "a") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
         note = ("rho=%.2f hot=%.2f%%" % (rec.get("spearman_density_vs_packing") or -9,

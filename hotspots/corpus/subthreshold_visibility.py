@@ -40,11 +40,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "hotspots"))
 sys.path.insert(0, HERE)
 
 from concern import molprobity_concern_events  # noqa: E402
-from events import _ADAPTERS, _load_shared, load_model  # noqa: E402
-from figure_data import MAX_ATOMS, model_path  # noqa: E402
+from events import (_ADAPTERS, _load_shared, _nonnegative_finite,  # noqa: E402
+                    _strict_integer, load_model)
+from figure_data import (MAX_ATOMS, _output_dir, _pdb_id, model_path,  # noqa: E402
+                         read_ids)
 from outlier_neighborhood import (  # noqa: E402
     CONTROL_TRIALS, DIST_EDGES, FLAGGED, MIN_OUTLIERS, MIN_SEQ_SEP,
-    RESIDUE_METRICS, _residue_ca,
+    RESIDUE_METRICS, _ca_map, _concern_map, _key_sequence, _key_set,
+    _residue_ca,
 )
 
 ve = _load_shared()
@@ -57,7 +60,31 @@ NEAR_OFFSETS = (-3, -2, 2, 3)
 FAR_LO, FAR_HI = 4.0, 6.0
 
 
+def _input_dir(value):
+    path = _output_dir(value)
+    if not os.path.isdir(path):
+        raise ValueError(f"result directory does not exist: {value!r}")
+    return path
+
+
+def _shard(value):
+    if not isinstance(value, str) or "/" not in value:
+        raise ValueError(f"shard must be K/N, got {value!r}")
+    try:
+        k, n = (int(x) for x in value.split("/", 1))
+    except ValueError as exc:
+        raise ValueError(f"shard must be K/N, got {value!r}") from exc
+    if n <= 0 or not 0 <= k < n:
+        raise ValueError(f"shard must satisfy 0 <= K < N, got {value!r}")
+    return k, n
+
+
 def _frac_above(conc, keys, band):
+    conc = _concern_map(conc)
+    keys = _key_sequence(keys, "profile residues")
+    band = _nonnegative_finite(band, "concern band")
+    if band > 1.0:
+        raise ValueError("concern band must be at most 1.0")
     if not keys:
         return None, 0
     hits = sum(1 for k in keys if conc.get(k, 0.0) >= band)
@@ -65,6 +92,9 @@ def _frac_above(conc, keys, band):
 
 
 def _near_seq(ca, centers, exclude):
+    ca = _ca_map(ca)
+    centers = _key_sequence(centers, "outlier centers")
+    exclude = _key_set(exclude)
     out = set()
     for (chain, rs, ic) in centers:
         for o in NEAR_OFFSETS:
@@ -76,6 +106,10 @@ def _near_seq(ca, centers, exclude):
 
 def _near_space(ca, centers, exclude, min_sep=MIN_SEQ_SEP):
     """Residues in the 4-6 A shell of a *sequence-far* center."""
+    ca = _ca_map(ca)
+    centers = _key_sequence(centers, "outlier centers")
+    exclude = _key_set(exclude)
+    min_sep = _strict_integer(min_sep, "minimum sequence separation")
     keys = [k for k in ca if k not in exclude]
     centers = [c for c in centers if c in ca]
     if not keys or not centers:
@@ -95,6 +129,8 @@ def _near_space(ca, centers, exclude, min_sep=MIN_SEQ_SEP):
 
 
 def run_one(pdb_id, seed=0):
+    pdb_id = _pdb_id(pdb_id)
+    seed = _strict_integer(seed, "random seed")
     started = time.time()
     rec = {"id": pdb_id}
     try:
@@ -170,6 +206,7 @@ def run_one(pdb_id, seed=0):
 
 
 def report(out_dir):
+    out_dir = _input_dir(out_dir)
     recs = []
     for p in sorted(glob.glob(os.path.join(out_dir, "subvis*.jsonl"))):
         with open(p) as fh:
@@ -228,19 +265,21 @@ def main():
     ap.add_argument("--report", action="store_true")
     args = ap.parse_args()
 
-    if args.report:
-        report(args.out_dir)
-        return
-
-    ids = [l.strip() for l in open(args.ids) if l.strip()]
-    shard = None
-    if args.shard:
-        k, n = (int(x) for x in args.shard.split("/"))
-        shard = (k, n)
+    try:
+        if args.report:
+            report(args.out_dir)
+            return
+        ids = read_ids(args.ids)
+        shard = _shard(args.shard) if args.shard is not None else None
+        out_dir = _output_dir(args.out_dir)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if shard is not None:
+        k, n = shard
         ids = [x for i, x in enumerate(ids) if i % n == k]
-    os.makedirs(args.out_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     tag = "" if shard is None else ".shard%dof%d" % shard
-    path = os.path.join(args.out_dir, "subvis%s.jsonl" % tag)
+    path = os.path.join(out_dir, "subvis%s.jsonl" % tag)
     done = set()
     if os.path.exists(path):
         with open(path) as fh:

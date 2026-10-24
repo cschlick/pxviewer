@@ -26,6 +26,8 @@ except ImportError as exc:                                    # pragma: no cover
     print("OK")
     sys.exit(0)
 
+import accumulation                                         # noqa: E402
+import alpha_accumulation                                   # noqa: E402
 import analyze_channels                                      # noqa: E402
 import analyze_planted                                       # noqa: E402
 import calibration_cuts                                      # noqa: E402
@@ -45,7 +47,11 @@ import make_concern_maps                                     # noqa: E402
 import make_local_cc_map                                     # noqa: E402
 import novel_regions                                         # noqa: E402
 import outlier_neighborhood                                  # noqa: E402
+import packing_bias                                          # noqa: E402
 import run_corpus                                            # noqa: E402
+import subthreshold_value                                    # noqa: E402
+import subthreshold_visibility                               # noqa: E402
+import synthetic_control                                     # noqa: E402
 
 
 def _raises_value_error(fn, *args, **kwargs):
@@ -521,11 +527,15 @@ def exercise_corpus_utility_boundaries():
             (concern_map, ca, object(), {key}),
             (concern_map, ca, [key], object()),
             (concern_map, ca, [key], {key}, "6"),
+            (concern_map, ca, [key], {key}, -1),
             ):
         _raises_value_error(outlier_neighborhood._dist_profile_seqfar, *args)
     _raises_value_error(
         outlier_neighborhood._cross_profile,
         object(), ca, [key], {key})
+    _raises_value_error(
+        outlier_neighborhood._cross_profile,
+        {"rama": concern_map}, ca, [key], {key}, -1)
     _raises_value_error(
         outlier_neighborhood._profiles,
         concern_map, {"A": ["bad"]}, ca, [key], {key})
@@ -624,6 +634,130 @@ def exercise_corpus_utility_boundaries():
             with open(sample + ".json") as handle:
                 meta = json.load(handle)
             assert meta["n"] == 2 and meta["sample"] == sample
+        finally:
+            sys.argv = argv
+
+
+def exercise_analysis_utility_boundaries():
+    event = events.Event("rama", 0.5, [(0.0, 0.0, 0.0)])
+    fld = field.Field(np.ones((2, 2, 2)), (0.0, 0.0, 0.0),
+                      1.0, 1.0, 1.0)
+
+    _raises_value_error(accumulation._fields_from, object(), 1.0, 2.0,
+                        "family", 1.0, [event])
+    _raises_value_error(accumulation._fields_from, [], 0.0, 2.0,
+                        "family", 1.0, [event])
+    _raises_value_error(accumulation._fields_from, [], 1.0, float("nan"),
+                        "family", 1.0, [event])
+    _raises_value_error(accumulation._fields_from, [], 1.0, 2.0,
+                        "bogus", 1.0, [event])
+    _raises_value_error(accumulation._fields_from, [], 1.0, 2.0,
+                        "family", True, [event])
+    _raises_value_error(accumulation._fields_from, [], 1.0, 2.0,
+                        "family", 1.0, object())
+    assert accumulation._fields_from([], 1.0, 2.0, "family", 1.0,
+                                     [event]) is None
+    mask = np.zeros((2, 2, 2), dtype=bool)
+    _raises_value_error(
+        accumulation._heldout_enrichment, object(), mask, {}, 0)
+    _raises_value_error(
+        accumulation._heldout_enrichment, fld, np.ones((2, 2, 2)), {}, 0)
+    _raises_value_error(
+        accumulation._heldout_enrichment, fld, mask, object(), 0)
+    _raises_value_error(
+        accumulation._heldout_enrichment, fld, mask, {}, True)
+    _raises_value_error(
+        accumulation._heldout_enrichment, fld, mask,
+        {"shared_clash": object(), "clash_model": object()}, 0)
+    shared = figure_data.ve.ValidationEvent(
+        "clash", 1.0, "overlap", True, atom_indices=(0,))
+    _raises_value_error(
+        accumulation._heldout_enrichment, fld, mask,
+        {"shared_clash": [shared], "clash_model": object()}, 0)
+    assert accumulation._heldout_enrichment(fld, mask, {}, 0) is None
+    for kwargs in (
+            {"pdb_id": 3}, {"pdb_id": "../x"}, {"spacing": 0.0},
+            {"sigma": float("nan")}, {"combine": "bogus"}, {"p": 0.0},
+            {"seed": True}):
+        if "pdb_id" in kwargs:
+            _raises_value_error(accumulation.run_one, kwargs.pop("pdb_id"))
+        else:
+            _raises_value_error(accumulation.run_one, "1abc", **kwargs)
+
+    _raises_value_error(alpha_accumulation.alpha_of, "bad")
+    _raises_value_error(alpha_accumulation.alpha_of, "1")
+    _raises_value_error(alpha_accumulation.alpha_of, ["1"])
+    _raises_value_error(alpha_accumulation.alpha_of, True)
+    _raises_value_error(alpha_accumulation.alpha_of, [True])
+    _raises_value_error(alpha_accumulation.alpha_of, [1.0 + 0.0j])
+    _raises_value_error(alpha_accumulation.alpha_of, [float("nan")])
+    _raises_value_error(alpha_accumulation.alpha_of, [1.0], 0.0)
+    assert np.allclose(alpha_accumulation.alpha_of([0.0, 1.0], 0.1),
+                       [0.0, 1.0 - np.exp(-0.1)])
+    _raises_value_error(alpha_accumulation.run_one, 3)
+    _raises_value_error(alpha_accumulation.run_one, "../x")
+    _raises_value_error(alpha_accumulation.run_one, "1abc", spacing=0.0)
+    _raises_value_error(alpha_accumulation.run_one, "1abc", sigma=float("nan"))
+
+    _raises_value_error(packing_bias.run_one, 3)
+    _raises_value_error(packing_bias.run_one, "../x")
+    _raises_value_error(packing_bias.run_one, "1abc", spacing=0.0)
+    _raises_value_error(packing_bias.run_one, "1abc", radius=float("nan"))
+
+    _raises_value_error(subthreshold_value._binary, object(), mask)
+    _raises_value_error(subthreshold_value._binary, fld, np.ones((2, 2, 2)))
+    binary = subthreshold_value._binary(fld, mask)
+    assert binary.data.sum() == 0.0
+    _raises_value_error(subthreshold_value.run_one, 3)
+    _raises_value_error(subthreshold_value.run_one, "../x")
+    _raises_value_error(subthreshold_value.run_one, "1abc", seed=True)
+    _raises_value_error(subthreshold_value.run_one, "1abc", spacing=0.0)
+
+    key = ("A", 1, "")
+    ca = {key: (0.0, 0.0, 0.0), ("A", 4, ""): (5.0, 0.0, 0.0)}
+    conc = {key: 1.0, ("A", 4, ""): 0.6}
+    _raises_value_error(subthreshold_visibility._frac_above, object(), [key], 0.5)
+    _raises_value_error(subthreshold_visibility._frac_above, conc, object(), 0.5)
+    _raises_value_error(subthreshold_visibility._frac_above, conc, [key], float("nan"))
+    _raises_value_error(subthreshold_visibility._frac_above, conc, [key], 1.1)
+    assert subthreshold_visibility._frac_above(conc, [("A", 4, "")], 0.5) == (1.0, 1)
+    _raises_value_error(subthreshold_visibility._near_seq, object(), [key], {key})
+    _raises_value_error(subthreshold_visibility._near_seq, ca, object(), {key})
+    _raises_value_error(subthreshold_visibility._near_seq, ca, [key], object())
+    _raises_value_error(
+        subthreshold_visibility._near_space, ca, [key], {key}, "6")
+    _raises_value_error(
+        subthreshold_visibility._near_space, ca, [key], {key}, -1)
+    _raises_value_error(subthreshold_visibility.run_one, 3)
+    _raises_value_error(subthreshold_visibility.run_one, "../x")
+    _raises_value_error(subthreshold_visibility.run_one, "1abc", seed=True)
+
+    _raises_value_error(synthetic_control.plant, object(), np.random.default_rng(0))
+    _raises_value_error(synthetic_control.plant, {}, np.random.default_rng(0))
+    _raises_value_error(synthetic_control.plant, ca, object())
+    planted, centers = synthetic_control.plant(ca, np.random.default_rng(0))
+    assert len(planted) == len(ca) and centers and all(
+        planted[c] == 1.0 for c in centers)
+    _raises_value_error(synthetic_control.run_one, 3)
+    _raises_value_error(synthetic_control.run_one, "../x")
+    _raises_value_error(synthetic_control.run_one, "1abc", seed=True)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        missing = os.path.join(tmp, "missing")
+        for module in (
+                accumulation, alpha_accumulation, packing_bias,
+                subthreshold_value, subthreshold_visibility):
+            _raises_value_error(module.report, missing)
+            for shard in ("1/0", "2/2", "x/y", "1/2/3", object()):
+                _raises_value_error(module._shard, shard)
+
+        ids = os.path.join(tmp, "ids.txt")
+        with open(ids, "w") as handle:
+            handle.write("1abc\n")
+        argv = sys.argv
+        try:
+            sys.argv = ["synthetic_control.py", ids, "--n", "-1"]
+            _raises_system_exit(synthetic_control.main)
         finally:
             sys.argv = argv
 

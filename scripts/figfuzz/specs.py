@@ -1726,6 +1726,48 @@ def corpus(data_dir, seed=0):
               "and filenames. Bad inputs must fail before sampling or file "
               "writes; metadata must never overwrite the drawn sample.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ad01-accumulation-boundaries", "Accumulation boundaries",
+              "Exercise hotspots corpus accumulation subset-field and run "
+              "boundaries with malformed events, spacing, sigma, combine, "
+              "norm powers, seeds, masks and extras. Bad inputs must fail "
+              "before model loads, waits, field builds or null work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ad02-alpha-accumulation-boundaries", "Alpha accumulation boundaries",
+              "Exercise hotspots corpus alpha_accumulation alpha transforms "
+              "and run_one with malformed line integrals, extinction values, "
+              "IDs, spacing and sigma. Bad inputs must fail before model "
+              "loads or field builds.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ad03-packing-bias-boundaries", "Packing bias boundaries",
+              "Exercise hotspots corpus packing_bias run_one and report "
+              "boundaries with malformed IDs, spacing, radius, roots and "
+              "shards. Bad inputs must fail before model loading, density "
+              "fields or output state.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ad04-subthreshold-value-boundaries", "Subthreshold value boundaries",
+              "Exercise hotspots corpus subthreshold_value binary masks and "
+              "run_one with malformed fields, masks, IDs, spacing, sigma, "
+              "seeds, report roots and shards. Bad inputs must fail before "
+              "timeout, waits, model loads or figure-C work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ad05-subthreshold-visibility-boundaries", "Subthreshold visibility boundaries",
+              "Exercise hotspots corpus subthreshold_visibility fraction and "
+              "near-neighborhood helpers with malformed concern maps, residue "
+              "keys, bands, centers, exclusions and run controls. Bad inputs "
+              "must fail before model loads or profile work.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ad06-synthetic-control-boundaries", "Synthetic control boundaries",
+              "Exercise hotspots corpus synthetic_control plant/run/main "
+              "inputs with malformed CA maps, RNGs, IDs, seeds, ID lists and "
+              "limits. Bad inputs must fail before model loading or planted "
+              "profile work.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 
