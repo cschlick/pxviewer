@@ -844,12 +844,13 @@ export class LiveViewer {
      * Representations hang off the live structure, so they coordinate-update per frame.
      */
     async setRepresentations(specs: any[]) {
-        if (!Array.isArray(specs)) return;
+        const decoded = decodeRepresentationSpecs(specs, this.nAtoms);
+        if (!decoded) return;
         const selections = new Map<any, number[]>();
-        for (const spec of specs) {
-            if (!spec || typeof spec !== 'object' || typeof spec.type !== 'string') return;
-            if (spec.on) {
+        for (const spec of decoded) {
+            if (spec.on !== undefined) {
                 const indices = decodeIndexSet(spec.on, this.nAtoms - 1);
+                if (indices === undefined) return;
                 if (indices.length) selections.set(spec, indices);
             }
         }
@@ -861,8 +862,8 @@ export class LiveViewer {
             this.cartoonReprNodes = [];
             this.focusRibbonMaskNodes = [];
         }
-        const list = specs.length
-            ? specs
+        const list = decoded.length
+            ? decoded
             : [{ type: 'ball-and-stick', color: 'element-symbol' }];
         // Cartoon/ribbon geometry represents residues, not individual atoms. Although Mol*
         // is kept at element granularity for measurements and atomistic representations,
@@ -928,6 +929,7 @@ export class LiveViewer {
     /** Called from control messages, which already run on the apply chain — so this
      *  refreshes directly (enqueueing would deadlock the chain on itself). */
     setFocusRibbonMask(enabled: boolean) {
+        if (typeof enabled !== 'boolean') return Promise.resolve();
         this.focusRibbonMaskEnabled = enabled;
         return this.refreshFocusRibbonMask();
     }
@@ -999,24 +1001,26 @@ export class LiveViewer {
 
     /** Clip this model's representations to a front/rear slab. */
     async setSlab(slab: Slab) {
-        this.slab = { ...slab };
+        const decoded = decodeClipSlab(slab);
+        if (!decoded) return;
+        this.slab = { ...decoded };
         const version = ++this.slabVersion;
         // An open slab lifts every clip a selection ever stood for, including the
         // depth slab orient() parks on the camera's near/far planes -- the
         // per-representation objects below cannot reach it, so the sphere would
         // lift while the view stays depth-clipped around the old selection.
         const camera = this.plugin.canvas3d?.camera;
-        if (camera && slabIsOpen(slab) && camera.state.radiusMax) {
+        if (camera && slabIsOpen(decoded) && camera.state.radiusMax) {
             const radius = Math.max(camera.state.radiusMax, 1.0);
             // Lift only: a radius already deeper than the scene bound is a
             // caller-set depth (a saved view restores radius != radiusMax), not
             // a parked slab to release — shrinking it clobbered restored
             // cameras by the scene bound (figfuzz n05).
             if (camera.state.radius < radius) camera.setState({ radius });
-        } else if (camera && typeof slab.depth === 'number') {
+        } else if (camera && typeof decoded.depth === 'number') {
             // A lifted clip is re-applied away from the camera flight that set its
             // depth slab up, so the near/far cut travels with the message instead.
-            const radius = Math.max(slab.depth, 1.0);
+            const radius = Math.max(decoded.depth, 1.0);
             if (radius !== camera.state.radius) camera.setState({ radius });
         }
         await this.reaimSlab(version);
@@ -1196,13 +1200,15 @@ export class LiveViewer {
 
     /** Show the selection overlay on the given positional atom indices (empty clears). */
     setHighlight(indices: number[]) {
+        const decoded = decodeIndexSet({ list: indices }, this.nAtoms - 1);
+        if (decoded === undefined) return;
         const structure = this.currentStructure();
-        this.highlightIndices = indices;
-        if (!structure || indices.length === 0) {
+        this.highlightIndices = decoded;
+        if (!structure || decoded.length === 0) {
             this.clearSelection();
             return;
         }
-        this.highlightLoci = lociFromElementIndices(structure, indices);
+        this.highlightLoci = lociFromElementIndices(structure, decoded);
         this.applyOwnSelection(this.highlightLoci);
     }
 
@@ -1235,7 +1241,7 @@ export class LiveViewer {
      */
     markGrabbed(atom: number) {
         const structure = this.currentStructure();
-        if (!structure) return;
+        if (!structure || !Number.isSafeInteger(atom) || atom < 0 || atom >= this.nAtoms) return;
         try {
             this.plugin.managers.interactivity.lociHighlights.highlightOnly({
                 loci: lociFromElementIndices(structure, [atom]),
@@ -1259,9 +1265,18 @@ export class LiveViewer {
      *  viewport. Both keep the current orientation — a dolly, not an orbit.
      */
     focusIndices(indices: number[], opts?: { distance?: number; frame?: boolean }) {
+        const decoded = decodeIndexSet({ list: indices }, this.nAtoms - 1);
+        if (decoded === undefined || !decoded.length) return;
+        if (opts !== undefined) {
+            if (!opts || typeof opts !== 'object' || Array.isArray(opts)
+                    || Object.keys(opts).some((key) => !['distance', 'frame'].includes(key))
+                    || (opts.distance !== undefined
+                        && (!finiteNumber(opts.distance) || opts.distance <= 0))
+                    || (opts.frame !== undefined && typeof opts.frame !== 'boolean')) return;
+        }
         const structure = this.currentStructure();
-        if (!structure || indices.length === 0) return;
-        const loci = lociFromElementIndices(structure, indices);
+        if (!structure) return;
+        const loci = lociFromElementIndices(structure, decoded);
         // focusLoci on an empty loci aims the camera at the origin — indices can
         // resolve to nothing (stale element ids, a structure that re-loaded
         // since), and "nothing to focus" must not move the camera. The scene
@@ -1282,8 +1297,8 @@ export class LiveViewer {
         const v = Vec3();
         const positions: Vec3[] = [];
         if (this.cx && this.nAtoms) {
-            for (let i = 0; i < indices.length; i++) {
-                const a = indices[i];
+            for (let i = 0; i < decoded.length; i++) {
+                const a = decoded[i];
                 if (a < 0 || a >= this.nAtoms) continue;
                 const p = Vec3.create(this.cx[a], this.cy[a], this.cz[a]);
                 boundary.includePosition(p);
@@ -1350,7 +1365,7 @@ export class LiveViewer {
         const collapsed = positions.length > 8 && sphere.radius < 1.0;
         if (positions.length === 0 || farOutsideScene || collapsed) {
             // The loci themselves are suspect — do not hand them to focusLoci.
-            console.warn(`[pxviewer] focus: degenerate loci (${indices.length} idx -> ${loci.elements.length} units, ${positions.length} pos, r=${sphere.radius.toFixed(2)}, c=(${center[0].toFixed(1)},${center[1].toFixed(1)},${center[2].toFixed(1)}), nAtoms=${this.nAtoms}, cx0=${this.cx ? this.cx[0].toFixed(2) : '—'}) — framing scene instead`);
+            console.warn(`[pxviewer] focus: degenerate loci (${decoded.length} idx -> ${loci.elements.length} units, ${positions.length} pos, r=${sphere.radius.toFixed(2)}, c=(${center[0].toFixed(1)},${center[1].toFixed(1)},${center[2].toFixed(1)}), nAtoms=${this.nAtoms}, cx0=${this.cx ? this.cx[0].toFixed(2) : '—'}) — framing scene instead`);
             focusScene();
             return;
         }
@@ -1407,18 +1422,21 @@ export class LiveViewer {
     orient(target: number[], up: number[], direction: number[], radius: number,
            extents?: number[], clip: boolean = true) {
         const camera = this.plugin.canvas3d?.camera;
-        if (!camera) return;
-        const finite3 = (v: number[]) => v.length === 3 && v.every(Number.isFinite);
+        if (!camera || typeof clip !== 'boolean') return;
         // A degenerate or non-finite frame must never reach setState: a zero-length
         // axis normalizes to NaN and poisons the camera for every later message.
-        if (!finite3(target) || !finite3(up) || !finite3(direction)
-            || !Number.isFinite(radius) || radius <= 0) return;
+        if (!finiteVec(target) || !finiteVec(up) || !finiteVec(direction)
+            || !finiteNumber(radius) || radius <= 0) return;
         const t = Vec3.create(target[0], target[1], target[2]);
         const u = Vec3.create(up[0], up[1], up[2]);
         const d = Vec3.create(direction[0], direction[1], direction[2]);
-        if (Vec3.magnitude(u) < 1e-9 || Vec3.magnitude(d) < 1e-9) return;
+        const uN = Vec3.magnitude(u), dN = Vec3.magnitude(d);
+        if (uN < 1e-9 || dN < 1e-9) return;
+        const cross = Vec3.cross(Vec3(), d, u);
+        if (Vec3.magnitude(cross) < 1e-9 * uN * dN) return;
         if (extents !== undefined
-            && !(extents.length === 3 && extents.every((e) => Number.isFinite(e) && e >= 0))) return;
+            && !(Array.isArray(extents) && extents.length === 3
+                && extents.every((e) => Number.isFinite(e) && e >= 0))) return;
         if (extents && extents.length === 3) {
             // Fill the frame with the selection, and clip a slab that just contains it.
             // The camera's near/far planes derive from state.radius (near = distance -
@@ -1503,34 +1521,37 @@ export class LiveViewer {
         groups: number[][],
         options: { opacity?: number; label?: boolean; text?: string },
     ) {
+        const decoded = decodePrimitiveCommand(
+            { action: 'add', id, kind, groups, options }, this.nAtoms);
         const structure = this.currentStructure();
-        if (!structure) return;
-        await this.removePrimitive(id); // replace if this id already exists
-        const loci = groups.map((g) => lociFromElementIndices(structure, g));
+        if (decoded?.action !== 'add' || !structure) return;
+        await this.removePrimitive(decoded.id); // replace if this id already exists
+        const loci = decoded.groups.map((g) => lociFromElementIndices(structure, g));
         const m = this.plugin.managers.structure.measurement;
-        const opacity = options.opacity ?? 0.35;
-        const withText = <T extends string>(base: T[]): T[] => (options.label === false ? base : ([...base, 'text'] as T[]));
+        const opacity = decoded.options.opacity ?? 0.35;
+        const withText = <T extends string>(base: T[]): T[] => (decoded.options.label === false ? base : ([...base, 'text'] as T[]));
         let res: any;
-        if (kind === 'distance' && loci.length >= 2) {
+        if (decoded.kind === 'distance') {
             res = await m.addDistance(loci[0], loci[1], {
                 visualParams: { visuals: withText(['lines']) as any },
             });
-        } else if (kind === 'angle' && loci.length >= 3) {
+        } else if (decoded.kind === 'angle') {
             res = await m.addAngle(loci[0], loci[1], loci[2], {
                 visualParams: { visuals: withText(['vectors', 'sector', 'arc']) as any, sectorOpacity: opacity },
             });
-        } else if (kind === 'dihedral' && loci.length >= 4) {
+        } else if (decoded.kind === 'dihedral') {
             res = await m.addDihedral(loci[0], loci[1], loci[2], loci[3], {
                 visualParams: { visuals: withText(['vectors', 'extenders', 'connector', 'sector']) as any, sectorOpacity: opacity },
             });
-        } else if (kind === 'label' && loci.length >= 1) {
-            res = await m.addLabel(loci[0], { visualParams: { customText: options.text ?? '' } });
+        } else {
+            res = await m.addLabel(loci[0], { visualParams: { customText: decoded.options.text ?? '' } });
         }
-        if (res?.selection) this.primitives.set(id, res.selection);
+        if (res?.selection) this.primitives.set(decoded.id, res.selection);
     }
 
     /** Remove a single primitive by id. */
     async removePrimitive(id: string) {
+        if (typeof id !== 'string' || !id.length) return;
         const selection = this.primitives.get(id);
         if (!selection) return;
         this.primitives.delete(id);
@@ -1553,14 +1574,16 @@ export class LiveViewer {
      * atom indices (Mol*'s `atom_index` == our source-index identity).
      */
     async setInteractions(contacts: { kind: string; a: number; b: number; description?: string }[]) {
-        if (!contacts || contacts.length === 0) {
+        const decoded = decodeInteractionContacts(contacts, this.nAtoms);
+        if (!decoded) return;
+        if (!decoded.length) {
             await this.clearInteractions();
             return;
         }
         const ref = this.structure.ref;
         // Each endpoint is a single atom addressed by its source index; both sides
         // live in the same live structure, so a/bStructureRef are the same ref.
-        const interactions = contacts.map((c) => ({
+        const interactions = decoded.map((c) => ({
             kind: c.kind,
             aStructureRef: ref,
             a: { atom_index: c.a },
@@ -1603,14 +1626,16 @@ export class LiveViewer {
      * the pairs are exactly the ones Python computed.
      */
     async setClashes(pairs: { a: number; b: number }[]) {
-        if (!pairs || pairs.length === 0) {
+        const decoded = decodeClashPairs(pairs, this.nAtoms);
+        if (!decoded) return;
+        if (!decoded.length) {
             await this.clearClashes();
             return;
         }
         const ref = this.structure.ref;
         // Marker kind is arbitrary (this node renders only 'unknown', restyled as a
         // clash); the identity that matters is the atom_index pair.
-        const interactions = pairs.map((p) => ({
+        const interactions = decoded.map((p) => ({
             kind: 'unknown',
             aStructureRef: ref,
             a: { atom_index: p.a },
@@ -1726,14 +1751,19 @@ export class LiveViewer {
 
     /** Set the live window's look; repaints a standing window in place. */
     async setMapBoxStyle(positive?: string, negative?: string, style?: string) {
-        const pos = typeof positive === 'string' ? decodeColor(positive) : undefined;
-        const neg = typeof negative === 'string' ? decodeColor(negative) : undefined;
+        if ((positive !== undefined && typeof positive !== 'string')
+                || (negative !== undefined && typeof negative !== 'string')
+                || (style !== undefined && typeof style !== 'string')) return;
+        const pos = positive === undefined ? undefined : decodeColor(positive);
+        const neg = negative === undefined ? undefined : decodeColor(negative);
+        const visuals = style === undefined
+            ? undefined : STYLE_VISUALS[(style as string).toLowerCase()];
+        if ((positive !== undefined && pos === undefined)
+                || (negative !== undefined && neg === undefined)
+                || (style !== undefined && !visuals)) return;
         if (pos !== undefined) this.mapBoxColors.positive = pos;
         if (neg !== undefined) this.mapBoxColors.negative = neg;
-        if (typeof style === 'string') {
-            const visuals = STYLE_VISUALS[style.toLowerCase()];
-            if (visuals) this.mapBoxVisuals = visuals as ('solid' | 'wireframe')[];
-        }
+        if (visuals) this.mapBoxVisuals = visuals as ('solid' | 'wireframe')[];
         if (!this.mapBoxReprRefs.length) return;
         const colors = [this.mapBoxColors.positive, this.mapBoxColors.negative];
         const build = this.plugin.state.data.build();
@@ -1862,8 +1892,8 @@ export class LiveViewer {
      * re-streaming the grid.
      */
     async setHotspotOpacity(knee: number) {
-        if (!Number.isFinite(knee)) return;
-        this.hotspotKnee = Math.max(0, Math.min(1, knee));
+        if (!Number.isFinite(knee) || knee < 0 || knee > 1) return;
+        this.hotspotKnee = knee;
         if (!this.hotspotRepr?.ref) return;
         await this.plugin.state.data.build().to(this.hotspotRepr.ref).update(this.hotspotReprParams()).commit();
     }
@@ -1878,19 +1908,13 @@ export class LiveViewer {
         anchors: { yellow: number; orange: number; red: number } | undefined,
         colors?: [number, number][],
     ) {
-        const validAnchors = anchors
-            && [anchors.yellow, anchors.orange, anchors.red]
-                .every((v) => Number.isFinite(v) && v >= 0 && v <= 1)
-            && anchors.yellow <= anchors.orange && anchors.orange <= anchors.red;
-        this.hotspotAnchors = validAnchors ? anchors : undefined;
+        const decoded = decodeHotspotAnchors({ anchors, colors });
+        if (!decoded) return;
         // An explicit [rgb, stop] ramp overrides both anchor modes wholesale — the
         // map-model CC deficit cloud paints the px spectrum this way. Cleared whenever
         // an anchors message arrives without one, so the severity/concern ramps return.
-        const validStops = colors && colors.every(
-            ([rgb, stop], i) => Number.isSafeInteger(rgb) && rgb >= 0 && rgb <= 0xffffff
-                && Number.isFinite(stop) && stop >= 0 && stop <= 1
-                && (i === 0 || stop >= colors[i - 1][1]));
-        this.hotspotColorStops = validStops && colors.length ? colors : undefined;
+        this.hotspotAnchors = decoded.anchors;
+        this.hotspotColorStops = decoded.colors?.length ? decoded.colors : undefined;
         if (!this.hotspotRepr?.ref) return;
         await this.plugin.state.data.build().to(this.hotspotRepr.ref).update(this.hotspotReprParams()).commit();
     }
@@ -1965,8 +1989,8 @@ export class LiveViewer {
 
     /** Set the display resolution (1 = full grid, n = every nth voxel) and rebuild. */
     async setLocalresDownsample(factor: number) {
-        if (!Number.isFinite(factor) || factor < 1) return;
-        this.localresFactor = Math.max(1, Math.round(factor));
+        if (!Number.isSafeInteger(factor) || factor < 1) return;
+        this.localresFactor = factor;
         const held = this.localresGrids;
         if (!held || this.localresLevel === undefined) return;  // stored; applied with the payload
         const shape = await this.buildLocalresShape(
@@ -2006,6 +2030,7 @@ export class LiveViewer {
      * isosurface's: the grids, level and domain all stay, so showing again is instant.
      */
     setLocalresVisible(visible: boolean) {
+        if (typeof visible !== 'boolean') return;
         this.localresVisible = visible;
         if (this.localresSurface && this.localresSurface.ref) {
             setSubtreeVisibility(this.plugin.state.data, this.localresSurface.ref, !visible);
@@ -2117,6 +2142,7 @@ export class LiveViewer {
      *  deleted outright, so every node still here belongs to a visible overlay and
      *  should come back with the model. */
     setStructureVisible(visible: boolean) {
+        if (typeof visible !== 'boolean') return;
         if (this.structure?.ref) {
             setSubtreeVisibility(this.plugin.state.data, this.structure.ref, !visible);
         }
@@ -2154,10 +2180,13 @@ export class LiveViewer {
      * in one Mesh). Empty `primitives` clears the channel.
      */
     async setMarkup(channel: number, primitives: MarkupPrimitive[]) {
+        const decoded = Number.isSafeInteger(channel) && channel >= 0
+            ? decodeMarkupPrimitives(primitives) : undefined;
+        if (!decoded) return;
         await this.clearMarkup(channel);
         // `off` marks a kinemage list that is hidden by default (e.g. CaBLAM's
         // disfavored fan) — it stays in the payload but is never drawn.
-        const visible = (primitives ?? []).filter((p) => !p.off);
+        const visible = decoded.filter((p) => !p.off);
         if (!visible.length) return;
         // Split by how each primitive is drawn, and only build a geometry that has
         // something in it — an empty Mesh/Lines throws ("empty textures are not allowed").
@@ -2206,6 +2235,8 @@ export class LiveViewer {
      * that measurement; `'off'` does neither. Modes are mutually exclusive.
      */
     setClickMode(mode: string) {
+        if (!Object.prototype.hasOwnProperty.call(MEASURE_ARITY, mode)
+                && mode !== 'off' && mode !== 'select') return;
         this.clickMode = mode;
         this.measurePending = [];
     }
@@ -2820,34 +2851,460 @@ function lociFromElementIndices(structure: Structure, indices: number[]): Struct
 }
 
 /** Decode a wire index-set: either explicit `{list}` or run-length `{runs}`. */
-export function decodeIndexSet(enc: any, maxIndex: number): number[] {
+export function decodeIndexSet(enc: any, maxIndex: number): number[] | undefined {
     if (!enc || typeof enc !== 'object' || Array.isArray(enc)
-            || !Number.isSafeInteger(maxIndex) || maxIndex < 0) return [];
+            || !Number.isSafeInteger(maxIndex) || maxIndex < -1) return undefined;
     const hasList = enc.list !== undefined;
     const hasRuns = enc.runs !== undefined;
-    if (hasList === hasRuns) return [];
+    if (hasList === hasRuns) return undefined;
     const validIndex = (value: any) => typeof value === 'number'
         && Number.isSafeInteger(value) && value >= 0 && value <= maxIndex;
     if (hasList) {
-        if (!Array.isArray(enc.list) || enc.list.length > maxIndex + 1
-                || !enc.list.every(validIndex)) return [];
+        if (!Array.isArray(enc.list) || enc.list.length > maxIndex + 1) {
+            return undefined;
+        }
+        for (let i = 0; i < enc.list.length; i++) {
+            if (!validIndex(enc.list[i])
+                    || (i > 0 && enc.list[i] <= enc.list[i - 1])) return undefined;
+        }
         return enc.list.slice();
     }
-    if (!Array.isArray(enc.runs)) return [];
+    if (!Array.isArray(enc.runs)) return undefined;
     const ranges: [number, number][] = [];
     let count = 0;
+    let previousEnd = -1;
     for (const run of enc.runs) {
         if (!Array.isArray(run) || run.length !== 2
-                || !validIndex(run[0]) || !validIndex(run[1]) || run[0] > run[1]) {
-            return [];
+                || !validIndex(run[0]) || !validIndex(run[1])
+                || run[0] > run[1] || run[0] <= previousEnd) {
+            return undefined;
         }
         count += run[1] - run[0] + 1;
-        if (count > maxIndex + 1) return [];
+        if (count > maxIndex + 1) return undefined;
+        previousEnd = run[1];
         ranges.push([run[0], run[1]]);
     }
     const out: number[] = [];
     for (const [start, end] of ranges) for (let i = start; i <= end; i++) out.push(i);
     return out;
+}
+
+// -- JSON control payloads ------------------------------------------------
+//
+// Python validates before sending, but this socket is still the public wire:
+// malformed JSON must not coerce values, update Mol* partly, or leave queued
+// state behind. These decoders return normalized objects or undefined.
+
+const finiteNumber = (v: any): v is number => typeof v === 'number' && Number.isFinite(v);
+const finiteVec = (v: any): v is number[] =>
+    Array.isArray(v) && v.length === 3 && v.every(finiteNumber);
+const atomIndex = (v: any, atomCount: number): v is number =>
+    Number.isSafeInteger(v) && v >= 0 && v < atomCount;
+
+export function decodeVolumeRef(ref: any): string | undefined {
+    return typeof ref === 'string' && ref.length ? ref : undefined;
+}
+
+function decodeOpacity(value: any): number | undefined {
+    return finiteNumber(value) && value >= 0 && value <= 1 ? value : undefined;
+}
+
+function decodeContourKind(value: any): 'relative' | 'absolute' | undefined {
+    return value === undefined ? 'relative'
+        : value === 'relative' || value === 'absolute' ? value : undefined;
+}
+
+export function decodeClipSlab(msg: any): Slab | undefined {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return undefined;
+    const front = msg.front ?? 0;
+    const back = msg.back ?? 1;
+    if (!finiteNumber(front) || !finiteNumber(back)
+            || front < 0 || back > 1 || front > back) return undefined;
+    if (msg.radius !== undefined && msg.radius !== null
+            && (!finiteNumber(msg.radius) || msg.radius <= 0)) return undefined;
+    if (msg.center !== undefined && msg.center !== null && !finiteVec(msg.center)) {
+        return undefined;
+    }
+    if (msg.depth !== undefined && msg.depth !== null
+            && (!finiteNumber(msg.depth) || msg.depth <= 0)) return undefined;
+    return {
+        front, back,
+        radius: msg.radius ?? null,
+        center: msg.center ?? null,
+        depth: msg.depth ?? null,
+    };
+}
+
+export function decodeHotspotAnchors(msg: any):
+    { anchors?: { yellow: number; orange: number; red: number };
+      colors?: [number, number][] } | undefined {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return undefined;
+    const out: { anchors?: { yellow: number; orange: number; red: number };
+                 colors?: [number, number][] } = {};
+    if (msg.anchors !== null && msg.anchors !== undefined) {
+        const anchors = msg.anchors;
+        if (!anchors || typeof anchors !== 'object' || Array.isArray(anchors)
+                || Object.keys(anchors).some((key) => !['yellow', 'orange', 'red'].includes(key))) {
+            return undefined;
+        }
+        const yellow = anchors.yellow, orange = anchors.orange, red = anchors.red;
+        if (![yellow, orange, red].every((v) => finiteNumber(v) && v >= 0 && v <= 1)
+                || yellow > orange || orange > red) {
+            return undefined;
+        }
+        out.anchors = { yellow, orange, red };
+    }
+    if (msg.colors !== null && msg.colors !== undefined) {
+        if (!Array.isArray(msg.colors)) return undefined;
+        const colors: [number, number][] = [];
+        for (const [i, item] of msg.colors.entries()) {
+            if (!Array.isArray(item) || item.length !== 2
+                    || !Number.isSafeInteger(item[0]) || item[0] < 0 || item[0] > 0xFFFFFF
+                    || !finiteNumber(item[1]) || item[1] < 0 || item[1] > 1
+                    || (i > 0 && item[1] < colors[i - 1][1])) return undefined;
+            colors.push([item[0], item[1]]);
+        }
+        out.colors = colors;
+    }
+    return out;
+}
+
+export function decodeMarkersMessage(msg: any):
+    { markers: { id: string; position: Vec3 }[]; radius: number } | undefined {
+    if (!msg || !Array.isArray(msg.markers)
+            || !finiteNumber(msg.radius) || msg.radius <= 0) return undefined;
+    const seen = new Set<string>();
+    const markers: { id: string; position: Vec3 }[] = [];
+    for (const marker of msg.markers) {
+        if (!marker || typeof marker !== 'object' || Array.isArray(marker)
+                || typeof marker.id !== 'string' || !marker.id.length
+                || seen.has(marker.id) || !finiteVec(marker.position)) return undefined;
+        seen.add(marker.id);
+        markers.push({ id: marker.id, position: Vec3.create(
+            marker.position[0], marker.position[1], marker.position[2]) });
+    }
+    return { markers, radius: msg.radius };
+}
+
+const INTERACTION_KINDS = new Set([
+    'unknown', 'ionic', 'pi-stacking', 'cation-pi', 'halogen-bond',
+    'hydrogen-bond', 'weak-hydrogen-bond', 'hydrophobic',
+    'metal-coordination', 'water-bridge', 'covalent',
+]);
+
+export function decodeInteractionContacts(contacts: any, atomCount: number):
+    { kind: string; a: number; b: number; description?: string }[] | undefined {
+    if (!Array.isArray(contacts)) return undefined;
+    const out: { kind: string; a: number; b: number; description?: string }[] = [];
+    const seen = new Set<string>();
+    for (const c of contacts) {
+        if (!c || typeof c !== 'object' || Array.isArray(c)
+                || !INTERACTION_KINDS.has(c.kind)
+                || !atomIndex(c.a, atomCount) || !atomIndex(c.b, atomCount)
+                || c.a === c.b) return undefined;
+        if (c.description !== undefined && typeof c.description !== 'string') return undefined;
+        const a = Math.min(c.a, c.b), b = Math.max(c.a, c.b);
+        const key = `${c.kind}:${a}:${b}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const row = { kind: c.kind, a, b };
+        if (c.description !== undefined) (row as any).description = c.description;
+        out.push(row);
+    }
+    return out;
+}
+
+export function decodeClashPairs(pairs: any, atomCount: number):
+    { a: number; b: number }[] | undefined {
+    if (!Array.isArray(pairs)) return undefined;
+    const out: { a: number; b: number }[] = [];
+    const seen = new Set<string>();
+    for (const p of pairs) {
+        if (!p || typeof p !== 'object' || Array.isArray(p)
+                || !atomIndex(p.a, atomCount) || !atomIndex(p.b, atomCount)
+                || p.a === p.b) return undefined;
+        const a = Math.min(p.a, p.b), b = Math.max(p.a, p.b);
+        const key = `${a}:${b}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ a, b });
+    }
+    return out;
+}
+
+export function decodePrimitiveCommand(msg: any, atomCount: number):
+    { action: 'clear' } |
+    { action: 'remove'; id: string } |
+    { action: 'add'; id: string; kind: string; groups: number[][];
+      options: { opacity?: number; label?: boolean; text?: string } } | undefined {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return undefined;
+    if (msg.action === 'clear') return { action: 'clear' };
+    if (msg.action === 'remove') {
+        return typeof msg.id === 'string' && msg.id.length
+            ? { action: 'remove', id: msg.id } : undefined;
+    }
+    if (msg.action !== 'add') return undefined;
+    if (typeof msg.id !== 'string' || !msg.id.length
+            || !Object.prototype.hasOwnProperty.call(MEASURE_ARITY, msg.kind)
+            || !Array.isArray(msg.groups)
+            || msg.groups.length !== MEASURE_ARITY[msg.kind]) return undefined;
+    const groups: number[][] = [];
+    for (const group of msg.groups) {
+        if (!Array.isArray(group) || !group.length
+                || !group.every((i) => atomIndex(i, atomCount))) return undefined;
+        groups.push(group.slice());
+    }
+    const options: { opacity?: number; label?: boolean; text?: string } = {};
+    const raw = msg.options;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+            || Object.keys(raw).some((key) =>
+                !['opacity', 'label', 'text'].includes(key))) return undefined;
+    if (raw.opacity !== undefined) {
+        const opacity = decodeOpacity(raw.opacity);
+        if (opacity === undefined) return undefined;
+        options.opacity = opacity;
+    }
+    if (raw.label !== undefined) {
+        if (typeof raw.label !== 'boolean') return undefined;
+        options.label = raw.label;
+    }
+    if (raw.text !== undefined) {
+        if (typeof raw.text !== 'string' || !raw.text.length) return undefined;
+        options.text = raw.text;
+    }
+    if (msg.kind === 'label' && options.text === undefined) return undefined;
+    return { action: 'add', id: msg.id, kind: msg.kind, groups, options };
+}
+
+const vec3Rows = (value: any, points: number): number[][][] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const rows: number[][][] = [];
+    for (const row of value) {
+        if (!Array.isArray(row) || row.length !== points
+                || !row.every(finiteVec)) return undefined;
+        rows.push(row.map((point) => point.slice()));
+    }
+    return rows;
+};
+
+export function decodeMarkupPrimitives(value: any): MarkupPrimitive[] | undefined {
+    if (!Array.isArray(value)) return undefined;
+    const out: MarkupPrimitive[] = [];
+    for (const p of value) {
+        if (!p || typeof p !== 'object' || Array.isArray(p)
+                || !['vectors', 'dots', 'balls', 'triangles'].includes(p.kind)) {
+            return undefined;
+        }
+        if (!Array.isArray(p.color) || p.color.length !== 3
+                || !p.color.every((c: any) => Number.isSafeInteger(c) && c >= 0 && c <= 255)) {
+            return undefined;
+        }
+        const prim: MarkupPrimitive = { kind: p.kind, color: p.color.slice() as any };
+        if (p.width !== undefined && p.width !== null) {
+            if (!finiteNumber(p.width) || p.width <= 0) return undefined;
+            prim.width = p.width;
+        }
+        if (p.alpha !== undefined && p.alpha !== null) {
+            const alpha = decodeOpacity(p.alpha);
+            if (alpha === undefined) return undefined;
+            prim.alpha = alpha;
+        }
+        if (p.off !== undefined) {
+            if (typeof p.off !== 'boolean') return undefined;
+            prim.off = p.off;
+        }
+        if (p.kind === 'vectors') {
+            const segments = vec3Rows(p.segments, 2);
+            if (!segments) return undefined;
+            prim.segments = segments;
+        } else if (p.kind === 'dots') {
+            if (!Array.isArray(p.points) || !p.points.every(finiteVec)) return undefined;
+            prim.points = p.points.map((point: number[]) => point.slice());
+        } else if (p.kind === 'balls') {
+            if (!Array.isArray(p.balls)) return undefined;
+            prim.balls = [];
+            for (const ball of p.balls) {
+                if (!Array.isArray(ball) || ball.length !== 2 || !finiteVec(ball[0])
+                        || !finiteNumber(ball[1]) || ball[1] <= 0) return undefined;
+                prim.balls.push([ball[0].slice(), ball[1]]);
+            }
+        } else {
+            const triangles = vec3Rows(p.triangles, 3);
+            if (!triangles) return undefined;
+            prim.triangles = triangles;
+        }
+        out.push(prim);
+    }
+    return out;
+}
+
+const CONTROL_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+function safeJsonValue(value: any): boolean {
+    if (typeof value === 'number') return Number.isFinite(value);
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+    if (Array.isArray(value)) return value.every(safeJsonValue);
+    if (value && typeof value === 'object') {
+        return Object.entries(value).every(([key, item]) =>
+            !CONTROL_KEYS.has(key) && safeJsonValue(item));
+    }
+    return false;
+}
+
+const POST_PASSES = new Set([
+    'occlusion', 'shadow', 'outline', 'dof', 'antialiasing',
+    'sharpening', 'bloom', 'background',
+]);
+const BACKGROUND_VARIANTS = new Set([
+    'off', 'skybox', 'image', 'horizontalGradient', 'radialGradient',
+]);
+const PERF_KEYS = new Set(['type', 'overlay', 'occlusionOff', 'pixelScale', 'post', 'illumination']);
+
+const STRUCTURE_REPR_TYPES = new Set([
+    'ball-and-stick', 'spacefill', 'cartoon', 'molecular-surface', 'carbohydrate',
+]);
+const REPR_KEYS = new Set([
+    'id', 'type', 'color', 'colorValue', 'carbonColor', 'on', 'opacity',
+    'params', 'attribute',
+]);
+
+export function decodeRepresentationSpecs(value: any, atomCount: number):
+    any[] | undefined {
+    if (!Array.isArray(value) || !Number.isSafeInteger(atomCount) || atomCount < 0) {
+        return undefined;
+    }
+    const out: any[] = [];
+    const seen = new Set<string>();
+    for (const spec of value) {
+        if (!spec || typeof spec !== 'object' || Array.isArray(spec)
+                || Object.keys(spec).some((key) => !REPR_KEYS.has(key))
+                || typeof spec.id !== 'string' || !spec.id.length
+                || seen.has(spec.id)
+                || !STRUCTURE_REPR_TYPES.has(spec.type)) return undefined;
+        seen.add(spec.id);
+        const decoded: any = { id: spec.id, type: spec.type };
+        if (spec.color !== undefined) {
+            if (typeof spec.color !== 'string' || !spec.color.length) return undefined;
+            decoded.color = spec.color;
+        }
+        for (const key of ['colorValue', 'carbonColor'] as const) {
+            if (spec[key] !== undefined) {
+                if (typeof spec[key] !== 'string'
+                        || decodeColor(spec[key]) === undefined) return undefined;
+                decoded[key] = spec[key];
+            }
+        }
+        if (spec.on !== undefined) {
+            const indices = decodeIndexSet(spec.on, atomCount - 1);
+            if (indices === undefined) return undefined;
+            decoded.on = { list: indices };
+        }
+        if (spec.opacity !== undefined) {
+            const opacity = decodeOpacity(spec.opacity);
+            if (opacity === undefined) return undefined;
+            decoded.opacity = opacity;
+        }
+        if (spec.params !== undefined) {
+            if (!spec.params || typeof spec.params !== 'object' || Array.isArray(spec.params)
+                    || !safeJsonValue(spec.params)) return undefined;
+            decoded.params = spec.params;
+        }
+        if (spec.attribute !== undefined) {
+            const attribute = spec.attribute;
+            if (decoded.color !== 'attribute' || !attribute
+                    || typeof attribute !== 'object' || Array.isArray(attribute)
+                    || typeof attribute.name !== 'string' || !attribute.name.length
+                    || typeof attribute.key !== 'string' || !attribute.key.length
+                    || !Array.isArray(attribute.domain) || attribute.domain.length !== 2
+                    || !attribute.domain.every(finiteNumber)
+                    || !(attribute.domain[0] < attribute.domain[1])) return undefined;
+            if (typeof attribute.palette === 'string') {
+                if (!attribute.palette.length) return undefined;
+            } else if (!Array.isArray(attribute.palette) || !attribute.palette.length
+                    || !attribute.palette.every((c: any) => typeof c === 'string'
+                        && decodeColor(c) !== undefined)) return undefined;
+            const normalized: any = {
+                name: attribute.name,
+                key: attribute.key,
+                domain: attribute.domain.slice(),
+                palette: attribute.palette,
+            };
+            if (attribute.resolved !== undefined) {
+                if (!(attribute.resolved instanceof Float32Array)
+                        || attribute.resolved.length !== atomCount) return undefined;
+                normalized.resolved = attribute.resolved;
+            }
+            decoded.attribute = normalized;
+        } else if (decoded.color === 'attribute') {
+            return undefined;
+        }
+        out.push(decoded);
+    }
+    return out;
+}
+
+export function decodePerfPrefs(msg: any): Record<string, any> | undefined {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)
+            || Object.keys(msg).some((key) => !PERF_KEYS.has(key))) return undefined;
+    const prefs: Record<string, any> = {};
+    for (const key of ['overlay', 'occlusionOff'] as const) {
+        if (msg[key] !== undefined) {
+            if (typeof msg[key] !== 'boolean') return undefined;
+            prefs[key] = msg[key];
+        }
+    }
+    if (msg.pixelScale !== undefined) {
+        if (!finiteNumber(msg.pixelScale) || msg.pixelScale <= 0) return undefined;
+        prefs.pixelScale = msg.pixelScale;
+    }
+    if (msg.post !== undefined) {
+        if (!msg.post || typeof msg.post !== 'object' || Array.isArray(msg.post)
+                || !safeJsonValue(msg.post)
+                || Object.keys(msg.post).some((key) => !POST_PASSES.has(key))) {
+            return undefined;
+        }
+        const post: Record<string, any> = {};
+        for (const [key, value] of Object.entries(msg.post)) {
+            const def = (PostprocessingParams as any)[key];
+            if (def?.type === 'mapped') {
+                const validName = (name: any) => typeof name === 'string' && !!def.map(name);
+                if (typeof value === 'string') {
+                    if (!validName(value)) return undefined;
+                    post[key] = value;
+                } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+                    const name = (value as any).name;
+                    const params = (value as any).params;
+                    if (Object.keys(value).some((field) => !['name', 'params'].includes(field))
+                            || (name !== undefined && !validName(name))
+                            || (params !== undefined && (!params || typeof params !== 'object'
+                                || Array.isArray(params)))) return undefined;
+                    post[key] = { ...(value as object) };
+                } else return undefined;
+            } else {
+                const variant = (value as any)?.variant;
+                const name = variant?.name;
+                const params = variant?.params;
+                if (!value || typeof value !== 'object' || Array.isArray(value)
+                        || Object.keys(value).length !== 1
+                        || !variant || typeof variant !== 'object' || Array.isArray(variant)
+                        || Object.keys(variant).some((field) => !['name', 'params'].includes(field))
+                        || (name !== undefined && (typeof name !== 'string'
+                            || !BACKGROUND_VARIANTS.has(name)))
+                        || (params !== undefined && (!params || typeof params !== 'object'
+                            || Array.isArray(params)))) return undefined;
+                post[key] = { variant: { ...(variant as object) } };
+            }
+        }
+        prefs.post = post;
+    }
+    if (msg.illumination !== undefined) {
+        const illumination = msg.illumination;
+        if (typeof illumination === 'boolean') prefs.illumination = illumination;
+        else if (illumination && typeof illumination === 'object'
+                && !Array.isArray(illumination) && safeJsonValue(illumination)) {
+            prefs.illumination = { ...(illumination as object) };
+        } else return undefined;
+    }
+    return prefs;
 }
 
 const TAG_TOPOLOGY = 0;
@@ -3321,11 +3778,15 @@ const opacityMutation = (opacity: number) => (old: any) => old.type?.name === 'i
     : old;
 
 async function setVolumeStyle(plugin: PluginContext, ref: string, style: string) {
+    if (!decodeVolumeRef(ref) || typeof style !== 'string'
+            || !STYLE_VISUALS[style.toLowerCase()]) return;
     const mutate = styleMutation(style);
     if (mutate) await updateReprCell(plugin, await findVolumeReprCell(plugin, ref), mutate);
 }
 
 async function setVolumeNegativeStyle(plugin: PluginContext, ref: string, style: string) {
+    if (!decodeVolumeRef(ref) || typeof style !== 'string'
+            || !STYLE_VISUALS[style.toLowerCase()]) return;
     const mutate = styleMutation(style);
     if (mutate) {
         await updateReprCell(plugin, await awaitVolumeNegativeReprCell(plugin, ref), mutate);
@@ -3333,6 +3794,7 @@ async function setVolumeNegativeStyle(plugin: PluginContext, ref: string, style:
 }
 
 async function setVolumeNegativeOpacity(plugin: PluginContext, ref: string, opacity: number) {
+    if (!decodeVolumeRef(ref) || decodeOpacity(opacity) === undefined) return;
     await updateReprCell(plugin, await awaitVolumeNegativeReprCell(plugin, ref),
                          opacityMutation(opacity));
 }
@@ -3385,6 +3847,9 @@ function isoParams(v: number, kind?: string) {
  */
 async function setVolumeIso(plugin: PluginContext, ref: string, value: number,
                             kind?: string, negativeValue?: number) {
+    if (!decodeVolumeRef(ref) || !finiteNumber(value)
+            || decodeContourKind(kind) === undefined
+            || (negativeValue !== undefined && !finiteNumber(negativeValue))) return;
     const repr = await findVolumeReprCell(plugin, ref);
     if (!repr) return;
     isoApplied += 1;
@@ -3407,12 +3872,17 @@ async function setVolumeIso(plugin: PluginContext, ref: string, value: number,
  *  red, or the reverse. */
 async function setVolumeNegativeIso(plugin: PluginContext, ref: string,
                                     value: number | null, kind?: string) {
-    if (kind === 'absolute') {
+    const contourKind = decodeContourKind(kind);
+    if (!decodeVolumeRef(ref) || contourKind === undefined
+            || (value !== null && (!finiteNumber(value)
+                || (contourKind === 'relative' && value < 0)))) return;
+    if (contourKind === 'absolute') {
         // A boxed grid's contour arrives as a density value, not a magnitude —
         // the sender owns the semantics, so no local override is kept.
         negativeIsoOverride.delete(ref);
+        if (value === null) return;
         const negative = await awaitVolumeNegativeReprCell(plugin, ref);
-        if (!negative || value === null) return;
+        if (!negative) return;
         await plugin.state.data.build().to(negative.transform.ref)
             .update(isoParams(value, 'absolute')).commit();
         return;
@@ -3437,6 +3907,7 @@ async function setVolumeNegativeIso(plugin: PluginContext, ref: string,
 
 /** Show or hide only a difference map's negative contour. */
 async function setVolumeNegativeVisible(plugin: PluginContext, ref: string, visible: boolean) {
+    if (!decodeVolumeRef(ref) || typeof visible !== 'boolean') return;
     if (visible) negativeHidden.delete(ref);
     else negativeHidden.add(ref);
     const negative = await awaitVolumeNegativeReprCell(plugin, ref);
@@ -3447,11 +3918,13 @@ async function setVolumeNegativeVisible(plugin: PluginContext, ref: string, visi
 }
 
 async function setVolumeOpacity(plugin: PluginContext, ref: string, opacity: number) {
+    if (!decodeVolumeRef(ref) || decodeOpacity(opacity) === undefined) return;
     await updateReprCell(plugin, await findVolumeReprCell(plugin, ref),
                          opacityMutation(opacity));
 }
 
 async function setVolumeVisible(plugin: PluginContext, ref: string, visible: boolean) {
+    if (!decodeVolumeRef(ref) || typeof visible !== 'boolean') return;
     // A render skip on the map's isosurface (no dispose, no reload). Hide/show the
     // whole volume node: both contours are its subtree, so one call covers the
     // negative lobe too — including one still being built when the call lands,
@@ -3473,6 +3946,7 @@ async function setVolumeVisible(plugin: PluginContext, ref: string, visible: boo
 }
 
 async function setVolumeColor(plugin: PluginContext, ref: string, color: string) {
+    if (!decodeVolumeRef(ref) || typeof color !== 'string') return;
     const decoded = decodeColor(color);
     if (decoded === undefined) {
         console.warn('Unknown volume color:', color);
@@ -3514,6 +3988,7 @@ export function markVolumeReprsUnpickable(plugin: PluginContext) {
  *  server already sends no-store, this is for the state diff, not the browser).
  */
 async function reloadVolumeData(plugin: PluginContext, ref: string) {
+    if (!decodeVolumeRef(ref)) return;
     const LOG: any[] = ((window as any).__reload_log = (window as any).__reload_log ?? []);
     const repr = await findVolumeReprCell(plugin, ref);
     if (!repr) { LOG.push({ ref, fail: 'no-repr' }); return; }
@@ -3543,12 +4018,13 @@ async function reloadVolumeData(plugin: PluginContext, ref: string) {
 
 /** A difference map's negative contour color — the counterpart of setVolumeColor. */
 async function setVolumeNegativeColor(plugin: PluginContext, ref: string, color: string) {
+    if (!decodeVolumeRef(ref) || typeof color !== 'string') return;
     const decoded = decodeColor(color);
     if (decoded === undefined) {
         console.warn('Unknown volume color:', color);
         return;
     }
-    const repr = findVolumeNegativeReprCell(plugin, ref);
+    const repr = await awaitVolumeNegativeReprCell(plugin, ref);
     if (!repr) return;
     await plugin.state.data.build().to(repr.transform.ref).update((old: any) =>
         ({ ...old, colorTheme: { name: 'uniform', params: { value: decoded } } })).commit();
@@ -3556,19 +4032,23 @@ async function setVolumeNegativeColor(plugin: PluginContext, ref: string, color:
 
 /** Clip a volume (an MVSJ representation) to a front/rear slab. */
 async function setVolumeSlab(plugin: PluginContext, ref: string, slab: Slab) {
+    const decoded = decodeClipSlab(slab);
+    if (!decodeVolumeRef(ref) || !decoded) return;
     const repr = await findVolumeReprCell(plugin, ref);
     if (!repr) return;
-    await applySlabTo(plugin, repr.transform.ref, slab);
+    await applySlabTo(plugin, repr.transform.ref, decoded);
 }
 
 /** Read a volume's current contour level back out of the Mol* state. */
 async function readVolumeIso(plugin: PluginContext, ref: string): Promise<number | undefined> {
+    if (!decodeVolumeRef(ref)) return undefined;
     const repr = await findVolumeReprCell(plugin, ref);
     const iso = (repr?.transform.params as any)?.type?.params?.isoValue;
     return iso?.kind === 'relative' ? iso.relativeValue : undefined;
 }
 
 async function setVolumePosition(plugin: PluginContext, ref: string, position: [number, number, number]) {
+    if (!decodeVolumeRef(ref) || !finiteVec(position)) return;
     const cell = await findVolumeCell(plugin, ref);
     if (!cell) return;
     const [x, y, z] = position;
@@ -4223,7 +4703,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
     const handleControlMessage = async (msg: any) => {
             if (msg.type === 'reset-view') {
                 plugin.managers.camera.reset();  // reframe the whole scene, default orientation
-            } else if (msg.type === 'zoom' && typeof msg.factor === 'number') {
+            } else if (msg.type === 'zoom' && finiteNumber(msg.factor) && msg.factor > 0) {
                 // Step the camera along its own view direction, keeping the target and
                 // orientation exactly as they are: a zoom button must not re-frame or
                 // re-center the way Reset view does -- you press it to look closer at
@@ -4266,7 +4746,8 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                     }
                 }
             } else if (msg.type === 'focus-surroundings') {
-                const enabled = !!msg.enabled;
+                if (typeof msg.enabled !== 'boolean') return;
+                const enabled = msg.enabled;
                 await plugin.state.updateBehavior(StructureFocusRepresentation, (params: any) => ({
                     ...params,
                     // Interactions have their own per-structure Show authority. Never let
@@ -4277,10 +4758,12 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                 if (!enabled) plugin.managers.structure.focus.clear();
             } else if (msg.type === 'perf_prefs') {
                 // Debug render overrides from the Settings "Performance (debug)" group.
-                if (typeof msg.overlay === 'boolean') perf.setVisible(msg.overlay);
-                if (typeof msg.occlusionOff === 'boolean') quality.setOcclusionForcedOff(msg.occlusionOff);
-                if (typeof msg.pixelScale === 'number') quality.setPixelScale(msg.pixelScale);
-                if (msg.post && typeof msg.post === 'object') {
+                const prefs = decodePerfPrefs(msg);
+                if (!prefs) return;
+                if (prefs.overlay !== undefined) perf.setVisible(prefs.overlay);
+                if (prefs.occlusionOff !== undefined) quality.setOcclusionForcedOff(prefs.occlusionOff);
+                if (prefs.pixelScale !== undefined) quality.setPixelScale(prefs.pixelScale);
+                if (prefs.post !== undefined) {
                     // Merge into Mol*'s postprocessing group — each entry is a
                     // named pass ('occlusion', 'shadow', 'outline', 'dof',
                     // 'antialiasing', 'sharpening', 'bloom', 'background') taking
@@ -4291,7 +4774,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                     plugin.canvas3d?.setProps((p: Canvas3DProps) => {
                         const post = p.postprocessing as any;
                         post.enabled = true;
-                        for (const [k, v] of Object.entries(msg.post)) {
+                        for (const [k, v] of Object.entries(prefs.post)) {
                             const entry = post[k];
                             if (!entry) continue;
                             // Mapped variants carry their params with them:
@@ -4300,8 +4783,23 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                             // (e.g. CAS denoise) then crashes program-variant
                             // hashing mid-draw and wedges the render loop.
                             const def = (PostprocessingParams as any)[k];
-                            const variantParams = (name: string) =>
-                                def?.type === 'mapped' ? def.map(name)?.params : undefined;
+                            if (def?.type !== 'mapped') {
+                                const variant = v && typeof v === 'object' ? (v as any).variant : undefined;
+                                if (!variant || typeof variant !== 'object' || !entry.variant) continue;
+                                const name = typeof variant.name === 'string'
+                                    ? variant.name : entry.variant.name;
+                                const variantDef = def?.params?.variant?.map?.(name);
+                                if (!variantDef) continue;
+                                const params = name === entry.variant.name
+                                    ? { ...(entry.variant.params || {}) }
+                                    : PD.getDefaultValues(variantDef.params);
+                                if (variant.params && typeof variant.params === 'object') {
+                                    Object.assign(params, variant.params);
+                                }
+                                entry.variant = { name, params };
+                                continue;
+                            }
+                            const variantParams = (name: string) => def.map(name)?.params;
                             if (typeof v === 'string') {
                                 if (entry.name !== v) {
                                     entry.name = v;
@@ -4322,7 +4820,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                         }
                     });
                 }
-                if (msg.illumination !== undefined) {
+                if (prefs.illumination !== undefined) {
                     // The progressive illumination pass — bounces, soft shadows,
                     // denoise: Mol*'s closest thing to raytracing. Boolean toggles
                     // it; an object merges params (bounces, steps, denoise). The
@@ -4331,11 +4829,11 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                     plugin.canvas3d?.setProps((p: Canvas3DProps) => {
                         const il = (p as any).illumination;
                         if (!il) return;
-                        const asked = (typeof msg.illumination === 'object' && msg.illumination !== null)
-                            ? msg.illumination : {};
-                        if (typeof msg.illumination === 'boolean') il.enabled = msg.illumination;
-                        else if (msg.illumination && typeof msg.illumination === 'object') {
-                            Object.assign(il, msg.illumination);
+                        const asked = (typeof prefs.illumination === 'object' && prefs.illumination !== null)
+                            ? prefs.illumination : {};
+                        if (typeof prefs.illumination === 'boolean') il.enabled = prefs.illumination;
+                        else if (prefs.illumination && typeof prefs.illumination === 'object') {
+                            Object.assign(il, prefs.illumination);
                         }
                         // Unbounded illumination stalls the render loop for
                         // minutes — the default maxIterations multiplies into
@@ -4347,25 +4845,38 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                         }
                     });
                 }
-            } else if (msg.type === 'markers' && Array.isArray(msg.markers)) {
+            } else if (msg.type === 'markers') {
                 // Where the visible markers are, for the Shift-drag hit-test (module-level,
                 // shared across sessions). We hit-test these rather than the drawn spheres.
-                markerPositions = msg.markers
-                    .filter((m: any) => Array.isArray(m.position) && m.position.length === 3)
-                    .map((m: any) => ({ id: String(m.id), position: Vec3.create(m.position[0], m.position[1], m.position[2]) }));
-                if (typeof msg.radius === 'number') markerRadius = msg.radius;
+                const decoded = decodeMarkersMessage(msg);
+                if (!decoded) return;
+                markerPositions = decoded.markers;
+                markerRadius = decoded.radius;
             } else if (msg.type === 'marker-mode') {
-                markerArmed = !!msg.on;  // arm/disarm the next-click place-marker (see onMouseDown)
+                if (typeof msg.on !== 'boolean') return;
+                markerArmed = msg.on;  // arm/disarm the next-click place-marker (see onMouseDown)
             } else if (msg.type === 'computed-interactions' && typeof msg.visible === 'boolean' && viewer) {
                 await setComputedInteractions(plugin, viewer, msg.visible);
             } else if (msg.type === 'interactions' && viewer) {
                 if (msg.action === 'clear') await viewer.clearInteractions();
-                else await viewer.setInteractions(msg.contacts ?? []);
+                else if (msg.action === 'set') {
+                    const contacts = decodeInteractionContacts(msg.contacts, viewer.atomCount());
+                    if (contacts === undefined) return;
+                    await viewer.setInteractions(contacts);
+                }
             } else if (msg.type === 'clashes' && viewer) {
                 if (msg.action === 'clear') await viewer.clearClashes();
-                else await viewer.setClashes(msg.pairs ?? []);
+                else if (msg.action === 'set') {
+                    const pairs = decodeClashPairs(msg.pairs, viewer.atomCount());
+                    if (pairs === undefined) return;
+                    await viewer.setClashes(pairs);
+                }
             } else if (msg.type === 'dots' && viewer) {
-                if (msg.action === 'clear') await viewer.clearProbeDots(msg.channel ?? undefined);
+                if (msg.action === 'clear') {
+                    if (msg.channel !== undefined
+                            && (!Number.isSafeInteger(msg.channel) || msg.channel < 0)) return;
+                    await viewer.clearProbeDots(msg.channel);
+                }
             } else if (msg.type === 'map_box_style' && viewer) {
                 await viewer.setMapBoxStyle(msg.positive, msg.negative, msg.style);
             } else if (msg.type === 'map_box' && viewer) {
@@ -4374,12 +4885,12 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                 if (msg.action === 'clear') await viewer.clearHotspotVolume();
             } else if (msg.type === 'localres' && viewer) {
                 if (msg.action === 'clear') await viewer.clearLocalresSurface();
-                else if (msg.action === 'level' && typeof msg.value === 'number') {
+                else if (msg.action === 'level' && finiteNumber(msg.value)) {
                     await viewer.setLocalresIso(msg.value);
-                } else if (msg.action === 'downsample' && typeof msg.value === 'number') {
+                } else if (msg.action === 'downsample' && Number.isSafeInteger(msg.value)) {
                     await viewer.setLocalresDownsample(msg.value);
                 } else if (msg.action === 'domain'
-                        && typeof msg.lo === 'number' && typeof msg.hi === 'number') {
+                        && finiteNumber(msg.lo) && finiteNumber(msg.hi)) {
                     await viewer.setLocalresDomain(msg.lo, msg.hi);
                 } else if (msg.action === 'visible' && typeof msg.value === 'boolean') {
                     viewer.setLocalresVisible(msg.value);
@@ -4387,36 +4898,36 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
             } else if (msg.type === 'hotspot_opacity' && viewer && typeof msg.knee === 'number') {
                 await viewer.setHotspotOpacity(msg.knee);
             } else if (msg.type === 'hotspot_anchors' && viewer) {
-                const a = msg.anchors;
-                const stops = Array.isArray(msg.colors)
-                    ? (msg.colors as any[])
-                          .filter((c) => Array.isArray(c) && typeof c[0] === 'number' && typeof c[1] === 'number')
-                          .map((c) => [c[0], c[1]] as [number, number])
-                    : undefined;
-                await viewer.setHotspotAnchors(
-                    a && typeof a.yellow === 'number' && typeof a.orange === 'number' && typeof a.red === 'number'
-                        ? { yellow: a.yellow, orange: a.orange, red: a.red }
-                        : undefined,
-                    stops);
+                const decoded = decodeHotspotAnchors(msg);
+                if (!decoded) return;
+                await viewer.setHotspotAnchors(decoded.anchors, decoded.colors);
             } else if (msg.type === 'structure_visible' && viewer && typeof msg.value === 'boolean') {
                 viewer.setStructureVisible(msg.value);   // hide/show this model in place
-            } else if (msg.type === 'volume_visible' && typeof msg.ref === 'string' && typeof msg.value === 'boolean') {
-                await setVolumeVisible(plugin, msg.ref, msg.value);
+            } else if (msg.type === 'volume_visible' && typeof msg.value === 'boolean') {
+                const ref = decodeVolumeRef(msg.ref);
+                if (ref === undefined) return;
+                await setVolumeVisible(plugin, ref, msg.value);
             } else if (msg.type === 'volume_color' && typeof msg.ref === 'string' && typeof msg.color === 'string') {
                 await setVolumeColor(plugin, msg.ref, msg.color);
             } else if (msg.type === 'volume_negative_color' && typeof msg.ref === 'string' && typeof msg.color === 'string') {
                 await setVolumeNegativeColor(plugin, msg.ref, msg.color);
             } else if (msg.type === 'volume_negative_style' && typeof msg.ref === 'string' && typeof msg.style === 'string') {
                 await setVolumeNegativeStyle(plugin, msg.ref, msg.style);
-            } else if (msg.type === 'volume_negative_opacity' && typeof msg.ref === 'string' && typeof msg.opacity === 'number') {
-                const ref = msg.ref;
-                applyLatest(`negopacity:${ref}`, msg.opacity,
+            } else if (msg.type === 'volume_negative_opacity' && typeof msg.opacity === 'number') {
+                const ref = decodeVolumeRef(msg.ref);
+                const opacity = decodeOpacity(msg.opacity);
+                if (ref === undefined || opacity === undefined) return;
+                applyLatest(`negopacity:${ref}`, opacity,
                             (v) => setVolumeNegativeOpacity(plugin, ref, v));
-            } else if (msg.type === 'volume_reload' && typeof msg.ref === 'string') {
-                await reloadVolumeData(plugin, msg.ref);
-            } else if (msg.type === 'volume_opacity' && typeof msg.ref === 'string' && typeof msg.opacity === 'number') {
-                const ref = msg.ref;   // a slider too: only its newest value is worth drawing
-                applyLatest(`opacity:${ref}`, msg.opacity,
+            } else if (msg.type === 'volume_reload') {
+                const ref = decodeVolumeRef(msg.ref);
+                if (ref === undefined) return;
+                await reloadVolumeData(plugin, ref);
+            } else if (msg.type === 'volume_opacity' && typeof msg.opacity === 'number') {
+                const ref = decodeVolumeRef(msg.ref);   // a slider too: only its newest value is worth drawing
+                const opacity = decodeOpacity(msg.opacity);
+                if (ref === undefined || opacity === undefined) return;
+                applyLatest(`opacity:${ref}`, opacity,
                             (v) => setVolumeOpacity(plugin, ref, v));
             } else if (msg.type === 'volume_style' && typeof msg.ref === 'string' && typeof msg.style === 'string') {
                 await setVolumeStyle(plugin, msg.ref, msg.style);
@@ -4561,80 +5072,107 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                     });
                 }
             } else if (msg.type === 'clip') {
-                const slab: Slab = {
-                    front: msg.front ?? 0, back: msg.back ?? 1, radius: msg.radius ?? null,
-                    center: (Array.isArray(msg.center) && msg.center.length === 3)
-                        ? msg.center : null,
-                    depth: typeof msg.depth === 'number' ? msg.depth : null,
-                };
+                const slab = decodeClipSlab(msg);
+                if (!slab) return;
                 if (typeof msg.ref === 'string') {
-                    if (slabIsOpen(slab)) volumeSlabs.delete(msg.ref);
-                    else volumeSlabs.set(msg.ref, slab);
-                    await setVolumeSlab(plugin, msg.ref, slab);
-                } else if (viewer) {
+                    const ref = decodeVolumeRef(msg.ref);
+                    if (!ref) return;
+                    if (slabIsOpen(slab)) volumeSlabs.delete(ref);
+                    else volumeSlabs.set(ref, slab);
+                    await setVolumeSlab(plugin, ref, slab);
+                } else if ((msg.ref === undefined || msg.ref === null) && viewer) {
                     await viewer.setSlab(slab);
                 }
-            } else if (msg.type === 'volume_iso' && typeof msg.ref === 'string' && typeof msg.value === 'number') {
-                const ref = msg.ref;
-                const args = { v: msg.value, kind: msg.kind, neg: msg.negative_value };
+            } else if (msg.type === 'volume_iso' && typeof msg.value === 'number') {
+                const ref = decodeVolumeRef(msg.ref);
+                const kind = decodeContourKind(msg.kind);
+                const negative = msg.negative_value;
+                if (ref === undefined || !finiteNumber(msg.value) || kind === undefined
+                        || (negative !== undefined && !finiteNumber(negative))) return;
+                const args = { v: msg.value, kind, neg: negative };
                 applyLatest(`iso:${ref}`, args,
                             (a) => setVolumeIso(plugin, ref, a.v, a.kind, a.neg));
-            } else if (msg.type === 'volume_negative_iso' && typeof msg.ref === 'string') {
-                const ref = msg.ref;
-                const args = { v: typeof msg.value === 'number' ? msg.value : null,
-                               kind: msg.kind };
+            } else if (msg.type === 'volume_negative_iso') {
+                const ref = decodeVolumeRef(msg.ref);
+                const kind = decodeContourKind(msg.kind);
+                const value = msg.value === null || msg.value === undefined ? null : msg.value;
+                if (ref === undefined || kind === undefined
+                        || (value !== null && !finiteNumber(value))) return;
+                const args = { v: value, kind };
                 applyLatest(`negiso:${ref}`, args,
                             (a) => setVolumeNegativeIso(plugin, ref, a.v, a.kind));
-            } else if (msg.type === 'volume_negative_visible' && typeof msg.ref === 'string'
+            } else if (msg.type === 'volume_negative_visible'
                        && typeof msg.value === 'boolean') {
-                await setVolumeNegativeVisible(plugin, msg.ref, msg.value);
-                if (msg.ref === isoScrollTarget) isoScrollValue = msg.value;
+                const ref = decodeVolumeRef(msg.ref);
+                if (ref === undefined) return;
+                await setVolumeNegativeVisible(plugin, ref, msg.value);
+                if (ref === isoScrollTarget) isoScrollValue = msg.value;
             } else if (msg.type === 'volume_scroll_target') {
-                isoScrollTarget = typeof msg.ref === 'string' ? msg.ref : null;
-                isoScrollValue = isoScrollTarget ? (await readVolumeIso(plugin, isoScrollTarget)) ?? null : null;
-            } else if (msg.type === 'volume_position' && typeof msg.ref === 'string' && Array.isArray(msg.position) && msg.position.length === 3) {
-                await setVolumePosition(plugin, msg.ref, msg.position);
+                if (msg.ref !== null && decodeVolumeRef(msg.ref) === undefined) return;
+                isoScrollTarget = msg.ref;
+                isoScrollValue = isoScrollTarget
+                    ? (await readVolumeIso(plugin, isoScrollTarget)) ?? null : null;
+            } else if (msg.type === 'volume_position' && finiteVec(msg.position)) {
+                const ref = decodeVolumeRef(msg.ref);
+                if (ref === undefined) return;
+                await setVolumePosition(plugin, ref, msg.position);
             } else if (msg.type === 'highlight' && viewer) {
-                viewer.setHighlight(decodeIndexSet(msg.atoms, viewer.atomCount() - 1));
+                const indices = decodeIndexSet(msg.atoms, viewer.atomCount() - 1);
+                if (indices === undefined) return;
+                viewer.setHighlight(indices);
             } else if (msg.type === 'focus' && viewer) {
-                viewer.focusIndices(decodeIndexSet(msg.atoms, viewer.atomCount() - 1), {
-                    distance: typeof msg.distance === 'number' ? msg.distance : undefined,
+                if (msg.distance !== undefined
+                        && (!finiteNumber(msg.distance) || msg.distance <= 0)) return;
+                if (msg.frame !== undefined && typeof msg.frame !== 'boolean') return;
+                const indices = decodeIndexSet(msg.atoms, viewer.atomCount() - 1);
+                if (indices === undefined) return;
+                viewer.focusIndices(indices, {
+                    distance: msg.distance,
                     frame: msg.frame === true,
                 });
             } else if (msg.type === 'orient' && viewer) {
+                if (msg.clip !== undefined && typeof msg.clip !== 'boolean') return;
                 viewer.orient(msg.target, msg.up, msg.direction, msg.radius, msg.extents,
                               msg.clip !== false);
             } else if (msg.type === 'markup' && viewer) {
-                await viewer.setMarkup(msg.channel, msg.primitives ?? []);
+                await viewer.setMarkup(msg.channel, msg.primitives);
             } else if (msg.type === 'representations' && viewer) {
                 // Attach the per-atom values (received on the binary attribute
-                // channel) to any attribute-colored spec before applying.
-                const reprs = (msg.reprs ?? []).map((r: any) =>
-                    r.color === 'attribute' && r.attribute
+                // channel) to any attribute-colored spec before applying. The map
+                // itself runs after the array check so malformed rows cannot throw
+                // before setRepresentations can reject them atomically.
+                if (!Array.isArray(msg.reprs)) return;
+                const reprs = msg.reprs.map((r: any) =>
+                    r && typeof r === 'object' && !Array.isArray(r)
+                        && r.color === 'attribute' && r.attribute
                         ? { ...r, attribute: { ...r.attribute, resolved: attributeValues.get(r.attribute.key) } }
                         : r
                 );
                 await viewer.setRepresentations(reprs);
             } else if (msg.type === 'tug-mode') {
-                tugMode = !!msg.enabled;
+                if (typeof msg.enabled !== 'boolean') return;
+                tugMode = msg.enabled;
                 if (!tugMode) endTug();
                 const canvas: HTMLCanvasElement | undefined =
                     (plugin.canvas3d as any)?.webgl?.gl?.canvas;
                 if (canvas) canvas.style.cursor = tugMode ? 'grab' : '';
                 if (tugMode) ws.send(JSON.stringify({ type: 'tug', action: 'arm' }));
             } else if (msg.type === 'click-mode' && viewer) {
-                viewer.setClickMode(String(msg.mode ?? 'off'));
+                if (typeof msg.mode !== 'string') return;
+                viewer.setClickMode(msg.mode);
             } else if (msg.type === 'primitive' && viewer) {
+                const command = decodePrimitiveCommand(msg, viewer.atomCount());
+                if (!command) return;
                 try {
-                    if (msg.action === 'add') {
-                        await viewer.addMeasurement(String(msg.id), String(msg.kind), msg.groups ?? [], msg.options ?? {});
-                    } else if (msg.action === 'remove') {
-                        await viewer.removePrimitive(String(msg.id));
-                    } else if (msg.action === 'clear') {
+                    if (command.action === 'add') {
+                        await viewer.addMeasurement(command.id, command.kind, command.groups, command.options);
+                    } else if (command.action === 'remove') {
+                        await viewer.removePrimitive(command.id);
+                    } else {
                         await viewer.clearPrimitives();
                     }
                 } catch {
-                    // ignore malformed primitive commands
+                    // Mol* may still decline a well-formed measurement locus.
                 }
             }
     };
@@ -4644,6 +5182,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
             // Server -> client control messages (JSON text).
             let msg: any;
             try { msg = JSON.parse(ev.data); } catch { return; }
+            if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
             // Defer viewer-dependent messages that beat the (async) viewer build.
             if (VIEWER_MSG_TYPES.has(msg.type) && !viewer) {
                 pendingControl.push(msg);

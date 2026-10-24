@@ -2125,6 +2125,47 @@ def corpus(data_dir, seed=0):
               "out-of-range values. Bad selections must fail before enumeration "
               "or scene work.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("an01-volume-level-boundaries", "Volume level boundaries",
+              "Exercise live volume_iso, volume_negative_iso, opacity and "
+              "negative-opacity controls with malformed refs, kinds, values "
+              "and ranges. Bad messages must fail before Mol* updates or "
+              "volume scroll state.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("an02-volume-appearance-boundaries", "Volume appearance boundaries",
+              "Exercise volume visibility, colors, styles, reload and position "
+              "controls with malformed refs, palette names, style names and "
+              "3-vectors. Bad messages must fail before cell lookup or state "
+              "updates.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("an03-clip-control-boundaries", "Clip control boundaries",
+              "Exercise model and volume clip messages with malformed fronts, "
+              "backs, radii, centers, depths and refs. Bad slabs must fail "
+              "before camera or representation mutation.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("an04-overlay-control-boundaries", "Overlay control boundaries",
+              "Exercise marker, interaction, clash and dot controls with "
+              "malformed rows, atom indices, channels, flags and finite "
+              "positions. Bad payloads must fail before overlays or hit-test "
+              "state changes.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("an05-primitive-markup-boundaries", "Primitive markup boundaries",
+              "Exercise measurement-primitive and validation-markup controls "
+              "with malformed ids, kinds, groups, options, channels and "
+              "geometry. Bad payloads must fail before Mol* nodes or partial "
+              "primitive removal.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("an06-navigation-render-boundaries", "Navigation render boundaries",
+              "Exercise zoom, focus, orientation, click/tug modes and "
+              "performance controls with malformed factors, vectors, flags "
+              "and renderer params. Bad messages must fail before camera or "
+              "render-state mutation.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

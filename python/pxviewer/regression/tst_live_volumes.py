@@ -77,6 +77,20 @@ def exercise_binary_payloads_are_validated_before_replay():
         assert live._last_hotspot_volume is None
         assert live._last_localres is None
 
+        before_anchors = live._hotspot_anchors
+        for anchors in (
+            {"yellow": 0.5, "red": 1.0},
+            {"yellow": 0.8, "orange": 0.5, "red": 0.9},
+            {"yellow": 0.5, "orange": 0.75, "red": 1.2},
+        ):
+            with raises(ValueError):
+                live.set_hotspot_anchors(anchors)
+        with raises(ValueError):
+            live.set_hotspot_anchors(
+                {"yellow": 0.5, "orange": 0.75, "red": 1.0},
+                colors=[(0xff0000, 0.8), (0x00ff00, 0.2)])
+        assert live._hotspot_anchors is before_anchors
+
         live.show_hotspot_volume(hotspot)
         live.show_localres_grid(localres)
         assert live._last_hotspot_volume[4:] == hotspot

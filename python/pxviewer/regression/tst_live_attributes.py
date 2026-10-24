@@ -166,6 +166,9 @@ def exercise_a_bad_domain_does_not_replace_the_representations():
         for domain in ((3, 0), (float("nan"), 1), (0, float("inf")), (0, 1, 2)):
             with raises(ValueError):
                 live.color_by([0.0, 1.0, 2.0, 3.0], domain=domain)
+        for palette in ("", [], ["bogus"], {"red": "#ff0000"}, [True]):
+            with raises(ValueError):
+                live.color_by([0.0, 1.0, 2.0, 3.0], palette=palette)
         assert live._representations == before
 
 
@@ -178,6 +181,9 @@ def exercise_nonfinite_representation_controls_are_rejected():
                 live.add_representation("spacefill", opacity=opacity)
         with raises(ValueError):
             live.add_representation("spacefill", params={"size": float("nan")})
+        with raises(ValueError):
+            live.add_representation(
+                "spacefill", params={"__proto__": {"polluted": True}})
         assert live._representations == before
 
 

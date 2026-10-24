@@ -122,6 +122,92 @@ _MVS_TO_MOLSTAR_REPR = {
     "surface": "molecular-surface",
     "carbohydrate": "carbohydrate",
 }
+_POST_NAMES = {
+    "occlusion": {"on", "off"},
+    "shadow": {"on", "off"},
+    "outline": {"on", "off"},
+    "dof": {"on", "off"},
+    "antialiasing": {"fxaa", "smaa", "off"},
+    "sharpening": {"on", "off"},
+    "bloom": {"on", "off"},
+}
+_BACKGROUND_VARIANTS = {"off", "skybox", "image", "horizontalGradient", "radialGradient"}
+_CONTROL_KEYS = {"__proto__", "prototype", "constructor"}
+
+
+def _safe_control_json(value: Any, label: str) -> None:
+    """JSON keys that mutate an Object prototype must not enter Mol* params."""
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if key in _CONTROL_KEYS:
+                raise ValueError(f"{label} contains reserved key {key!r}")
+            _safe_control_json(item, label)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _safe_control_json(item, label)
+
+
+def _normalized_postprocessing(post: Any) -> Dict[str, Any]:
+    """A postprocessing control is a Mol* pass schema, not arbitrary JSON."""
+    if not isinstance(post, Mapping):
+        raise ValueError(f"post must be a mapping, got {post!r}")
+    _safe_control_json(post, "postprocessing")
+    allowed = set(_POST_NAMES) | {"background"}
+    unknown_post = set(post) - allowed
+    if unknown_post:
+        raise ValueError(
+            f"unknown postprocessing pass(es): {sorted(unknown_post)}")
+
+    def mapped(name: str, value: Any, variants: set) -> Any:
+        label = f"postprocessing {name}"
+        if isinstance(value, str):
+            if value not in variants:
+                raise ValueError(f"{label} name must be one of {sorted(variants)}, got {value!r}")
+            return value
+        if not isinstance(value, Mapping):
+            raise ValueError(
+                f"{label} must be a pass name or name/params mapping, "
+                f"got {value!r}")
+        unknown = set(value) - {"name", "params"}
+        if unknown:
+            raise ValueError(f"{label} has unknown field(s): {sorted(unknown)}")
+        variant = value.get("name")
+        if variant is not None and (not isinstance(variant, str) or variant not in variants):
+            raise ValueError(f"{label} name must be one of {sorted(variants)}, got {variant!r}")
+        params = value.get("params")
+        if params is not None and not isinstance(params, Mapping):
+            raise ValueError(f"{label} params must be a mapping, got {params!r}")
+        return dict(value)
+
+    normalized = {}
+    for name, value in post.items():
+        if name != "background":
+            normalized[name] = mapped(name, value, _POST_NAMES[name])
+            continue
+        label = "postprocessing background"
+        if isinstance(value, str):
+            value = {"variant": {"name": value}}
+        elif isinstance(value, Mapping) and set(value) <= {"name", "params"}:
+            value = {"variant": dict(value)}
+        if (not isinstance(value, Mapping) or set(value) != {"variant"}
+                or not isinstance(value["variant"], Mapping)):
+            raise ValueError(
+                f"{label} must be a variant name or variant mapping, got {value!r}")
+        variant = dict(value["variant"])
+        unknown = set(variant) - {"name", "params"}
+        if unknown:
+            raise ValueError(f"{label} variant has unknown field(s): {sorted(unknown)}")
+        variant_name = variant.get("name")
+        if variant_name is not None and (not isinstance(variant_name, str)
+                                       or variant_name not in _BACKGROUND_VARIANTS):
+            raise ValueError(
+                f"{label} variant must be one of {sorted(_BACKGROUND_VARIANTS)}, "
+                f"got {variant_name!r}")
+        params = variant.get("params")
+        if params is not None and not isinstance(params, Mapping):
+            raise ValueError(f"{label} variant params must be a mapping, got {params!r}")
+        normalized[name] = {"variant": variant}
+    return normalized
 
 
 # Cap on an inbound message. Everything the viewer sends back is small except a
@@ -185,6 +271,25 @@ def _normalized_wire_color(value: Any, label: str) -> str:
         return text
     raise ValueError(
         f"{label} must be an X11 color name, #rgb/#rrggbb or rgb(), got {value!r}")
+
+
+def _normalized_color_palette(palette: Any) -> Any:
+    """A color-by palette is a Mol* list name or explicit wire colors."""
+    if isinstance(palette, str):
+        if not palette:
+            raise ValueError("color palette name must be a non-empty string")
+        return palette
+    if isinstance(palette, (bytes, Mapping)):
+        raise ValueError(f"color palette must be a name or color list, got {palette!r}")
+    try:
+        colors = list(palette)
+    except TypeError as exc:
+        raise ValueError(
+            f"color palette must be a name or color list, got {palette!r}") from exc
+    if not colors:
+        raise ValueError("color palette must contain at least one color")
+    return [_normalized_wire_color(color, "color palette entry")
+            for color in colors]
 
 
 def _finite_json(value: Any, label: str) -> Any:
@@ -1302,32 +1407,14 @@ class LiveSession:
                 raise ValueError(f"pixelScale must be positive, got {scale!r}")
             normalized["pixelScale"] = scale
         if "post" in prefs:
-            post = prefs["post"]
-            if not isinstance(post, Mapping):
-                raise ValueError(f"post must be a mapping, got {post!r}")
-            allowed = {"occlusion", "shadow", "outline", "dof", "antialiasing",
-                       "sharpening", "bloom", "background"}
-            unknown_post = set(post) - allowed
-            if unknown_post:
-                raise ValueError(
-                    f"unknown postprocessing pass(es): {sorted(unknown_post)}")
-            for name, value in post.items():
-                if isinstance(value, str):
-                    continue
-                if (isinstance(value, Mapping)
-                        and ("name" not in value or isinstance(value["name"], str))
-                        and ("params" not in value or isinstance(value["params"], Mapping))):
-                    continue
-                raise ValueError(
-                    "post values must be a pass name or {'name', 'params'} mapping, "
-                    f"got {value!r} for {name!r}")
-            normalized["post"] = dict(post)
+            normalized["post"] = _normalized_postprocessing(prefs["post"])
         if "illumination" in prefs:
             illumination = prefs["illumination"]
             if not isinstance(illumination, (bool, Mapping)):
                 raise ValueError(
                     f"illumination must be a bool or parameter mapping, got "
                     f"{illumination!r}")
+            _safe_control_json(illumination, "illumination")
             normalized["illumination"] = (dict(illumination)
                                           if isinstance(illumination, Mapping)
                                           else illumination)
@@ -1613,17 +1700,22 @@ class LiveSession:
             if not isinstance(anchors, Mapping):
                 raise ValueError(
                     f"hotspot anchors must be a mapping or None, got {anchors!r}")
+            if set(anchors) != {"yellow", "orange", "red"}:
+                raise ValueError(
+                    "hotspot anchors must name yellow, orange and red, "
+                    f"got {sorted(map(str, anchors))}")
             normalized_anchors = {}
             for key, value in anchors.items():
-                if key not in ("yellow", "orange", "red"):
-                    raise ValueError(
-                        "hotspot anchors must be named yellow/orange/red, "
-                        f"got {key!r}")
                 stop = _normalized_finite(value, f"hotspot anchor {key}")
                 if not 0.0 <= stop <= 1.0:
                     raise ValueError(
                         f"hotspot anchor {key} must be in [0, 1], got {value!r}")
                 normalized_anchors[key] = stop
+            if not (normalized_anchors["yellow"] <= normalized_anchors["orange"]
+                    <= normalized_anchors["red"]):
+                raise ValueError(
+                    "hotspot anchors must be ordered yellow <= orange <= red, "
+                    f"got {normalized_anchors!r}")
         normalized_colors = None
         if colors is not None:
             if isinstance(colors, (str, bytes, Mapping)):
@@ -1635,6 +1727,7 @@ class LiveSession:
             except TypeError as exc:
                 raise ValueError(
                     f"hotspot colors must be (RGB, stop) pairs, got {colors!r}") from exc
+            last_stop = -math.inf
             for i, item in enumerate(color_items):
                 try:
                     color, stop = item
@@ -1646,6 +1739,9 @@ class LiveSession:
                 if not 0.0 <= value <= 1.0:
                     raise ValueError(
                         f"hotspot color stop must be in [0, 1], got {stop!r}")
+                if value < last_stop:
+                    raise ValueError("hotspot color stops must be nondecreasing")
+                last_stop = value
                 if isinstance(color, bool):
                     raise ValueError(
                         f"hotspot color must be an RGB integer, got {color!r}")
@@ -2797,7 +2893,7 @@ class LiveSession:
             domain = (lo, hi)
 
         self._validate_representation_id(id)
-        _finite_json(palette, "color palette")
+        palette = _normalized_color_palette(palette)
         spec = self._make_repr_spec(type, None, None, None, on, None, None, id)
 
         # The per-atom values go over the wire as a compact binary message (f32,
@@ -3091,6 +3187,7 @@ class LiveSession:
             spec["opacity"] = _normalized_opacity(opacity, "representation opacity")
         if params:
             spec["params"] = _finite_json(params, "representation params")
+            _safe_control_json(spec["params"], "representation params")
         spec["id"] = id if id is not None else self._next_representation_id()
         return spec
 

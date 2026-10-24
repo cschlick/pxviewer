@@ -204,10 +204,25 @@ def exercise_nonfinite_view_controls_do_not_reach_replay_state():
         with raises(ValueError):
             live.set_perf_prefs(post={"outline": {"name": 1}})
         with raises(ValueError):
+            live.set_perf_prefs(post={"occlusion": "smaa"})
+        with raises(ValueError):
+            live.set_perf_prefs(post={"antialiasing": "on"})
+        with raises(ValueError):
+            live.set_perf_prefs(post={"outline": {"name": "bogus"}})
+        with raises(ValueError):
+            live.set_perf_prefs(post={"outline": {"params": []}})
+        with raises(ValueError):
+            live.set_perf_prefs(post={"background": "bogus"})
+        with raises(ValueError):
+            live.set_perf_prefs(post={"outline": {"params": {"__proto__": {}}}})
+        with raises(ValueError):
+            live.set_perf_prefs(illumination={"__proto__": {}})
+        with raises(ValueError):
             live.set_perf_prefs(illumination="yes")
         live.set_background("rgb(1, 2, 3)")
         live.set_perf_prefs(overlay=True, occlusionOff=True, pixelScale=1.0,
-                            post={"outline": "on"}, illumination={"enabled": False})
+                            post={"outline": "on", "background": "off"},
+                            illumination={"enabled": False})
         assert live._once_on_ready[:-1] == armed
         assert live._once_on_ready[-1]["color"] == "rgb(1, 2, 3)"
         assert live._clips == clips
