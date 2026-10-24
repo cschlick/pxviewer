@@ -12,25 +12,49 @@ against a ``DesktopApp`` whose webapp has been started.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from typing import Any, List
 
 
 def assert_viewer_consistent(app: Any, *, check_windows: bool = True) -> None:
     """Assert every invariant. Raises AssertionError naming the first that fails."""
-    _ids_are_unique(app)
-    _groups_are_consistent(app)
-    _focus_is_valid(app)
-    _active_model_is_valid(app)
-    _control_session_is_reachable(app)
-    _derived_queries_point_at_live_objects(app)
-    _summary_round_trips(app)
-    _appearance_values_are_well_formed(app)
+    if app is None:
+        raise AssertionError("viewer app is required")
+    if not isinstance(check_windows, bool):
+        raise ValueError("check_windows must be bool, got %r" % (check_windows,))
+    try:
+        _ids_are_unique(app)
+        _groups_are_consistent(app)
+        _focus_is_valid(app)
+        _active_model_is_valid(app)
+        _control_session_is_reachable(app)
+        _derived_queries_point_at_live_objects(app)
+        _summary_round_trips(app)
+        _appearance_values_are_well_formed(app)
+    except AssertionError:
+        raise
+    except Exception as exc:
+        raise AssertionError(
+            "viewer app state is malformed: %s: %s" %
+            (type(exc).__name__, exc)) from exc
     if check_windows:
         assert_no_stray_windows(app)
 
 
 def _entries(app):
-    return list(app._models), list(app._volumes), list(app._reflections)
+    try:
+        entries = (list(app._models), list(app._volumes),
+                   list(app._reflections))
+    except (AttributeError, TypeError) as exc:
+        raise AssertionError("viewer app must expose object registries") from exc
+    for rows in entries:
+        for row in rows:
+            if not isinstance(row, Mapping) or \
+                    not isinstance(row.get("id"), str) or not row["id"]:
+                raise AssertionError("object registry row has no string id: %r"
+                                     % (row,))
+    return entries
 
 
 def _ids_are_unique(app) -> None:
@@ -139,8 +163,21 @@ def _summary_round_trips(app) -> None:
 
 
 def _well_formed_clip(clip) -> bool:
-    front, back = clip
-    return 0.0 <= front <= back <= 1.0
+    if isinstance(clip, (str, bytes, bytearray, Mapping)):
+        return False
+    try:
+        front_raw, back_raw = clip
+    except (TypeError, ValueError):
+        return False
+    if isinstance(front_raw, (bool, str, bytes, bytearray, complex)) or \
+            isinstance(back_raw, (bool, str, bytes, bytearray, complex)):
+        return False
+    try:
+        front, back = float(front_raw), float(back_raw)
+    except (TypeError, ValueError):
+        return False
+    return (math.isfinite(front) and math.isfinite(back)
+            and 0.0 <= front <= back <= 1.0)
 
 
 def _appearance_values_are_well_formed(app) -> None:
@@ -184,6 +221,8 @@ def stray_windows(app) -> List[Any]:
     are unambiguous: unlike a QWidget container (which the app's real windows are), a
     combo/slider/line-edit/button has no business being a window of its own.
     """
+    if app is None:
+        raise AssertionError("viewer app is required")
     from PySide6.QtWidgets import (
         QAbstractButton, QAbstractSlider, QApplication, QComboBox, QLineEdit,
     )

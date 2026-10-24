@@ -7,7 +7,9 @@ environment, or starting a desktop process.
 
 from __future__ import absolute_import, division, print_function
 
+import asyncio
 import importlib.util
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -377,6 +379,219 @@ def exercise_license_generator_boundaries():
             _system_exit(gen.main, ["--bogus"])
         finally:
             gen.PREFIX, gen.OUT_DIR, gen.TEXT_DIR = old_prefix, old_out, old_text
+
+
+def exercise_live_harness_boundaries():
+    from pxviewer.regression import live_harness
+
+    assert live_harness.sites(2) == [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+    for value in (False, -1, 0, "4", 1.5):
+        with raises(ValueError):
+            live_harness.sites(value)
+    for value in (False, -1, 0, "4", 1.5):
+        with raises(ValueError):
+            with live_harness.session(value):
+                pass
+
+    class Live:
+        host = "localhost"
+        port = 0
+
+    assert live_harness.url_for(Live()) == "ws://localhost:0"
+    for host, port in ((None, 0), ("", 0), ("bad host", 0), ("a/b", 0),
+                       ("localhost", -1), ("localhost", 65536),
+                       ("localhost", False)):
+        live = Live()
+        live.host, live.port = host, port
+        with raises(ValueError):
+            live_harness.url_for(live)
+
+    class WS:
+        def __init__(self, messages=()):
+            self.messages = list(messages)
+            self.calls = 0
+
+        async def recv(self):
+            self.calls += 1
+            return self.messages.pop(0)
+
+    async def checks():
+        ws = WS(["{}"])
+        with raises(ValueError):
+            await live_harness.next_text(ws, timeout=-1)
+        assert ws.calls == 0
+        with raises(ValueError):
+            await live_harness.next_text(ws, type=3)
+        assert ws.calls == 0
+        with raises(ValueError):
+            await live_harness.next_text(WS(["not-json"]))
+        with raises(ValueError):
+            await live_harness.next_text(WS(["[]"]))
+        assert await live_harness.next_text(
+            WS([b"binary", '{"type":"x","value":3}']), "x") == {
+                "type": "x", "value": 3}
+        with raises(ValueError):
+            await live_harness.next_binary(WS([b"1"]))
+        payload = struct.pack("<I", live_harness.TAG_FRAME)
+        assert await live_harness.next_binary(
+            WS(["text", payload]), tag=live_harness.TAG_FRAME) == payload
+        with raises(ValueError):
+            await live_harness.eventually(3)
+        assert await live_harness.eventually(lambda: True, timeout=0)
+    asyncio.run(checks())
+
+    assert live_harness.frame_coords(
+        struct.pack("<II", 1, 0) + struct.pack("<fff", 1, 2, 3)
+    ).tolist() == [[1.0, 2.0, 3.0]]
+    for payload in ("bad", b"123", struct.pack("<II", 1, 0) + b"123"):
+        with raises(ValueError):
+            live_harness.frame_coords(payload)
+    delta = struct.pack("<III", 5, 0, 1) + struct.pack("<I", 2) + \
+        struct.pack("<fff", 4, 5, 6)
+    indices, coords = live_harness.delta_frame(delta)
+    assert indices.tolist() == [2] and coords.tolist() == [[4.0, 5.0, 6.0]]
+    with raises(ValueError):
+        live_harness.delta_frame(delta[:-1])
+    assert live_harness.decode_index_set({"runs": [[1, 2], [4, 4]]}) == [1, 2, 4]
+    assert live_harness.decode_index_set({"list": [0, 3]}) == [0, 3]
+    for atoms in ("x", {}, {"runs": [], "list": []}, {"runs": [[2, 1]]},
+                  {"list": [-1]}, {"list": "12"}):
+        with raises(ValueError):
+            live_harness.decode_index_set(atoms)
+    with raises(ValueError):
+        live_harness.run_client(3)
+    with raises(ValueError):
+        live_harness.run_client(lambda: 3)
+
+    async def scenario():
+        return 7
+    assert live_harness.run_client(scenario) == 7
+
+
+def exercise_gui_invariant_boundaries():
+    from pxviewer.regression import gui_invariants
+
+    with raises(AssertionError):
+        gui_invariants.assert_viewer_consistent(object(), check_windows=False)
+    with raises(ValueError):
+        gui_invariants.assert_viewer_consistent(object(), check_windows="no")
+    assert not gui_invariants._well_formed_clip((0.2, "bad"))
+    assert gui_invariants._well_formed_clip((0.0, 1.0))
+    if have("PySide6.QtWidgets"):
+        with raises(AssertionError):
+            gui_invariants.stray_windows(None)
+
+
+def exercise_dev_fixture_boundaries():
+    fixtures = _module("make_dev_fixtures", REPO / "python" / "scripts" /
+                       "make_dev_fixtures.py")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "out"
+        old_out, old_sample = fixtures.OUT, fixtures.sample_structure_path
+        old_model = fixtures._model
+        try:
+            fixtures.OUT = Path(tmp) / "file"
+            fixtures.OUT.write_text("x")
+            with raises(ValueError):
+                fixtures.main([])
+            fixtures.OUT = Path("relative-fixtures")
+            with raises(ValueError):
+                fixtures.main([])
+            fixtures.OUT = root
+            fixtures.sample_structure_path = lambda: None
+            with raises(SystemExit):
+                fixtures.main([])
+            assert not root.exists()
+            _system_exit(fixtures.main, ["--bogus"])
+            assert not root.exists()
+
+            sample = Path(tmp) / "sample.pdb"
+            sample.write_text("MODEL\n")
+            class Manager:
+                def write_map(self, path):
+                    Path(path).write_bytes(b"map")
+            fixtures.sample_structure_path = lambda: sample
+            fixtures._model = lambda _sample: Manager()
+            fixtures.main([])
+            assert (root / "sample.pdb").read_text() == "MODEL\n"
+            assert (root / "sample_map.mrc").read_bytes() == b"map"
+        finally:
+            fixtures.OUT = old_out
+            fixtures.sample_structure_path = old_sample
+            fixtures._model = old_model
+
+
+def exercise_zn_site_boundaries():
+    import numpy as np
+
+    zn = _module("make_zn_site", REPO / "scripts" / "make_zn_site.py")
+    for value in (np.zeros(3), [1, 2], "x", [0, 0, np.nan]):
+        with raises(ValueError):
+            zn._unit(value)
+    rotation = zn._rotation([1, 0, 0], [-1, 0, 0])
+    assert np.allclose(rotation @ np.array([1.0, 0.0, 0.0]),
+                       [-1.0, 0.0, 0.0], atol=1e-7)
+    coord = {"CE1": np.zeros(3), "CD2": np.array([1.0, 0.0, 0.0]),
+             "NE2": np.array([0.0, 0.0, 1.0])}
+    for row in ("bad", ([], np.zeros((0, 3)), coord),
+                    (["N"], np.zeros((2, 3)), coord),
+                    (["N"], np.zeros((1, 3)), {})):
+        with raises(ValueError):
+            zn._histidine_schema(row)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        with raises(ValueError):
+            zn._real_histidine(root / "missing")
+        with raises(ValueError):
+            zn.build(out_path=root / "missing" / "zn.pdb", data_dir=root)
+        assert not (root / "missing").exists()
+        _system_exit(zn.main, ["--bogus"])
+
+        old_histidine = zn._real_histidine
+        old_model = zn.cctbx_io.model_from_sites
+        try:
+            zn._real_histidine = lambda _root: (
+                ["N"], np.array([[0.0, 0.0, 0.0]]),
+                {"N": np.zeros(3), "CE1": np.array([0.0, 1.0, 0.0]),
+                 "CD2": np.array([1.0, 0.0, 0.0]),
+                 "NE2": np.array([0.0, 0.0, 1.0])})
+            class Model:
+                def model_as_pdb(self):
+                    return "MODEL\n"
+            zn.cctbx_io.model_from_sites = lambda *args, **kwargs: Model()
+            out = root / "zn.pdb"
+            zn.build(out_path=out, data_dir=root)
+            assert out.read_text() == "MODEL\n"
+        finally:
+            zn._real_histidine = old_histidine
+            zn.cctbx_io.model_from_sites = old_model
+
+
+def exercise_benchmark_boundaries():
+    bench = _module("bench_live_maps", REPO / "python" / "scripts" /
+                    "bench_live_maps.py")
+    for fn, reps in ((3, 1), (lambda: None, 0), (lambda: None, False),
+                     (lambda: None, "6")):
+        with raises(ValueError):
+            bench._time(fn, reps)
+
+    class Model:
+        def get_xray_structure(self):
+            raise AssertionError("malformed arguments must fail first")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        with raises(ValueError):
+            bench._synthetic_mtz(object(), 2.0, root / "data.mtz")
+        for d_min in (0, -1, "2"):
+            with raises(ValueError):
+                bench._synthetic_mtz(Model(), d_min, root / "data.mtz")
+        with raises(ValueError):
+            bench._synthetic_mtz(Model(), 2.0, root / "missing" / "data.mtz")
+        with raises(ValueError):
+            bench._synthetic_mtz(Model(), 2.0, root)
+        assert not (root / "data.mtz").exists()
+        _system_exit(bench.main, ["--bogus"])
 
 
 def run():

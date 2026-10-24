@@ -1890,6 +1890,48 @@ def corpus(data_dir, seed=0):
               "output paths. Bad inputs must fail before output directories "
               "or manifest replacement.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ah01-live-harness-session-boundaries", "Live harness session boundaries",
+              "Exercise regression/live_harness sites/session/client/url_for "
+              "with malformed atom counts, topology flags, session objects "
+              "and websocket payloads. Bad inputs must fail before starting "
+              "a LiveSession or consuming a misleading wire frame.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ah02-live-wire-payload-boundaries", "Live wire payload boundaries",
+              "Exercise live_harness next_text/next_binary/eventually/"
+              "frame_coords/delta_frame/decode_index_set/run_client with "
+              "malformed callbacks, filters, timeouts and payloads. Bad "
+              "inputs must fail before recv/decode loops or raw unpacks.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ah03-gui-invariant-boundaries", "GUI invariant boundaries",
+              "Exercise gui_invariants assert_viewer_consistent and widget "
+              "helpers with malformed app registries, entry rows, focus state "
+              "and check-windows flags. Bad state must produce explicit "
+              "assertion failures rather than raw unpacking/key errors.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ah04-dev-fixture-boundaries", "Dev fixture boundaries",
+              "Exercise make_dev_fixtures output-root/sample/map generation "
+              "with malformed output roots, missing samples, failed map "
+              "managers and unsafe existing files. Bad inputs must fail "
+              "before creating the fixture directory or replacing outputs.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ah05-zn-site-boundaries", "Zn site boundaries",
+              "Exercise make_zn_site vector/model/output helpers with "
+              "malformed histidine data, zero vectors, malformed generated "
+              "sites and unsafe output paths. Bad inputs must fail before "
+              "writing bundled model data.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ah06-benchmark-boundaries", "Benchmark boundaries",
+              "Exercise bench_live_maps synthetic-MTZ and timing helpers "
+              "with malformed models, resolutions, output paths, callbacks "
+              "and repetition counts. Bad inputs must fail before MTZ "
+              "writes or timing loops.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 
