@@ -22,8 +22,11 @@ import argparse
 import glob
 import json
 import os
+from collections.abc import Mapping
 
 import numpy as np
+
+from figure_data import _input_dir, _output_file, _pdb_id
 
 B_EDGES = np.arange(0.0, 30.0 + 1e-9, 0.05)
 
@@ -49,6 +52,78 @@ MAX_ATOMS = 50_000
 _STATUS_RANK = {"ok": 0, "failed": 1, "timeout": 2, "skipped": 3, "deferred": 4}
 
 
+def _number(value, label: str, *, allow_nan: bool = False) -> float:
+    if isinstance(value, (bool, str, bytes, bytearray, complex, Mapping)):
+        raise ValueError(f"{label} must be a number, got {value!r}")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a number, got {value!r}") from exc
+    if np.isnan(number) and allow_nan:
+        return number
+    if not np.isfinite(number):
+        raise ValueError(f"{label} must be finite, got {value!r}")
+    return number
+
+
+def _finite(value, label: str) -> float:
+    return _number(value, label)
+
+
+def _fraction(value, label: str) -> float:
+    number = _finite(value, label)
+    if not 0.0 <= number <= 1.0:
+        raise ValueError(f"{label} must be in [0, 1], got {value!r}")
+    return number
+
+
+def _nonnegative_integer(value, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{label} must be a non-negative integer, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{label} must be non-negative, got {value!r}")
+    return int(value)
+
+
+def _records(value, label: str = "records"):
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{label} must be a sequence of record mappings")
+    try:
+        records = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{label} must be a sequence of record mappings") from exc
+    for i, rec in enumerate(records):
+        if not isinstance(rec, Mapping):
+            raise ValueError(f"{label}[{i}] must be a mapping, got {rec!r}")
+        try:
+            _pdb_id(rec.get("id"))
+        except ValueError as exc:
+            raise ValueError(f"{label}[{i}] has an invalid id") from exc
+        status = rec.get("status")
+        if not isinstance(status, str) or not status:
+            raise ValueError(f"{label}[{i}] has an invalid status")
+        if status == "failed" and \
+                (not isinstance(rec.get("error"), str) or not rec["error"]):
+            raise ValueError(f"{label}[{i}] has an invalid failure error")
+        if "n_atoms" in rec:
+            _nonnegative_integer(rec.get("n_atoms"), f"{label}[{i}].n_atoms")
+        if "seconds" in rec:
+            seconds = _finite(rec.get("seconds"), f"{label}[{i}].seconds")
+            if seconds < 0:
+                raise ValueError(f"{label}[{i}].seconds must be non-negative")
+        if ("reason" in rec and rec["reason"] is not None
+                and not isinstance(rec["reason"], str)):
+            raise ValueError(f"{label}[{i}].reason must be text")
+    return records
+
+
+def _mapping_field(rec, name, label: str):
+    value = rec.get(name)
+    if value is not None and not isinstance(value, Mapping):
+        raise ValueError(f"{label}.{name} must be a mapping")
+    return value
+
+
 def _preference(rec):
     """Sort key for choosing between several records of the same structure.
 
@@ -65,13 +140,21 @@ def _preference(rec):
 
 def load(out_dir):
     """Every record, collapsed to one per structure (see :func:`_preference`)."""
+    out_dir = _input_dir(out_dir, "result directory")
     best = {}
     for p in sorted(glob.glob(os.path.join(out_dir, "results*.jsonl"))):
+        if not os.path.isfile(p):
+            raise ValueError(f"result source is not a file: {p!r}")
         with open(p) as fh:
-            for line in fh:
+            for lineno, line in enumerate(fh, 1):
                 if not line.strip():
                     continue
-                r = json.loads(line)
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"invalid JSON in {p}:{lineno}: {exc.msg}") from exc
+                _records([r], f"{p}:{lineno}")
                 prev = best.get(r["id"])
                 if prev is None or _preference(r) < _preference(prev):
                     best[r["id"]] = r
@@ -80,7 +163,18 @@ def load(out_dir):
 
 def _quantiles_from_hist(counts, edges):
     """Median/p90/max from pooled histogram counts — exact to within one bin."""
+    for label, value in (("histogram counts", counts), ("histogram edges", edges)):
+        raw = np.asarray(value)
+        if raw.dtype.kind not in "iuf" or raw.ndim != 1:
+            raise ValueError(f"{label} must be a one-dimensional numeric array")
+        if not np.isfinite(raw.astype(float)).all():
+            raise ValueError(f"{label} must be finite")
     counts = np.asarray(counts, dtype=float)
+    edges = np.asarray(edges, dtype=float)
+    if counts.shape != (edges.size - 1,) or edges.size < 2:
+        raise ValueError("histogram counts must have one fewer value than edges")
+    if (counts < 0).any() or (np.diff(edges) <= 0).any():
+        raise ValueError("histogram counts must be non-negative and edges increasing")
     total = counts.sum()
     if total <= 0:
         return None
@@ -95,50 +189,91 @@ def _quantiles_from_hist(counts, edges):
 
 def figure_a(ok):
     """Corpus distribution of recall and precision per channel, at the display threshold."""
+    ok = _records(ok, "ok records")
     out = {}
     for m in ("rama", "rota", "clash"):
-        rec = [r["A"][m] for r in ok if r.get("A", {}).get(m, {}).get("recall") is not None]
-        if not rec:
+        entries = []
+        for r in ok:
+            metrics = _mapping_field(r, "A", "record")
+            rec = None if metrics is None else metrics.get(m)
+            if rec is None:
+                continue
+            if not isinstance(rec, Mapping):
+                raise ValueError(f"record.A.{m} must be a mapping")
+            if rec.get("recall") is None:
+                continue
+            _fraction(rec.get("recall"), f"record.A.{m}.recall")
+            if rec.get("precision") is not None:
+                _fraction(rec.get("precision"), f"record.A.{m}.precision")
+            for key in ("n_hit", "n_flagged", "n_marked"):
+                _nonnegative_integer(rec.get(key), f"record.A.{m}.{key}")
+            entries.append((r, rec))
+        if not entries:
             continue
-        recall = np.array([x["recall"] for x in rec])
-        prec = np.array([x["precision"] for x in rec if x["precision"] is not None])
+        recs = [rec for _r, rec in entries]
+        recall = np.array([x["recall"] for x in recs])
+        prec = np.array([x["precision"] for x in recs if x["precision"] is not None])
         # Pooled = one number for the whole corpus, not the mean of per-structure ratios:
         # a 3-outlier structure should not weigh as much as a 300-outlier one.
-        hit = sum(x["n_hit"] for x in rec)
+        hit = sum(x["n_hit"] for x in recs)
         out[m] = {
-            "n_structures": len(rec),
-            "pooled_recall": hit / max(1, sum(x["n_flagged"] for x in rec)),
-            "pooled_precision": hit / max(1, sum(x["n_marked"] for x in rec)),
+            "n_structures": len(recs),
+            "pooled_recall": hit / max(1, sum(x["n_flagged"] for x in recs)),
+            "pooled_precision": hit / max(1, sum(x["n_marked"] for x in recs)),
             "recall_mean": float(recall.mean()),
             "recall_median": float(np.median(recall)),
             "recall_min": float(recall.min()),
             "recall_ecdf": {str(t): float((recall >= t).mean())
                             for t in (1.0, 0.99, 0.95, 0.9, 0.75, 0.5)},
             "n_structures_recall_below_1": int((recall < 1.0).sum()),
-            "worst": sorted(({"id": r["id"], "recall": r["A"][m]["recall"],
-                              "n_flagged": r["A"][m]["n_flagged"]}
-                             for r in ok
-                             if r.get("A", {}).get(m, {}).get("recall") is not None),
+            "worst": sorted(({"id": r["id"], "recall": rec["recall"],
+                              "n_flagged": rec["n_flagged"]}
+                             for r, rec in entries),
                             key=lambda d: d["recall"])[:15],
             "precision_median": float(np.median(prec)) if prec.size else None,
-            "total_flagged_atoms": int(sum(x["n_flagged"] for x in rec)),
+            "total_flagged_atoms": int(sum(x["n_flagged"] for x in recs)),
         }
     return out
 
 
 def figure_b(ok):
     """Pooled distance histogram: hot voxel -> nearest concerning atom, in angstroms."""
+    ok = _records(ok, "ok records")
     out = {}
     for m in ("rama", "rota", "clash"):
-        hists = [r["B"][m]["hist"] for r in ok if r.get("B", {}).get(m, {}).get("hist")]
-        if not hists:
+        entries = []
+        for r in ok:
+            metrics = _mapping_field(r, "B", "record")
+            rec = None if metrics is None else metrics.get(m)
+            if rec is None:
+                continue
+            if not isinstance(rec, Mapping):
+                raise ValueError(f"record.B.{m} must be a mapping")
+            hist = rec.get("hist")
+            if hist is None:
+                continue
+            if isinstance(hist, (str, bytes, bytearray, Mapping)):
+                raise ValueError(f"record.B.{m}.hist must be a count array")
+            try:
+                hist = list(hist)
+            except TypeError as exc:
+                raise ValueError(
+                    f"record.B.{m}.hist must be a count array") from exc
+            if len(hist) != len(B_EDGES) - 1:
+                raise ValueError(f"record.B.{m}.hist has the wrong length")
+            hist = [_nonnegative_integer(v, f"record.B.{m}.hist[{i}]")
+                    for i, v in enumerate(hist)]
+            _nonnegative_integer(rec.get("n_over_30a", 0),
+                                 f"record.B.{m}.n_over_30a")
+            _finite(rec.get("max"), f"record.B.{m}.max")
+            entries.append((hist, rec))
+        if not entries:
             continue
+        hists = [hist for hist, _rec in entries]
         pooled = np.sum(np.array(hists, dtype=np.int64), axis=0)
-        over = sum(r["B"][m].get("n_over_30a", 0) for r in ok
-                   if r.get("B", {}).get(m, {}).get("hist"))
+        over = sum(rec.get("n_over_30a", 0) for _hist, rec in entries)
         q = _quantiles_from_hist(pooled, B_EDGES)
-        per_struct_max = [r["B"][m]["max"] for r in ok
-                          if r.get("B", {}).get(m, {}).get("hist")]
+        per_struct_max = [rec["max"] for _hist, rec in entries]
         out[m] = {
             "n_structures": len(hists),
             "n_hot_voxels": int(pooled.sum()) + int(over),
@@ -154,12 +289,21 @@ def figure_b(ok):
 
 def figure_c(ok):
     """Held-out-channel enrichment against a spatially matched null."""
+    ok = _records(ok, "ok records")
     usable, skipped = [], 0
     for r in ok:
-        c = r.get("C")
-        if not c or c.get("enrichment") is None:
+        c = _mapping_field(r, "C", "record")
+        if c is None or c.get("enrichment") is None:
             skipped += 1
             continue
+        _finite(c.get("enrichment"), "record.C.enrichment")
+        for key in ("null_enrichment_mean", "p_value"):
+            if c.get(key) is not None:
+                _number(c.get(key), f"record.C.{key}", allow_nan=True)
+        _nonnegative_integer(c.get("n_atoms_in_region", 0),
+                             "record.C.n_atoms_in_region")
+        _finite(c.get("base_rate", 0), "record.C.base_rate")
+        _nonnegative_integer(c.get("n_null", 0), "record.C.n_null")
         if (c.get("n_atoms_in_region", 0) < C_MIN_REGION_ATOMS
                 or c.get("base_rate", 0) <= 0
                 or c.get("n_null", 0) < 10):
@@ -199,7 +343,12 @@ def main():
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
-    recs = load(args.out_dir)
+    try:
+        out_dir = _input_dir(args.out_dir, "result directory")
+        out = _output_file(args.out or os.path.join(out_dir, "figures.json"))
+        recs = load(out_dir)
+    except ValueError as exc:
+        ap.error(str(exc))
     oversize = [r for r in recs
                 if r["status"] == "ok" and r.get("n_atoms", 0) > MAX_ATOMS]
     ok = [r for r in recs
@@ -231,7 +380,6 @@ def main():
         "figure_B_spatial_error": figure_b(ok),
         "figure_C_held_out_enrichment": figure_c(ok),
     }
-    out = args.out or os.path.join(args.out_dir, "figures.json")
     with open(out, "w") as fh:
         json.dump(data, fh, indent=1, sort_keys=True)
 

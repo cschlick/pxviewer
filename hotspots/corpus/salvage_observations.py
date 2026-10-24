@@ -22,7 +22,12 @@ import glob
 import gzip
 import json
 import os
+import tempfile
 import zlib
+from collections.abc import Mapping
+
+from events import ALL_METRICS, _finite_number, _nonempty_text
+from figure_data import _input_dir, _output_file, _pdb_id
 
 GZIP_MAGIC = b"\x1f\x8b\x08"
 
@@ -40,6 +45,9 @@ def members(blob: bytes):
     all the recoverable data. Chunking yields each piece as it decodes, so a mid-member error
     costs only the final chunk.
     """
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise ValueError(f"gzip stream must be bytes, got {blob!r}")
+    blob = bytes(blob)
     pos, n = 0, len(blob)
     while pos < n:
         start = blob.find(GZIP_MAGIC, pos)
@@ -63,58 +71,150 @@ def members(blob: bytes):
         del ok
 
 
+def _observation_record(rec, path):
+    """Return the observation's PDB id after checking its on-disk schema."""
+    label = f"observation in {path!r}"
+    if not isinstance(rec, Mapping):
+        raise ValueError(f"{label} is not a mapping")
+    try:
+        rec_id = _pdb_id(rec.get("id"))
+    except ValueError as exc:
+        raise ValueError(f"{label} has an invalid id") from exc
+    metric = rec.get("metric")
+    if metric not in ALL_METRICS:
+        raise ValueError(f"{label} has an unknown metric: {metric!r}")
+    for name in ("chain", "icode"):
+        if not isinstance(rec.get(name), str) or "\0" in rec[name]:
+            raise ValueError(f"{label}.{name} must be text")
+    resseq = rec.get("resseq")
+    if isinstance(resseq, bool) or not isinstance(resseq, int):
+        raise ValueError(f"{label}.resseq must be an integer")
+    _nonempty_text(rec.get("units"), f"{label}.units")
+    if not isinstance(rec.get("outlier"), bool):
+        raise ValueError(f"{label}.outlier must be a boolean")
+    n_heavy = rec.get("n_heavy")
+    if isinstance(n_heavy, bool) or not isinstance(n_heavy, int) or n_heavy < 1:
+        raise ValueError(f"{label}.n_heavy must be a positive integer")
+    sampled_min = _finite_number(rec.get("sampled_min"), f"{label}.sampled_min")
+    sampled_max = _finite_number(rec.get("sampled_max"), f"{label}.sampled_max")
+    if sampled_min > sampled_max:
+        raise ValueError(f"{label} has sampled_min above sampled_max")
+    _finite_number(rec.get("value"), f"{label}.value")
+    return rec_id
+
+
+def _observations(blob, path):
+    """Yield ``(raw_line, record)`` pairs, skipping only torn non-JSON lines."""
+    tail = b""
+    for chunk in members(blob):
+        data = tail + chunk
+        lines = data.split(b"\n")
+        tail = lines.pop()                  # last element is an incomplete line
+        for raw in lines:
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw)
+            except Exception:
+                continue                    # a torn line at a member boundary
+            yield raw, _observation_record(rec, path)
+
+
+def _scan(sources):
+    """Validate all recoverable records before the output file is touched."""
+    seen, ids_seen, recovered = set(), set(), {}
+    for path in sources:
+        if not os.path.isfile(path):
+            raise ValueError(f"observation source is not a file: {path!r}")
+        with open(path, "rb") as handle:
+            blob = handle.read()
+        count = 0
+        for raw, rec_id in _observations(blob, path):
+            if raw in seen:
+                continue
+            seen.add(raw)
+            ids_seen.add(rec_id)
+            count += 1
+        recovered[path] = count
+    return seen, ids_seen, recovered
+
+
+def _expected_ids(out_dir):
+    expected = set()
+    for path in glob.glob(os.path.join(out_dir, "results*.jsonl")):
+        if not os.path.isfile(path):
+            raise ValueError(f"result source is not a file: {path!r}")
+        with open(path) as handle:
+            for lineno, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"invalid JSON in {path}:{lineno}: {exc.msg}") from exc
+                if not isinstance(rec, Mapping):
+                    raise ValueError(f"result in {path}:{lineno} is not a mapping")
+                try:
+                    rec_id = _pdb_id(rec.get("id"))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"result in {path}:{lineno} has an invalid id") from exc
+                status = rec.get("status")
+                if not isinstance(status, str) or not status:
+                    raise ValueError(
+                        f"result in {path}:{lineno} has an invalid status")
+                if status == "ok":
+                    expected.add(rec_id)
+    return expected
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("out_dir")
     args = ap.parse_args()
 
-    seen, ids_seen = set(), set()
-    kept = 0
-    dst = os.path.join(args.out_dir, "observations.salvaged.jsonl.gz")
-    sources = sorted(p for p in glob.glob(os.path.join(args.out_dir, "observations*.gz"))
-                     if not p.endswith("observations.salvaged.jsonl.gz"))
+    try:
+        out_dir = _input_dir(args.out_dir, "corpus directory")
+        dst = _output_file(os.path.join(out_dir, "observations.salvaged.jsonl.gz"))
+        sources = sorted(
+            p for p in glob.glob(os.path.join(out_dir, "observations*.gz"))
+            if not p.endswith("observations.salvaged.jsonl.gz"))
+        _seen, ids, recovered = _scan(sources)
+        expected = _expected_ids(out_dir)
+    except ValueError as exc:
+        ap.error(str(exc))
 
-    with gzip.open(dst, "wt") as out:
-        for path in sources:
-            with open(path, "rb") as handle:
-                blob = handle.read()
-            recovered = 0
-            tail = b""
-            for chunk in members(blob):
-                data = tail + chunk
-                lines = data.split(b"\n")
-                tail = lines.pop()          # last element is an incomplete line
-                for raw in lines:
-                    if not raw.strip():
-                        continue
-                    try:
-                        rec = json.loads(raw)
-                    except Exception:
-                        continue            # a torn line at a member boundary
+    fd, staged = tempfile.mkstemp(prefix="observations.salvaged.",
+                                suffix=".tmp", dir=out_dir)
+    os.close(fd)
+    try:
+        seen, kept = set(), 0
+        with gzip.open(staged, "wt") as out:
+            for path in sources:
+                with open(path, "rb") as handle:
+                    blob = handle.read()
+                for raw, rec_id in _observations(blob, path):
                     # Dedupe on the exact line, not on (id, metric, residue): a residue with
                     # alternate conformations legitimately produces two observations sharing
                     # chain/resseq/icode, and the record carries no altloc field to tell them
                     # apart. Keying on the residue would silently drop one of every altloc
                     # pair; an identical line is the only safe definition of "duplicate".
-                    key = raw
-                    if key in seen:
+                    if raw in seen:
                         continue
-                    seen.add(key)
-                    ids_seen.add(rec["id"])
+                    seen.add(raw)
                     out.write(raw.decode("utf-8", "replace") + "\n")
-                    recovered += 1
-            kept += recovered
-            print(f"  {os.path.basename(path):55s} {recovered:>9,d} observations")
+                    kept += 1
+        os.replace(staged, dst)
+    except Exception:
+        try:
+            os.remove(staged)
+        except OSError:
+            pass
+        raise
 
-    ids = ids_seen
-    expected = set()
-    for p in glob.glob(os.path.join(args.out_dir, "results*.jsonl")):
-        with open(p) as fh:
-            for line in fh:
-                if line.strip():
-                    r = json.loads(line)
-                    if r["status"] == "ok":
-                        expected.add(r["id"])
+    for path in sources:
+        print(f"  {os.path.basename(path):55s} {recovered[path]:>9,d} observations")
     print(f"\nsalvaged {kept:,d} observations over {len(ids)} structures -> {dst}")
     print(f"results report {len(expected)} ok structures; "
           f"still missing observations for {len(expected - ids)}")

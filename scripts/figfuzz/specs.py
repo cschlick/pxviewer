@@ -1768,6 +1768,45 @@ def corpus(data_dir, seed=0):
               "limits. Bad inputs must fail before model loading or planted "
               "profile work.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ae01-figure-loader-boundaries", "Figure loader boundaries",
+              "Exercise hotspots corpus make_figures load/path handling with "
+              "malformed result roots, JSONL rows and record shapes. Bad "
+              "inputs must fail before output paths or figure reduction.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ae02-figure-reduction-boundaries", "Figure reduction boundaries",
+              "Exercise hotspots corpus make_figures aggregation and output "
+              "handling with malformed records, histograms, output paths and "
+              "non-finite values. Bad inputs must fail before writing "
+              "figures.json.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ae03-salvage-stream-boundaries", "Salvage stream boundaries",
+              "Exercise hotspots corpus salvage_observations member decoding "
+              "with non-bytes, non-gzip, false-header and truncated streams. "
+              "Bad inputs must fail or be skipped without partial Python "
+              "errors.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ae04-salvage-driver-boundaries", "Salvage driver boundaries",
+              "Exercise hotspots corpus salvage_observations out_dir/source "
+              "and JSON record boundaries. Bad roots or malformed records "
+              "must fail before creating or truncating the salvaged output.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ae05-screen-worker-boundaries", "Screen worker boundaries",
+              "Exercise hotspots corpus screen_population classify/model_path "
+              "with malformed and traversal-like IDs. Bad IDs must fail "
+              "before joining mirror paths or opening model files.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ae06-screen-driver-boundaries", "Screen driver boundaries",
+              "Exercise hotspots corpus screen_population main inputs with "
+              "malformed population/output/rejected paths, ID rows, limits "
+              "and process counts. Bad inputs must fail before pools or "
+              "output writes.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

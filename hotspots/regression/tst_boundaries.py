@@ -6,6 +6,7 @@ when an argument is malformed.
 """
 from __future__ import absolute_import, division, print_function
 
+import gzip
 import json
 import math
 import os
@@ -44,11 +45,14 @@ import field                                                 # noqa: E402
 import figure_data                                           # noqa: E402
 import local_cc                                              # noqa: E402
 import make_concern_maps                                     # noqa: E402
+import make_figures                                          # noqa: E402
 import make_local_cc_map                                     # noqa: E402
 import novel_regions                                         # noqa: E402
 import outlier_neighborhood                                  # noqa: E402
 import packing_bias                                          # noqa: E402
 import run_corpus                                            # noqa: E402
+import salvage_observations                                  # noqa: E402
+import screen_population                                     # noqa: E402
 import subthreshold_value                                    # noqa: E402
 import subthreshold_visibility                               # noqa: E402
 import synthetic_control                                     # noqa: E402
@@ -760,6 +764,167 @@ def exercise_analysis_utility_boundaries():
             _raises_system_exit(synthetic_control.main)
         finally:
             sys.argv = argv
+
+
+def exercise_repair_and_screening_boundaries():
+    _raises_value_error(make_figures.load, 3)
+    _raises_value_error(make_figures._quantiles_from_hist,
+                        "bad", make_figures.B_EDGES)
+    _raises_value_error(make_figures._quantiles_from_hist,
+                        [1], make_figures.B_EDGES)
+    _raises_value_error(make_figures.figure_a, object())
+    _raises_value_error(make_figures.figure_b, object())
+    _raises_value_error(make_figures.figure_c, object())
+    bad_a = {"id": "1abc", "status": "ok",
+             "A": {"rama": {"recall": 1.2, "n_hit": 1,
+                            "n_flagged": 1, "n_marked": 1}}}
+    _raises_value_error(make_figures.figure_a, [bad_a])
+    bad_b = {"id": "1abc", "status": "ok",
+             "B": {"rama": {"hist": [1], "max": 0.0}}}
+    _raises_value_error(make_figures.figure_b, [bad_b])
+    bad_c = {"id": "1abc", "status": "ok", "C": "bad"}
+    _raises_value_error(make_figures.figure_c, [bad_c])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _raises_value_error(make_figures.load, os.path.join(tmp, "missing"))
+        result = os.path.join(tmp, "results.bad.jsonl")
+        with open(result, "w") as handle:
+            handle.write("{bad json\n")
+        _raises_value_error(make_figures.load, tmp)
+        with open(result, "w") as handle:
+            handle.write(json.dumps({"id": "1abc", "status": "failed"}) + "\n")
+        _raises_value_error(make_figures.load, tmp)
+        with open(result, "w") as handle:
+            handle.write(json.dumps({"id": "1abc", "status": "ok"}) + "\n")
+        assert make_figures.load(tmp)[0]["id"] == "1abc"
+
+        calls = []
+        old_load = make_figures.load
+        make_figures.load = lambda path: calls.append(path) or []
+        argv = sys.argv
+        try:
+            missing_out = os.path.join(tmp, "missing", "figures.json")
+            sys.argv = ["make_figures.py", tmp, "--out", missing_out]
+            _raises_system_exit(make_figures.main)
+            assert calls == [], "bad output path reached result loading"
+            out = os.path.join(tmp, "figures.json")
+            sys.argv = ["make_figures.py", tmp, "--out", out]
+            make_figures.main()
+            assert os.path.exists(out)
+        finally:
+            make_figures.load = old_load
+            sys.argv = argv
+
+    _raises_value_error(lambda: list(salvage_observations.members(3)))
+    _raises_value_error(lambda: list(salvage_observations.members("x")))
+    argv = sys.argv
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = os.path.join(tmp, "observations.bad.gz")
+        with gzip.open(bad, "wt") as handle:
+            handle.write(json.dumps({"metric": "rama"}) + "\n")
+        try:
+            sys.argv = ["salvage_observations.py", tmp]
+            _raises_system_exit(salvage_observations.main)
+            with gzip.open(bad, "wt") as handle:
+                handle.write(json.dumps({"id": "1abc", "metric": "rama"}) + "\n")
+            _raises_system_exit(salvage_observations.main)
+            assert not os.path.exists(
+                os.path.join(tmp, "observations.salvaged.jsonl.gz"))
+        finally:
+            sys.argv = argv
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "observations.good.gz")
+        observation = {"id": "1abc", "metric": "rama", "chain": "A",
+                       "resseq": 10, "icode": "", "value": 2.0,
+                       "units": "z", "outlier": True, "n_heavy": 3,
+                       "sampled_min": 0.5, "sampled_max": 0.75}
+        with gzip.open(src, "wt") as handle:
+            handle.write(json.dumps(observation) + "\n")
+        try:
+            sys.argv = ["salvage_observations.py", tmp]
+            salvage_observations.main()
+            dst = os.path.join(tmp, "observations.salvaged.jsonl.gz")
+            with gzip.open(dst, "rt") as handle:
+                assert json.loads(handle.readline())["id"] == "1abc"
+        finally:
+            sys.argv = argv
+
+    _raises_value_error(screen_population.model_path, 3)
+    _raises_value_error(screen_population.model_path, "../x")
+    _raises_value_error(screen_population.classify, 3)
+
+    class Pool:
+        calls = []
+        results = None
+
+        def __init__(self, n):
+            Pool.calls.append(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def map(self, fn, ids, chunksize=1):
+            if Pool.results is not None:
+                return Pool.results
+            return [{"id": pdb_id, "ok": True} for pdb_id in ids]
+
+    old_pool = screen_population.Pool
+    screen_population.Pool = Pool
+    argv = sys.argv
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            population = os.path.join(tmp, "ids.txt")
+            with open(population, "w") as handle:
+                handle.write("1abc\n")
+            bad_population = os.path.join(tmp, "bad_ids.txt")
+            with open(bad_population, "w") as handle:
+                handle.write("../x\n")
+            out = os.path.join(tmp, "eligible.txt")
+            rejected = os.path.join(tmp, "rejected.jsonl")
+            cases = [
+                [population, "--limit", "-1", "--out", out,
+                 "--rejected", rejected],
+                [population, "--procs", "0", "--out", out,
+                 "--rejected", rejected],
+                [bad_population, "--out", out, "--rejected", rejected],
+                [population, "--out", os.path.join(tmp, "missing", "out"),
+                 "--rejected", rejected],
+                [population, "--out", out,
+                 "--rejected", os.path.join(tmp, "missing", "rejected")],
+            ]
+            for args in cases:
+                Pool.calls[:] = []
+                sys.argv = ["screen_population.py", "--population"] + args
+                _raises_system_exit(screen_population.main)
+                assert Pool.calls == []
+                assert not os.path.exists(out)
+                assert not os.path.exists(rejected)
+
+            Pool.results = [{"id": "1abc", "ok": False}]
+            sys.argv = ["screen_population.py", "--population", population,
+                        "--out", out, "--rejected", rejected]
+            _raises_system_exit(screen_population.main)
+            assert not os.path.exists(out) and not os.path.exists(rejected)
+            Pool.results = None
+            Pool.calls[:] = []
+
+            sys.argv = ["screen_population.py", "--population", population,
+                        "--procs", "2", "--out", out,
+                        "--rejected", rejected]
+            screen_population.main()
+            assert Pool.calls == [2]
+            with open(out) as handle:
+                assert handle.read().strip() == "1abc"
+            with open(rejected) as handle:
+                assert handle.read() == ""
+    finally:
+        Pool.results = None
+        screen_population.Pool = old_pool
+        sys.argv = argv
 
 
 def run():

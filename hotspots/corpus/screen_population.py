@@ -26,7 +26,11 @@ import json
 import os
 import sys
 import time
+from collections.abc import Mapping
 from multiprocessing import Pool
+
+from figure_data import (_input_file_path, _output_file, _pdb_id,
+                         _strict_integer, read_ids)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MIRROR = "/root/data/pdb_mmcif"
@@ -38,6 +42,7 @@ HEADER_BYTES = 400_000
 
 
 def model_path(pdb_id: str) -> str:
+    pdb_id = _pdb_id(pdb_id)
     return os.path.join(MIRROR, pdb_id[1:3], pdb_id + ".cif.gz")
 
 
@@ -47,6 +52,7 @@ def classify(pdb_id: str) -> dict:
     ``ok`` is True iff at least one is a polypeptide. Errors are returned, never raised: a
     screen that dies on one unreadable entry is useless at 200k entries.
     """
+    pdb_id = _pdb_id(pdb_id)
     path = model_path(pdb_id)
     try:
         with gzip.open(path, "rt", errors="replace") as handle:
@@ -81,19 +87,45 @@ def main():
     ap.add_argument("--procs", type=int, default=10)
     args = ap.parse_args()
 
-    ids = [l.strip() for l in open(args.population) if l.strip()]
-    if args.limit:
-        ids = ids[: args.limit]
+    try:
+        population = _input_file_path(args.population, "population")
+        out_path = _output_file(args.out, "output path")
+        rejected_path = _output_file(args.rejected, "rejected path")
+        paths = {os.path.abspath(p) for p in (population, out_path, rejected_path)}
+        if len(paths) != 3:
+            raise ValueError("population, output and rejected paths must be distinct")
+        ids = read_ids(population)
+        limit = (None if args.limit is None
+                 else _strict_integer(args.limit, "screen limit"))
+        procs = _strict_integer(args.procs, "process count", minimum=1)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if limit is not None:
+        ids = ids[:limit]
     started = time.time()
-    with Pool(args.procs) as pool:
+    with Pool(procs) as pool:
         results = pool.map(classify, ids, chunksize=200)
     elapsed = time.time() - started
 
-    eligible = [r["id"] for r in results if r["ok"]]
-    rejected = [r for r in results if not r["ok"]]
-    with open(args.out, "w") as handle:
+    try:
+        if len(results) != len(ids):
+            raise ValueError("screen returned a result count that does not match its input")
+        for i, rec in enumerate(results):
+            if not isinstance(rec, Mapping):
+                raise ValueError(f"screen result {i} is not a mapping")
+            _pdb_id(rec.get("id"))
+            if not isinstance(rec.get("ok"), bool):
+                raise ValueError(f"screen result {i} has an invalid eligibility flag")
+            if (not rec["ok"] and
+                    (not isinstance(rec.get("reason"), str) or not rec["reason"])):
+                raise ValueError(f"screen result {i} has an invalid rejection reason")
+        eligible = [r["id"] for r in results if r["ok"]]
+        rejected = [r for r in results if not r["ok"]]
+    except ValueError as exc:
+        ap.error(str(exc))
+    with open(out_path, "w") as handle:
         handle.write("".join(i + "\n" for i in eligible))
-    with open(args.rejected, "w") as handle:
+    with open(rejected_path, "w") as handle:
         for r in rejected:
             handle.write(json.dumps(r, sort_keys=True) + "\n")
 
@@ -103,7 +135,7 @@ def main():
     print(f"screened {len(ids)} in {elapsed:.1f}s ({len(ids)/max(elapsed,1e-9):.0f}/s)")
     print(f"  eligible (has polypeptide): {len(eligible)}")
     print(f"  rejected: {len(rejected)}  {reasons}")
-    print(f"  -> {args.out}")
+    print(f"  -> {out_path}")
     assert len(eligible) + len(rejected) == len(ids), "screen lost entries"
 
 

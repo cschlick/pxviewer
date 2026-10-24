@@ -173,6 +173,23 @@ def _output_dir(value) -> str:
     return path
 
 
+def _input_dir(value, label: str = "input directory") -> str:
+    path = _path(value, label)
+    if not os.path.isdir(path):
+        raise ValueError(f"{label} is not a directory: {value!r}")
+    return path
+
+
+def _output_file(value, label: str = "output path") -> str:
+    path = _path(value, label)
+    if os.path.isdir(path):
+        raise ValueError(f"{label} is a directory: {value!r}")
+    parent = os.path.dirname(path) or "."
+    if not os.path.isdir(parent):
+        raise ValueError(f"{label} parent is not a directory: {value!r}")
+    return path
+
+
 def _pdb_id(value) -> str:
     if not isinstance(value, str) or len(value) != 4 or \
             not value[0].isdigit() or not value.isalnum():
