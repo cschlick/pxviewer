@@ -2087,6 +2087,44 @@ def corpus(data_dir, seed=0):
               "results. Bad inputs must fail before writes or leave no partial "
               "output behind.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("am01-live-envelope-boundaries", "Live envelope boundaries",
+              "Exercise the browser live connection's binary envelope with "
+              "short, empty, unaligned and unknown-tag frames. Malformed bytes "
+              "must be ignored without raising or wedging later valid frames.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("am02-live-frame-boundaries", "Live frame payload boundaries",
+              "Exercise full and delta coordinate frames with malformed sizes, "
+              "counts, indices and non-finite coordinates. Bad payloads must "
+              "fail before typed-array construction, queuing or model mutation.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("am03-live-attribute-boundaries", "Live attribute payload boundaries",
+              "Exercise attribute frames with malformed key lengths, padding, "
+              "alignment and value counts. Bad payloads must fail before decode, "
+              "attribute storage or representation coloring.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("am04-live-grid-boundaries", "Live overlay grid boundaries",
+              "Exercise probe-dot, live-map and hotspot payloads with malformed "
+              "counts, dimensions, levels, affine vectors, value bytes and "
+              "exact lengths. Bad payloads must fail before allocation or state "
+              "mutation.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("am05-localres-payload-boundaries", "Localres payload boundaries",
+              "Exercise local-resolution payloads with malformed palette counts, "
+              "grid dimensions, affine vectors, value lengths, domains and "
+              "trailing bytes. Bad payloads must fail before marching cubes.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("am06-indexset-control-boundaries", "Index-set control boundaries",
+              "Exercise representation, highlight and focus index sets with "
+              "malformed list/run shapes, descending ranges, booleans and "
+              "out-of-range values. Bad selections must fail before enumeration "
+              "or scene work.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

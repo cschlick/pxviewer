@@ -844,6 +844,15 @@ export class LiveViewer {
      * Representations hang off the live structure, so they coordinate-update per frame.
      */
     async setRepresentations(specs: any[]) {
+        if (!Array.isArray(specs)) return;
+        const selections = new Map<any, number[]>();
+        for (const spec of specs) {
+            if (!spec || typeof spec !== 'object' || typeof spec.type !== 'string') return;
+            if (spec.on) {
+                const indices = decodeIndexSet(spec.on, this.nAtoms - 1);
+                if (indices.length) selections.set(spec, indices);
+            }
+        }
         if (this.reprNodes.length) {
             const b = this.plugin.state.data.build();
             for (const node of this.reprNodes) if (node.ref) b.delete(node.ref);
@@ -852,7 +861,9 @@ export class LiveViewer {
             this.cartoonReprNodes = [];
             this.focusRibbonMaskNodes = [];
         }
-        const list = specs && specs.length ? specs : [{ type: 'ball-and-stick', color: 'element-symbol' }];
+        const list = specs.length
+            ? specs
+            : [{ type: 'ball-and-stick', color: 'element-symbol' }];
         // Cartoon/ribbon geometry represents residues, not individual atoms. Although Mol*
         // is kept at element granularity for measurements and atomistic representations,
         // selection clicks in a ribbon view must expand back to the residue they represent.
@@ -861,7 +872,7 @@ export class LiveViewer {
             let target: StateObjectSelector = this.structure;
             if (spec.on) {
                 const struct = this.currentStructure();
-                const indices = decodeIndexSet(spec.on);
+                const indices = selections.get(spec) ?? [];
                 if (!struct || indices.length === 0) continue;
                 const bundle = StructureElement.Bundle.fromLoci(lociFromElementIndices(struct, indices));
                 const comp = await this.plugin.builders.structure.tryCreateComponent(
@@ -878,6 +889,7 @@ export class LiveViewer {
                 // Values arrive on the binary attribute channel and are attached as
                 // `resolved` (a Float32Array) by the connection before we get here.
                 const a = spec.attribute;
+                if (a.resolved.length !== this.nAtoms) continue;
                 params.color = 'pxviewer-attribute';
                 params.colorParams = { values: a.resolved, domain: a.domain, palette: resolvePalette(a.palette) };
             } else if (spec.color && spec.color !== 'attribute') {
@@ -1030,8 +1042,13 @@ export class LiveViewer {
         return !slabIsOpen(this.slab);
     }
 
+    atomCount() {
+        return this.nAtoms;
+    }
+
     /** Swap in a new frame given interleaved [x0,y0,z0,x1,...] coordinates. */
     async update(interleaved: ArrayLike<number>) {
+        if (interleaved.length !== this.nAtoms * 3 || !finiteArray(interleaved)) return;
         deinterleaveInto(interleaved, this.nAtoms, this.cx, this.cy, this.cz);
         deinterleaveInto(interleaved, this.nAtoms, this.tx, this.ty, this.tz);
         await this.scheduleCommit();
@@ -1061,12 +1078,14 @@ export class LiveViewer {
 
     /** A streamed full frame: retarget every atom; the screen glides there. */
     setTargetFull(coords: Float32Array) {
+        if (coords.length !== this.nAtoms * 3 || !finiteArray(coords)) return;
         deinterleaveInto(coords, this.nAtoms, this.tx, this.ty, this.tz);
         this.startSmoothing();
     }
 
     /** A streamed delta: retarget just the atoms it names. */
     setTargetDelta(indices: Uint32Array, xyz: Float32Array) {
+        if (!validDelta(indices, xyz, this.nAtoms)) return;
         const n = indices.length;
         for (let i = 0; i < n; i++) {
             const a = indices[i];
@@ -1116,6 +1135,7 @@ export class LiveViewer {
     }
 
     async updateDelta(indices: Uint32Array, xyz: Float32Array) {
+        if (!validDelta(indices, xyz, this.nAtoms)) return;
         const n = indices.length;
         for (let i = 0; i < n; i++) {
             const a = indices[i];
@@ -1630,30 +1650,10 @@ export class LiveViewer {
      * spike differs from their location (the overlaps) also get a line spike.
      */
     async setProbeDots(buffer: ArrayBuffer, offset: number) {
-        const dv = new DataView(buffer);
-        // [u32 channel][u32 n][dots...] — channel keeps overlays (contacts/clashes)
-        // independent so they toggle separately.
-        const channel = dv.getUint32(offset, true);
+        const payload = decodeProbeDots(buffer, offset);
+        if (!payload) return;
+        const { channel, locs, rgb, spikeStart, spikeEnd, spikeRgb } = payload;
         await this.clearProbeDots(channel);
-        const n = dv.getUint32(offset + 4, true);
-        let p = offset + 8;
-        const locs = new Float32Array(n * 3);
-        const rgb = new Uint32Array(n);
-        // Spikes: collected only for overlaps (loc !== spike).
-        const spikeStart: number[] = [];
-        const spikeEnd: number[] = [];
-        const spikeRgb: number[] = [];
-        for (let i = 0; i < n; i++) {
-            const lx = dv.getFloat32(p, true), ly = dv.getFloat32(p + 4, true), lz = dv.getFloat32(p + 8, true);
-            const sx = dv.getFloat32(p + 12, true), sy = dv.getFloat32(p + 16, true), sz = dv.getFloat32(p + 20, true);
-            const c = dv.getUint32(p + 24, true);
-            p += 28;
-            locs[i * 3] = lx; locs[i * 3 + 1] = ly; locs[i * 3 + 2] = lz;
-            rgb[i] = c;
-            if (lx !== sx || ly !== sy || lz !== sz) {
-                spikeStart.push(lx, ly, lz); spikeEnd.push(sx, sy, sz); spikeRgb.push(c);
-            }
-        }
         // Validation markers (channels >= 10) are a sparse handful, so draw them
         // large; probe2 contact/clash surfaces (channels 0/1) stay small.
         const sizeFactor = channel >= VALIDATION_CHANNEL_BASE ? 16 : 2.5;
@@ -1681,17 +1681,9 @@ export class LiveViewer {
      * place, so nothing is created or destroyed per frame.
      */
     async setMapBox(buffer: ArrayBuffer, offset: number) {
-        const dv = new DataView(buffer);
-        const flags = dv.getUint32(offset, true);
-        const level = dv.getFloat32(offset + 4, true);
-        const nx = dv.getInt32(offset + 8, true);
-        const ny = dv.getInt32(offset + 12, true);
-        const nz = dv.getInt32(offset + 16, true);
-        let p = offset + 20;
-        const v3 = () => { const w = Vec3.create(dv.getFloat32(p, true), dv.getFloat32(p + 4, true), dv.getFloat32(p + 8, true)); p += 12; return w; };
-        const origin = v3(), stepX = v3(), stepY = v3(), stepZ = v3();
-        // Own the grid: Tensor.Data1 does not copy, and the socket buffer is transient.
-        const values = new Float32Array(buffer, p, nx * ny * nz).slice();
+        const payload = decodeMapBox(buffer, offset);
+        if (!payload) return;
+        const { flags, level, nx, ny, nz, values, origin, stepX, stepY, stepZ } = payload;
         this.mapVersion += 1;
 
         if (this.mapVolume && this.mapVolume.ref) {
@@ -1734,11 +1726,11 @@ export class LiveViewer {
 
     /** Set the live window's look; repaints a standing window in place. */
     async setMapBoxStyle(positive?: string, negative?: string, style?: string) {
-        const pos = positive !== undefined ? decodeColor(positive) : undefined;
-        const neg = negative !== undefined ? decodeColor(negative) : undefined;
+        const pos = typeof positive === 'string' ? decodeColor(positive) : undefined;
+        const neg = typeof negative === 'string' ? decodeColor(negative) : undefined;
         if (pos !== undefined) this.mapBoxColors.positive = pos;
         if (neg !== undefined) this.mapBoxColors.negative = neg;
-        if (style !== undefined) {
+        if (typeof style === 'string') {
             const visuals = STYLE_VISUALS[style.toLowerCase()];
             if (visuals) this.mapBoxVisuals = visuals as ('solid' | 'wireframe')[];
         }
@@ -1782,16 +1774,9 @@ export class LiveViewer {
      * the per-frame difference map.
      */
     async setHotspotVolume(buffer: ArrayBuffer, offset: number) {
-        const dv = new DataView(buffer);
-        const cutFrac = dv.getFloat32(offset, true);
-        const stepsPerCell = dv.getFloat32(offset + 4, true);  // the quality dial's step count
-        const nx = dv.getInt32(offset + 8, true);
-        const ny = dv.getInt32(offset + 12, true);
-        const nz = dv.getInt32(offset + 16, true);
-        let p = offset + 20;
-        const v3 = () => { const w = Vec3.create(dv.getFloat32(p, true), dv.getFloat32(p + 4, true), dv.getFloat32(p + 8, true)); p += 12; return w; };
-        const origin = v3(), stepX = v3(), stepY = v3(), stepZ = v3();
-        const values = new Float32Array(buffer, p, nx * ny * nz).slice();
+        const payload = decodeHotspotVolume(buffer, offset);
+        if (!payload) return;
+        const { cutFrac, stepsPerCell, nx, ny, nz, values, origin, stepX, stepY, stepZ } = payload;
 
         await this.clearHotspotVolume();
         // Color anchors at the cut (cutFrac); opacity onset is the user's knee, which starts
@@ -1877,6 +1862,7 @@ export class LiveViewer {
      * re-streaming the grid.
      */
     async setHotspotOpacity(knee: number) {
+        if (!Number.isFinite(knee)) return;
         this.hotspotKnee = Math.max(0, Math.min(1, knee));
         if (!this.hotspotRepr?.ref) return;
         await this.plugin.state.data.build().to(this.hotspotRepr.ref).update(this.hotspotReprParams()).commit();
@@ -1892,11 +1878,19 @@ export class LiveViewer {
         anchors: { yellow: number; orange: number; red: number } | undefined,
         colors?: [number, number][],
     ) {
-        this.hotspotAnchors = anchors;
+        const validAnchors = anchors
+            && [anchors.yellow, anchors.orange, anchors.red]
+                .every((v) => Number.isFinite(v) && v >= 0 && v <= 1)
+            && anchors.yellow <= anchors.orange && anchors.orange <= anchors.red;
+        this.hotspotAnchors = validAnchors ? anchors : undefined;
         // An explicit [rgb, stop] ramp overrides both anchor modes wholesale — the
         // map-model CC deficit cloud paints the px spectrum this way. Cleared whenever
         // an anchors message arrives without one, so the severity/concern ramps return.
-        this.hotspotColorStops = colors && colors.length ? colors : undefined;
+        const validStops = colors && colors.every(
+            ([rgb, stop], i) => Number.isSafeInteger(rgb) && rgb >= 0 && rgb <= 0xffffff
+                && Number.isFinite(stop) && stop >= 0 && stop <= 1
+                && (i === 0 || stop >= colors[i - 1][1]));
+        this.hotspotColorStops = validStops && colors.length ? colors : undefined;
         if (!this.hotspotRepr?.ref) return;
         await this.plugin.state.data.build().to(this.hotspotRepr.ref).update(this.hotspotReprParams()).commit();
     }
@@ -1921,28 +1915,14 @@ export class LiveViewer {
      * a one-shot, like the severity cloud.
      */
     async setLocalresSurface(buffer: ArrayBuffer, offset: number) {
-        const dv = new DataView(buffer);
-        const isoLevel = dv.getFloat32(offset, true);
-        const lo = dv.getFloat32(offset + 4, true);
-        const hi = dv.getFloat32(offset + 8, true);
-        // Optional explicit color ramp (low to high); zero entries means the built-in
-        // resolution palette, so plain local-resolution payloads look exactly as before.
-        const nColors = dv.getUint32(offset + 12, true);
-        let p = offset + 16;
-        const palette: Color[] = [];
-        for (let i = 0; i < nColors; i++) { palette.push(Color(dv.getUint32(p, true))); p += 4; }
+        const payload = decodeLocalresPayload(buffer, offset);
+        if (payload) await this.setLocalresPayload(payload);
+    }
+
+    /** Build from an already decoded payload (the socket decodes once). */
+    async setLocalresPayload(payload: LocalresPayload) {
+        const { isoLevel, lo, hi, palette, A, B } = payload;
         this.localresPalette = palette.length ? palette : undefined;
-        const readGrid = () => {
-            const nx = dv.getInt32(p, true), ny = dv.getInt32(p + 4, true), nz = dv.getInt32(p + 8, true);
-            p += 12;
-            const v3 = () => { const w = Vec3.create(dv.getFloat32(p, true), dv.getFloat32(p + 4, true), dv.getFloat32(p + 8, true)); p += 12; return w; };
-            const origin = v3(), stepX = v3(), stepY = v3(), stepZ = v3();
-            // Own the grid: Tensor.Data1 / sampling do not copy, and the socket buffer is transient.
-            const values = new Float32Array(buffer, p, nx * ny * nz).slice();
-            p += nx * ny * nz * 4;
-            return { nx, ny, nz, origin, stepX, stepY, stepZ, values };
-        };
-        const A = readGrid(), B = readGrid();
 
         // Kept so a level change needs no new grids. The color ramp is sampled into a
         // LUT here so the per-vertex work is an array index, not a scale evaluation.
@@ -1974,6 +1954,7 @@ export class LiveViewer {
      * ~60-byte message plus a local rebuild, like the level.
      */
     async setLocalresDomain(lo: number, hi: number) {
+        if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo >= hi) return;
         const held = this.localresGrids;
         if (!held) return;   // the payload header carries the domain; nothing to update yet
         held.lo = lo;
@@ -1984,6 +1965,7 @@ export class LiveViewer {
 
     /** Set the display resolution (1 = full grid, n = every nth voxel) and rebuild. */
     async setLocalresDownsample(factor: number) {
+        if (!Number.isFinite(factor) || factor < 1) return;
         this.localresFactor = Math.max(1, Math.round(factor));
         const held = this.localresGrids;
         if (!held || this.localresLevel === undefined) return;  // stored; applied with the payload
@@ -2039,6 +2021,7 @@ export class LiveViewer {
      * than queueing one per tick. No-op before the first full payload arrives.
      */
     async setLocalresIso(isoLevel: number) {
+        if (!Number.isFinite(isoLevel)) return;
         this.localresIsoPending = isoLevel;
         if (this.localresIsoBusy) return;
         this.localresIsoBusy = true;
@@ -2837,14 +2820,34 @@ function lociFromElementIndices(structure: Structure, indices: number[]): Struct
 }
 
 /** Decode a wire index-set: either explicit `{list}` or run-length `{runs}`. */
-function decodeIndexSet(enc: any): number[] {
-    if (!enc) return [];
-    if (enc.runs) {
-        const out: number[] = [];
-        for (const [s, e] of enc.runs) for (let i = s; i <= e; i++) out.push(i);
-        return out;
+export function decodeIndexSet(enc: any, maxIndex: number): number[] {
+    if (!enc || typeof enc !== 'object' || Array.isArray(enc)
+            || !Number.isSafeInteger(maxIndex) || maxIndex < 0) return [];
+    const hasList = enc.list !== undefined;
+    const hasRuns = enc.runs !== undefined;
+    if (hasList === hasRuns) return [];
+    const validIndex = (value: any) => typeof value === 'number'
+        && Number.isSafeInteger(value) && value >= 0 && value <= maxIndex;
+    if (hasList) {
+        if (!Array.isArray(enc.list) || enc.list.length > maxIndex + 1
+                || !enc.list.every(validIndex)) return [];
+        return enc.list.slice();
     }
-    return enc.list ?? [];
+    if (!Array.isArray(enc.runs)) return [];
+    const ranges: [number, number][] = [];
+    let count = 0;
+    for (const run of enc.runs) {
+        if (!Array.isArray(run) || run.length !== 2
+                || !validIndex(run[0]) || !validIndex(run[1]) || run[0] > run[1]) {
+            return [];
+        }
+        count += run[1] - run[0] + 1;
+        if (count > maxIndex + 1) return [];
+        ranges.push([run[0], run[1]]);
+    }
+    const out: number[] = [];
+    for (const [start, end] of ranges) for (let i = start; i <= end; i++) out.push(i);
+    return out;
 }
 
 const TAG_TOPOLOGY = 0;
@@ -2855,6 +2858,213 @@ const TAG_MAP = 4;
 const TAG_FRAME_DELTA = 5;  // only the atoms that moved; see LiveViewer.updateDelta
 const TAG_HOTSPOT_VOLUME = 6;  // a validation-severity cloud; see LiveViewer.setHotspotVolume
 const TAG_LOCALRES = 7;  // primary map surface colored by a second grid; see LiveViewer.setLocalresSurface
+type LocalresPayload = NonNullable<ReturnType<typeof decodeLocalresPayload>>;
+
+function hasWireBytes(buffer: ArrayBuffer, offset: number, bytes: number): boolean {
+    return buffer instanceof ArrayBuffer && Number.isSafeInteger(offset)
+        && Number.isSafeInteger(bytes) && offset >= 0 && bytes >= 0
+        && offset <= buffer.byteLength && bytes <= buffer.byteLength - offset;
+}
+
+function finiteArray(values: ArrayLike<number>): boolean {
+    for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i])) return false;
+    return true;
+}
+
+function validDelta(indices: Uint32Array, xyz: Float32Array, atomCount: number): boolean {
+    if (!(indices instanceof Uint32Array) || !(xyz instanceof Float32Array)
+            || xyz.length !== indices.length * 3 || !finiteArray(xyz)) return false;
+    for (let i = 0; i < indices.length; i++) if (indices[i] >= atomCount) return false;
+    return true;
+}
+
+function finiteVec3(dv: DataView, offset: number): Vec3 | undefined {
+    if (!hasWireBytes(dv.buffer as ArrayBuffer, offset, 12)) return undefined;
+    const value = Vec3.create(
+        dv.getFloat32(offset, true), dv.getFloat32(offset + 4, true),
+        dv.getFloat32(offset + 8, true));
+    return Number.isFinite(value[0]) && Number.isFinite(value[1])
+        && Number.isFinite(value[2]) ? value : undefined;
+}
+
+/** The message tag, or undefined for a short/unknown binary envelope. */
+export function decodeLiveTag(buffer: ArrayBuffer): number | undefined {
+    if (!hasWireBytes(buffer, 0, 4)) return undefined;
+    const tag = new DataView(buffer).getUint32(0, true);
+    return tag <= TAG_LOCALRES ? tag : undefined;
+}
+
+/** `[u32 tag][u32 frameIndex][f32 * 3N]` -> interleaved coordinates. */
+export function decodeLiveFullFrame(buffer: ArrayBuffer): Float32Array | undefined {
+    if (decodeLiveTag(buffer) !== TAG_FRAME || !hasWireBytes(buffer, 8, 0)
+            || (buffer.byteLength - 8) % 12 !== 0 || buffer.byteLength === 8) {
+        return undefined;
+    }
+    const coords = new Float32Array(buffer, 8, (buffer.byteLength - 8) / 4);
+    return finiteArray(coords) ? coords : undefined;
+}
+
+/** `[u32 tag][u32 frameIndex][u32 n][u32 * n indices][f32 * 3n]`. */
+export function decodeLiveDeltaFrame(
+    buffer: ArrayBuffer, maxIndex?: number,
+): { indices: Uint32Array; xyz: Float32Array } | undefined {
+    if (decodeLiveTag(buffer) !== TAG_FRAME_DELTA || !hasWireBytes(buffer, 8, 4)) {
+        return undefined;
+    }
+    const dv = new DataView(buffer);
+    const n = dv.getUint32(8, true);
+    const xyzOffset = 12 + n * 4;
+    if (!hasWireBytes(buffer, 12, n * 4)
+            || !hasWireBytes(buffer, xyzOffset, n * 12)
+            || xyzOffset + n * 12 !== buffer.byteLength) return undefined;
+    const indices = new Uint32Array(buffer, 12, n);
+    const xyz = new Float32Array(buffer, xyzOffset, n * 3);
+    if (!finiteArray(xyz)) return undefined;
+    if (maxIndex !== undefined) {
+        if (!Number.isSafeInteger(maxIndex) || maxIndex < 0) return undefined;
+        for (let i = 0; i < indices.length; i++) if (indices[i] > maxIndex) return undefined;
+    }
+    return { indices, xyz };
+}
+
+/** `[u32 tag][u32 keyLen][utf-8 key][pad to 4][f32 * N]`. */
+export function decodeLiveAttribute(
+    buffer: ArrayBuffer,
+): { key: string; values: Float32Array } | undefined {
+    if (decodeLiveTag(buffer) !== TAG_ATTRIBUTE || !hasWireBytes(buffer, 4, 4)) {
+        return undefined;
+    }
+    const keyLen = new DataView(buffer).getUint32(4, true);
+    if (keyLen === 0 || !hasWireBytes(buffer, 8, keyLen)) return undefined;
+    const valuesOffset = 8 + keyLen + ((4 - (keyLen % 4)) % 4);
+    if (!hasWireBytes(buffer, valuesOffset, 0)
+            || (buffer.byteLength - valuesOffset) % 4 !== 0) return undefined;
+    try {
+        const key = new TextDecoder('utf-8', { fatal: true }).decode(
+            new Uint8Array(buffer, 8, keyLen));
+        if (!key.length) return undefined;
+        return {
+            key,
+            values: new Float32Array(
+                buffer, valuesOffset, (buffer.byteLength - valuesOffset) / 4),
+        };
+    } catch {
+        return undefined;
+    }
+}
+
+/** `[u32 channel][u32 n][n * (6 f32 + u32 rgb)]` starting at `offset`. */
+export function decodeProbeDots(buffer: ArrayBuffer, offset: number) {
+    if (!hasWireBytes(buffer, offset, 8)) return undefined;
+    const dv = new DataView(buffer);
+    const channel = dv.getUint32(offset, true);
+    const n = dv.getUint32(offset + 4, true);
+    const dataOffset = offset + 8;
+    if (!hasWireBytes(buffer, dataOffset, n * 28)
+            || dataOffset + n * 28 !== buffer.byteLength) return undefined;
+    const locs = new Float32Array(n * 3);
+    const rgb = new Uint32Array(n);
+    const spikeStart: number[] = [];
+    const spikeEnd: number[] = [];
+    const spikeRgb: number[] = [];
+    let p = dataOffset;
+    for (let i = 0; i < n; i++) {
+        const lx = dv.getFloat32(p, true), ly = dv.getFloat32(p + 4, true), lz = dv.getFloat32(p + 8, true);
+        const sx = dv.getFloat32(p + 12, true), sy = dv.getFloat32(p + 16, true), sz = dv.getFloat32(p + 20, true);
+        if (![lx, ly, lz, sx, sy, sz].every(Number.isFinite)) return undefined;
+        const c = dv.getUint32(p + 24, true);
+        p += 28;
+        locs[i * 3] = lx; locs[i * 3 + 1] = ly; locs[i * 3 + 2] = lz;
+        rgb[i] = c;
+        if (lx !== sx || ly !== sy || lz !== sz) {
+            spikeStart.push(lx, ly, lz); spikeEnd.push(sx, sy, sz); spikeRgb.push(c);
+        }
+    }
+    return { channel, locs, rgb, spikeStart, spikeEnd, spikeRgb };
+}
+
+/** The shared `[i32 nx,ny,nz][affine][f32 grid]` block, with its end offset. */
+export function decodeAffineGrid(buffer: ArrayBuffer, offset: number) {
+    if (!hasWireBytes(buffer, offset, 60)) return undefined;
+    const dv = new DataView(buffer);
+    const nx = dv.getInt32(offset, true);
+    const ny = dv.getInt32(offset + 4, true);
+    const nz = dv.getInt32(offset + 8, true);
+    if (nx <= 0 || ny <= 0 || nz <= 0) return undefined;
+    const count = nx * ny * nz;
+    const origin = finiteVec3(dv, offset + 12);
+    const stepX = finiteVec3(dv, offset + 24);
+    const stepY = finiteVec3(dv, offset + 36);
+    const stepZ = finiteVec3(dv, offset + 48);
+    const dataOffset = offset + 60;
+    if (!origin || !stepX || !stepY || !stepZ
+            || !Vec3.magnitude(stepX) || !Vec3.magnitude(stepY) || !Vec3.magnitude(stepZ)
+            || !hasWireBytes(buffer, dataOffset, count * 4)) return undefined;
+    const values = new Float32Array(buffer, dataOffset, count).slice();
+    return {
+        grid: { nx, ny, nz, origin, stepX, stepY, stepZ, values },
+        nextOffset: dataOffset + count * 4,
+    };
+}
+
+/** `[u32 flags][f32 level]<affine-grid>` starting at `offset`. */
+export function decodeMapBox(buffer: ArrayBuffer, offset: number) {
+    if (!hasWireBytes(buffer, offset, 8)) return undefined;
+    const dv = new DataView(buffer);
+    const flags = dv.getUint32(offset, true);
+    const level = dv.getFloat32(offset + 4, true);
+    if ((flags & ~1) !== 0 || !Number.isFinite(level) || level <= 0) return undefined;
+    const decoded = decodeAffineGrid(buffer, offset + 8);
+    if (!decoded || decoded.nextOffset !== buffer.byteLength) return undefined;
+    return { flags, level, ...decoded.grid };
+}
+
+/** `[f32 cutFrac][f32 stepsPerCell]<affine-grid>` starting at `offset`. */
+export function decodeHotspotVolume(buffer: ArrayBuffer, offset: number) {
+    if (!hasWireBytes(buffer, offset, 8)) return undefined;
+    const dv = new DataView(buffer);
+    const cutFrac = dv.getFloat32(offset, true);
+    const stepsPerCell = dv.getFloat32(offset + 4, true);
+    if (!Number.isFinite(cutFrac) || cutFrac < 0 || cutFrac > 1
+            || !Number.isFinite(stepsPerCell) || stepsPerCell <= 0) return undefined;
+    const decoded = decodeAffineGrid(buffer, offset + 8);
+    if (!decoded || decoded.nextOffset !== buffer.byteLength) return undefined;
+    return { cutFrac, stepsPerCell, ...decoded.grid };
+}
+
+/** `[f32 iso][f32 lo,hi][u32 nColors][colors]<grid A><grid B>`. */
+export function decodeLocalresPayload(buffer: ArrayBuffer, offset: number) {
+    if (!hasWireBytes(buffer, offset, 16)) return undefined;
+    const dv = new DataView(buffer);
+    const isoLevel = dv.getFloat32(offset, true);
+    const lo = dv.getFloat32(offset + 4, true);
+    const hi = dv.getFloat32(offset + 8, true);
+    const nColors = dv.getUint32(offset + 12, true);
+    if (!Number.isFinite(isoLevel) || !Number.isFinite(lo) || !Number.isFinite(hi)
+            || lo >= hi || !hasWireBytes(buffer, offset + 16, nColors * 4)) {
+        return undefined;
+    }
+    let p = offset + 16;
+    const palette: Color[] = [];
+    for (let i = 0; i < nColors; i++) {
+        const rgb = dv.getUint32(p, true);
+        if (rgb > 0xffffff) return undefined;
+        palette.push(Color(rgb));
+        p += 4;
+    }
+    const decodedA = decodeAffineGrid(buffer, p);
+    if (!decodedA) return undefined;
+    const decodedB = decodeAffineGrid(buffer, decodedA.nextOffset);
+    if (!decodedB || decodedB.nextOffset !== buffer.byteLength) return undefined;
+    const A = decodedA.grid, B = decodedB.grid;
+    if (A.nx !== B.nx || A.ny !== B.ny || A.nz !== B.nz) return undefined;
+    const close = (a: Vec3, b: Vec3) => a.every(
+        (v, i) => Math.abs(v - b[i]) <= 1e-5 * (1 + Math.abs(v) + Math.abs(b[i])));
+    if (!close(A.origin, B.origin) || !close(A.stepX, B.stepX)
+            || !close(A.stepY, B.stepY) || !close(A.stepZ, B.stepZ)) return undefined;
+    return { isoLevel, lo, hi, palette, A, B };
+}
+
 // Dot channels >= this are validation markers (drawn large); must match
 // pxviewer.validation.CHANNEL_BASE.
 const VALIDATION_CHANNEL_BASE = 10;
@@ -3963,7 +4173,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
     let pendingDots: ArrayBuffer[] = [];  // dot buffers (per channel) that beat the viewer build
     let pendingMapBox: ArrayBuffer | null = null;  // a density window that beat the viewer build (latest only)
     let pendingHotspotVolume: ArrayBuffer | null = null;  // a severity cloud that beat the viewer build (latest only)
-    let pendingLocalres: ArrayBuffer | null = null;  // a local-resolution coloring that beat the viewer build (latest only)
+    let pendingLocalres: LocalresPayload | null = null;  // a decoded local-resolution coloring that beat the viewer build
     // Topology parsing/building is asynchronous. The server deliberately sends its saved full
     // coordinate frame immediately after topology on every reconnect, so dropping frames while
     // `viewer` is absent restores the coordinates baked into the BCIF and makes a just-applied
@@ -4385,9 +4595,9 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
             } else if (msg.type === 'volume_position' && typeof msg.ref === 'string' && Array.isArray(msg.position) && msg.position.length === 3) {
                 await setVolumePosition(plugin, msg.ref, msg.position);
             } else if (msg.type === 'highlight' && viewer) {
-                viewer.setHighlight(decodeIndexSet(msg.atoms));
+                viewer.setHighlight(decodeIndexSet(msg.atoms, viewer.atomCount() - 1));
             } else if (msg.type === 'focus' && viewer) {
-                viewer.focusIndices(decodeIndexSet(msg.atoms), {
+                viewer.focusIndices(decodeIndexSet(msg.atoms, viewer.atomCount() - 1), {
                     distance: typeof msg.distance === 'number' ? msg.distance : undefined,
                     frame: msg.frame === true,
                 });
@@ -4456,15 +4666,22 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
             return;
         }
         const buffer = ev.data as ArrayBuffer;
-        const tag = new DataView(buffer).getUint32(0, true);
+        const tag = decodeLiveTag(buffer);
+        if (tag === undefined) return;
 
         if (tag === TAG_TOPOLOGY) {
-            if (building || viewer) return;
+            if (building || viewer || buffer.byteLength <= 4) return;
             building = true;
             const bcif = new Uint8Array(buffer, 4);
-            viewer = await LiveViewer.create(plugin, bcif, (info, shift) => {
-                ws.send(JSON.stringify({ type: 'pick', empty: info === null, atom: info ?? undefined, shift }));
-            });
+            try {
+                viewer = await LiveViewer.create(plugin, bcif, (info, shift) => {
+                    ws.send(JSON.stringify({ type: 'pick', empty: info === null, atom: info ?? undefined, shift }));
+                });
+            } catch (error) {
+                building = false;
+                console.warn('pxviewer: malformed live topology ignored:', error);
+                return;
+            }
             viewer.serialize = serializeApply;  // subscription-driven work joins the apply chain
             viewer.onSelectionChange = (indices) => ws.send(JSON.stringify({ type: 'mouse-selection', indices }));
             (window as any).__isoApplied = () => isoApplied;
@@ -4530,14 +4747,15 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                 if (pendingMapBox) { await v.setMapBox(pendingMapBox, 4); pendingMapBox = null; }
                 if (pendingHotspotVolume) { await v.setHotspotVolume(pendingHotspotVolume, 4); pendingHotspotVolume = null; }
                 if (pendingLocalres) {
-                    await v.setLocalresSurface(pendingLocalres, 4);
+                    await v.setLocalresPayload(pendingLocalres);
                     pendingLocalres = null;
                     ws.send(JSON.stringify({ type: 'localres-shown' }));
                 }
             }, 'post-build');
         } else if (tag === TAG_FRAME) {
             // [u32 tag][u32 frameIndex][f32 * 3N]; coordinates start at byte 8.
-            const coords = new Float32Array(buffer, 8);
+            const coords = decodeLiveFullFrame(buffer);
+            if (!coords) return;
             perf.frameReceived('full', coords.length / 3);
             quality.pingCoordinates();  // geometry is being rebuilt, not just redrawn
             if (viewer) viewer.setTargetFull(coords);  // copies into targets; no retention
@@ -4545,22 +4763,21 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
         } else if (tag === TAG_FRAME_DELTA) {
             // [u32 tag][u32 frameIndex][u32 n][u32 * n indices][f32 * 3n] — only the atoms
             // that moved, at their absolute positions. See LiveViewer.updateDelta.
-            const n = new DataView(buffer).getUint32(8, true);
-            const indices = new Uint32Array(buffer, 12, n);
-            const xyz = new Float32Array(buffer, 12 + n * 4, n * 3);
-            perf.frameReceived('delta', n);
+            const frame = decodeLiveDeltaFrame(
+                buffer, viewer ? viewer.atomCount() - 1 : undefined);
+            if (!frame) return;
+            perf.frameReceived('delta', frame.indices.length);
             quality.pingCoordinates();
-            if (viewer) viewer.setTargetDelta(indices, xyz);  // copies; no retention
-            else pendingCoordinates.push({ kind: 'delta', indices, xyz });
+            if (viewer) viewer.setTargetDelta(frame.indices, frame.xyz);  // copies; no retention
+            else pendingCoordinates.push({ kind: 'delta', indices: frame.indices, xyz: frame.xyz });
         } else if (tag === TAG_ATTRIBUTE) {
             // [u32 tag][u32 keyLen][key utf8][pad to 4][f32 * N]. Stored regardless
             // of viewer state (it may still be building); applied when the matching
             // representation is processed. NaN = missing.
-            const dv = new DataView(buffer);
-            const keyLen = dv.getUint32(4, true);
-            const key = new TextDecoder().decode(new Uint8Array(buffer, 8, keyLen));
-            const valuesOffset = 8 + keyLen + ((4 - (keyLen % 4)) % 4);
-            attributeValues.set(key, new Float32Array(buffer, valuesOffset));
+            const attribute = decodeLiveAttribute(buffer);
+            if (!attribute) return;
+            if (viewer && attribute.values.length !== viewer.atomCount()) return;
+            attributeValues.set(attribute.key, attribute.values);
         } else if (tag === TAG_DOTS) {
             // [u32 tag][u32 channel][u32 n][per dot: 6 f32 (loc, spike) + u32 rgb].
             // Buffer per channel if the viewer is still building (dots are not a
@@ -4584,16 +4801,18 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
         } else if (tag === TAG_LOCALRES) {
             // The primary map surface colored by a second grid (see viewer.setLocalresSurface).
             // Like the other volumes, only the most recent matters while the viewer is building.
+            const payload = decodeLocalresPayload(buffer, 4);
+            if (!payload) return;
             if (viewer) {
                 const v = viewer;
                 await serializeApply(async () => {
-                    await v.setLocalresSurface(buffer, 4);
+                    await v.setLocalresPayload(payload);
                     // Only after the build commits: the payload is ~128 MB and the marching
                     // cubes over it is seconds -- the app holds its busy indicator up until
                     // this arrives, so "sent" is never mistaken for "on screen and usable".
                     ws.send(JSON.stringify({ type: 'localres-shown' }));
                 }, 'localres');
-            } else pendingLocalres = buffer;
+            } else pendingLocalres = payload;
         }
     };
 

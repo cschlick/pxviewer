@@ -7,8 +7,10 @@ preview from a 2x-decimated copy (8x fewer even when the crop cannot help). An i
 mistake in either would not fail loudly -- it would draw the surface subtly wrong or in
 the wrong place -- so their arithmetic is asserted in frontend/src/localres-grids.test.ts
 against independently-written traversals. ``camera-lock.test.ts`` guards the partial
-props object that locks a restored camera without re-writing its radius. Both run the
-only way frontend code can run here: bundled by the vendored esbuild, executed by node.
+props object that locks a restored camera without re-writing its radius, and
+``live-wire.test.ts`` checks malformed binary/index payloads before allocation or scene
+work. All run the only way frontend code can run here: bundled by the vendored esbuild,
+executed by node.
 
 Skips cleanly when the frontend toolchain is absent (an installed package, or a checkout
 that never ran `npm ci`), same as the GUI tests skip without Qt.
@@ -34,7 +36,7 @@ _esbuild = next(iter(sorted(glob.glob(os.path.join(_vendored, "bin", "esbuild"))
                             + glob.glob(os.path.join(_vendored, "esbuild.exe")))), "")
 if not os.path.isdir(_frontend):
     skip("no frontend/ in this tree (installed package)")
-for _test in ("localres-grids.test.ts", "camera-lock.test.ts"):
+for _test in ("localres-grids.test.ts", "camera-lock.test.ts", "live-wire.test.ts"):
     if not os.path.isfile(os.path.join(_frontend, "src", _test)):
         skip(f"frontend test {_test} not present")
 node = shutil.which("node")
@@ -67,6 +69,10 @@ def exercise_the_grid_helpers_match_their_references():
 
 def exercise_the_camera_lock_sends_only_the_flag():
     _run_frontend_test("camera-lock.test.ts", "OK (camera lock)")
+
+
+def exercise_malformed_live_wire_payloads_are_dropped():
+    _run_frontend_test("live-wire.test.ts", "OK (live wire boundaries)")
 
 
 def run():
