@@ -6137,11 +6137,15 @@ class AppCore:
         Mode is the policy now: the sphere a selection put up comes down with the
         selection, but the mode stays "selection" so the next one re-fits. Leaving
         the policy entirely is the Clip sphere row's job (Off, or another mode)."""
-        if not entry.pop("_auto_clip", False):
+        if not entry.get("_auto_clip"):
             return
-        entry.pop("_auto_clip_depth", None)
-        entry["sphere"] = {"mode": "selection", "radius": None, "center": None}
-        self._send_model_clip(entry)
+        with self._entry_fields_transaction(
+                entry, ("sphere", "_auto_clip", "_auto_clip_depth")):
+            entry.pop("_auto_clip", None)
+            entry.pop("_auto_clip_depth", None)
+            entry["sphere"] = {"mode": "selection", "radius": None,
+                               "center": None}
+            self._send_model_clip(entry)
         try:
             if self._controls._focused == ("model", entry.get("id")):
                 self._controls._update_appearance("model", entry.get("id"))
