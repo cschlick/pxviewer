@@ -2332,7 +2332,10 @@ class AppCore:
         """Add the selection to (or remove it from) each model's hidden-atoms set and
         redraw — the same partial-representation path structure-type hiding uses."""
         pending = []
-        for mid, indices in self._scene_selection.items():
+        with self._scene_lock:  # the writer is a session thread: snapshot, don't race it
+            selection = {mid: list(ix)
+                         for mid, ix in self._scene_selection.items()}
+        for mid, indices in selection.items():
             entry = self._model_entry(mid)
             if entry is None or not indices:
                 continue
