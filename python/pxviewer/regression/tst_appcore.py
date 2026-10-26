@@ -2600,6 +2600,83 @@ def exercise_deferred_gui_callbacks_report_failures():
         app.stop()
 
 
+def exercise_rep_and_visibility_writes_are_transactional():
+    """Every ``_apply_model_rep`` caller mutates entry fields first; when the
+    apply fails the entry must still describe the rep that is actually drawn —
+    the Loaded tree and saved views read those fields."""
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        mid = app._models[0]["id"]
+        entry = app._model_entry(mid)
+        rep = app._apply_model_rep
+
+        def fail_rep(e):
+            raise RuntimeError("rep apply failed")
+
+        try:
+            app._apply_model_rep = fail_rep
+
+            # Rep switch: rep/reps/context_on all roll back together.
+            entry["rep"] = "cartoon"
+            entry["reps"] = ["cartoon"]
+            entry["context_on"] = [0, 1]
+            with raises(RuntimeError):
+                app.set_model_representation(mid, "ball-and-stick")
+            assert entry["rep"] == "cartoon"
+            assert entry["reps"] == ["cartoon"]
+            assert entry["context_on"] == [0, 1]
+
+            # ensure_atoms_shown flips cartoon -> ball-and-stick; a failed
+            # apply must leave the cartoon claim in place.
+            with raises(RuntimeError):
+                app.ensure_atoms_shown(mid)
+            assert entry["rep"] == "cartoon"
+
+            # Conformer switch: the claim tracks the drawn atoms.
+            entry["conformers"] = ["A", "B"]   # cache, so no altloc data needed
+            with raises(RuntimeError):
+                app.set_model_conformer(mid, "A")
+            assert entry.get("conformer") is None
+
+            # Type hiding: the in-place set mutation is replaced by a
+            # copy-assign, or the transaction's snapshot restores nothing.
+            label = list(app._type_groups(entry))[0]
+            before = set(entry.get("hidden_types") or set())
+            with raises(RuntimeError):
+                app.set_model_type_hidden(mid, label, True)
+            assert set(entry.get("hidden_types") or set()) == before
+
+            # Plain color: color + dropped attribute restore together.
+            entry["attribute"] = {"name": "bfactor", "domain": (0.0, 1.0),
+                                  "default_domain": (0.0, 1.0)}
+            with raises(RuntimeError):
+                app.set_model_color(mid, "white")
+            assert entry.get("color") is None
+            assert entry["attribute"]["name"] == "bfactor"
+
+            # Value-domain writes copy the attribute dict — an in-place
+            # mutation would have already corrupted the snapshot.
+            with raises(RuntimeError):
+                app.set_model_value_domain(mid, 1.0, 5.0)
+            assert entry["attribute"]["domain"] == (0.0, 1.0)
+
+            # The selection-context rep: context_on rolls back too.
+            with raises(RuntimeError):
+                app._set_context_rep(entry, [0])
+            assert entry.get("context_on") == [0, 1]
+        finally:
+            app._apply_model_rep = rep
+    finally:
+        app.stop()
+
+
 def exercise_model_state_updates_validate_before_mutating():
     """Empty numeric color ranges and malformed hidden-atom state fail before
     an entry's representation metadata is replaced."""

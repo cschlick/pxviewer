@@ -1952,8 +1952,9 @@ class AppCore:
                 % (mid, wanted, ", ".join(self._conformers_of(entry)) or "none"))
         if entry.get("conformer") == wanted:
             return
-        entry["conformer"] = wanted
-        self._apply_model_rep(entry)
+        with self._model_fields_transaction(entry, ("conformer",)):
+            entry["conformer"] = wanted
+            self._apply_model_rep(entry)
         self._status("Showing conformer %s" % wanted if wanted
                      else "Showing all conformers")
 
@@ -2237,10 +2238,11 @@ class AppCore:
         rep = entry["session"]._normalize_repr_type(rep)
         if entry.get("reps") == [rep]:
             return
-        entry["rep"] = rep
-        entry["reps"] = [rep]
-        entry["context_on"] = None
-        self._apply_model_rep(entry)
+        with self._model_fields_transaction(entry, ("rep", "reps", "context_on")):
+            entry["rep"] = rep
+            entry["reps"] = [rep]
+            entry["context_on"] = None
+            self._apply_model_rep(entry)
 
 
     def ensure_atoms_shown_once(self, mid: Optional[str] = None) -> None:
@@ -2266,9 +2268,10 @@ class AppCore:
         entry = self._model_entry(mid)
         if entry is None or entry.get("rep") != "cartoon":
             return
-        entry["rep"] = "ball-and-stick"
-        entry["reps"] = ["ball-and-stick"]
-        self._apply_model_rep(entry)
+        with self._model_fields_transaction(entry, ("rep", "reps")):
+            entry["rep"] = "ball-and-stick"
+            entry["reps"] = ["ball-and-stick"]
+            self._apply_model_rep(entry)
         self._emit_loaded_changed()  # reflect the switch in the appearance pane and tree
 
 
@@ -2291,8 +2294,13 @@ class AppCore:
         types = entry.setdefault("hidden_types", set())
         if (key in types) == hidden:
             return
-        types.add(key) if hidden else types.discard(key)
-        self._apply_model_rep(entry)
+        # A new set, not an in-place mutation: the transaction's snapshot must
+        # hold the pre-change value, and mutating ``types`` would corrupt it.
+        updated = set(types)
+        updated.add(key) if hidden else updated.discard(key)
+        with self._model_fields_transaction(entry, ("hidden_types",)):
+            entry["hidden_types"] = updated
+            self._apply_model_rep(entry)
 
 
     def hide_selected(self) -> None:
@@ -2361,15 +2369,17 @@ class AppCore:
                 f"model color must be a color/theme name or None, got {color!r}")
         if entry.get("color") == color:
             return
-        entry["color"] = color
-        info = _MODEL_VALUE_COLORS.get(color)
-        if info is not None:
-            getattr(self, info["method"])(mid)
-            return
-        # Leaving a computed color drops the values it colored by: they belong to one model
-        # (and for Q-score/hotspots, to one pairing with a map), not to the entry forever.
-        entry.pop("attribute", None)
-        self._apply_model_rep(entry)
+        with self._model_fields_transaction(entry, ("color", "attribute")):
+            entry["color"] = color
+            info = _MODEL_VALUE_COLORS.get(color)
+            if info is not None:
+                getattr(self, info["method"])(mid)
+                return
+            # Leaving a computed color drops the values it colored by: they belong to one
+            # model (and for Q-score/hotspots, to one pairing with a map), not to the entry
+            # forever.
+            entry.pop("attribute", None)
+            self._apply_model_rep(entry)
 
 
     @staticmethod
@@ -2414,13 +2424,14 @@ class AppCore:
                 hi = lo + 0.1
             default = (round(lo, 2), round(hi, 2))
         domain, default = self._opening_domain(entry, kind, default)
-        entry["attribute"] = {
-            "name": kind, "values": values,
-            "domain": domain, "default_domain": default,
-            "palette": _VALUE_PALETTE,
-        }
-        entry["color"] = kind
-        self._apply_model_rep(entry)
+        with self._model_fields_transaction(entry, ("attribute", "color")):
+            entry["attribute"] = {
+                "name": kind, "values": values,
+                "domain": domain, "default_domain": default,
+                "palette": _VALUE_PALETTE,
+            }
+            entry["color"] = kind
+            self._apply_model_rep(entry)
         self._emit_loaded_changed()
 
 
@@ -2435,8 +2446,13 @@ class AppCore:
         if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
             self._warn("the color range needs finite values and max above min")
             return
-        attribute["domain"] = (lo, hi)
-        self._apply_model_rep(entry)
+        # A new dict, not an in-place write: the transaction's snapshot must hold
+        # the old domain, and mutating ``attribute`` would corrupt it.
+        updated = dict(attribute)
+        updated["domain"] = (lo, hi)
+        with self._model_fields_transaction(entry, ("attribute",)):
+            entry["attribute"] = updated
+            self._apply_model_rep(entry)
         self._emit_loaded_changed()
 
 
@@ -2484,8 +2500,10 @@ class AppCore:
         mmm = self.group_mmm(entry.get("group"))
         if mmm is None:
             self._status("Q-score needs a map paired with this model — pair one, or Make maps")
-            entry["color"] = None  # nothing was applied; do not leave the menu claiming it was
-            self._apply_model_rep(entry)
+            with self._model_fields_transaction(entry, ("color",)):
+                # Nothing was applied; do not leave the menu claiming it was.
+                entry["color"] = None
+                self._apply_model_rep(entry)
             self._emit_loaded_changed()
             return
         self._status(f"computing Q-score for {entry['name']}…")
@@ -2568,8 +2586,10 @@ class AppCore:
         if mmm is None or mmm.model() is None:
             self._status("map-model CC needs a map paired with this model — "
                          "pair one, or Make maps")
-            entry["color"] = None  # nothing was applied; the menu must not claim it was
-            self._apply_model_rep(entry)
+            with self._model_fields_transaction(entry, ("color",)):
+                # Nothing was applied; the menu must not claim it was.
+                entry["color"] = None
+                self._apply_model_rep(entry)
             self._emit_loaded_changed()
             return
         self._status(f"computing map-model CC for {entry['name']}…")
@@ -2803,8 +2823,10 @@ class AppCore:
         result = entry.get("hotspots")
         if result is None:
             self._status("no hotspots computed yet — use Find hotspots on the Hotspots tab")
-            entry["color"] = None
-            self._apply_model_rep(entry)
+            with self._model_fields_transaction(entry, ("color",)):
+                # Nothing was applied; do not leave the menu claiming it was.
+                entry["color"] = None
+                self._apply_model_rep(entry)
             self._emit_loaded_changed()
             return
         model = getattr(entry["session"], "model", None)
@@ -2812,13 +2834,14 @@ class AppCore:
         # default only if this model was scored before that was recorded.
         palette = entry.get("hotspot_palette") or hotspots.PALETTE
         domain, default = self._opening_domain(entry, _HOTSPOT_COLOR, hotspots.DOMAIN)
-        entry["attribute"] = {
-            "name": _HOTSPOT_COLOR, "values": result.values,
-            "residue_values": (hotspots.residue_broadcast(model, result.values)
-                               if model is not None else None),
-            "domain": domain, "default_domain": default, "palette": palette,
-        }
-        self._apply_model_rep(entry)
+        with self._model_fields_transaction(entry, ("attribute",)):
+            entry["attribute"] = {
+                "name": _HOTSPOT_COLOR, "values": result.values,
+                "residue_values": (hotspots.residue_broadcast(model, result.values)
+                                   if model is not None else None),
+                "domain": domain, "default_domain": default, "palette": palette,
+            }
+            self._apply_model_rep(entry)
 
 
     def set_hotspot_hydrogens(self, on: bool) -> None:
@@ -9754,8 +9777,9 @@ class AppCore:
             want = self._neighborhood_indices(entry, indices)
         if want == entry.get("context_on"):
             return  # unchanged (both None, or the same neighborhood) — no redraw
-        entry["context_on"] = want
-        self._apply_model_rep(entry)
+        with self._model_fields_transaction(entry, ("context_on",)):
+            entry["context_on"] = want
+            self._apply_model_rep(entry)
 
 
     def _neighborhood_indices(self, entry, indices) -> list:

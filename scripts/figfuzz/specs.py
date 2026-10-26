@@ -2378,6 +2378,38 @@ def corpus(data_dir, seed=0):
               "callback that lands on a stopped or rebuilt app must not touch "
               "dead sessions.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("au01-rep-switch-transactions", "Rep switch transactions",
+              "Exercise representation switches whose apply fails. The entry "
+              "must keep claiming the rep that is actually drawn.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("au02-visibility-transactions", "Visibility transactions",
+              "Exercise type/atom/context hiding whose redraw fails. The "
+              "hidden-atom state must match what is still shown.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("au03-color-write-transactions", "Color write transactions",
+              "Exercise color and attribute writes whose apply fails. The "
+              "entry must not claim a coloring the model does not show.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("au04-inplace-field-rollback", "In-place field rollback",
+              "Exercise failure paths over fields mutated in place (sets, "
+              "dicts). A snapshot of the same object restores nothing — "
+              "failures must roll back a replaced copy.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("au05-conformer-transactions", "Conformer transactions",
+              "Exercise conformer switches whose redraw fails. The claimed "
+              "conformer must match the atoms still drawn.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("au06-entry-rep-consistency", "Entry rep consistency",
+              "Exercise every _apply_model_rep caller for failure paths. After "
+              "any failure the Loaded tree, saved views and the drawn rep must "
+              "agree.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 
