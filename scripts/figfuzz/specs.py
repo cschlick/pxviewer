@@ -2552,6 +2552,16 @@ def corpus(data_dir, seed=0):
               "the session boundary. Run validation, toggle each "
               "validator's markers on, and confirm they draw.",
               expect={"models": 0, "nonblank": False}),
+
+        # -- round 48: settling-camera saved views -----------------------
+        _spec("ba01-camera-settle-save", "Settling-camera saved view",
+              "save_view serialized whatever camera_state returned — a "
+              "mid-transition snapshot could write half a lerp (radius "
+              "below the 0.05 floor, failing its own validator; or a "
+              "valid-but-meaningless frame with transitioning: true). "
+              "save_view must poll until the camera validates AND reports "
+              "transitioning: false, then refuse when it never settles.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

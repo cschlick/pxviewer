@@ -104,6 +104,11 @@ def _stat(path: Path) -> dict:
 
 # -- save ----------------------------------------------------------------------
 
+# How long save_view waits for a mid-transition camera to settle before it
+# refuses rather than serializing half a lerp.
+_CAMERA_SETTLE_S = 4.0
+
+
 def save_view(app, path, *, bundle_data: bool = True) -> dict:
     """Serialize the scene to ``path``; returns the document written.
 
@@ -158,10 +163,30 @@ def save_view(app, path, *, bundle_data: bool = True) -> dict:
     background = None
     control = app._control_session()
     if control is not None:
-        try:
-            camera = control.camera_state()
-        except Exception:
-            pass
+        # A mid-transition snapshot can be half a lerp — below the radius
+        # floor, or just not the camera the user sees. Save the settled
+        # frame: poll until the page reports a camera that validates.
+        deadline = time.time() + _CAMERA_SETTLE_S
+        while True:
+            try:
+                camera = control.camera_state()
+            except Exception:
+                camera = None
+                break
+            if camera is None:
+                break
+            try:
+                _validated_camera(camera, "live camera")
+                if not camera.get("transitioning"):
+                    break  # a valid, settled frame — the one to write
+                camera_error = ValueError("camera mid-transition")
+            except ValueError as exc:
+                camera_error = exc
+            if time.time() >= deadline:
+                raise ValueError(
+                    "the camera is still settling — save again once the "
+                    "view finishes its transition") from camera_error
+            time.sleep(0.1)
         try:
             background = control.background_color()
         except Exception:

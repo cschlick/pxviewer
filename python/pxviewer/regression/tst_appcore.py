@@ -1568,6 +1568,51 @@ def exercise_saved_view_boundaries_are_transactional():
             assert good.is_file()
 
             entry = app._models[0]
+
+            # A settling camera is not serializable: save_view must wait the
+            # transition out and write the settled frame — and must fail
+            # honestly, not write a mid-lerp radius, when it never settles.
+            settled = {"target": [0, 0, 0], "position": [0, 0, 10],
+                       "up": [0, 1, 0], "radius": 12.0, "fov": 0.6,
+                       "transitioning": False}
+            class SettleControl:
+                def __init__(self, calls):
+                    self.calls = calls
+                def camera_state(self):
+                    if self.calls:
+                        call = self.calls.pop(0)
+                        return call
+                    return dict(settled)
+                def background_color(self):
+                    return None
+            app._control_session = lambda: SettleControl(
+                [dict(settled, transitioning=True, radius=0.0),
+                 dict(settled, transitioning=True)])
+            try:
+                waited = viewstate.save_view(
+                    app, root / "settled", bundle_data=False)
+                assert waited["camera"]["radius"] == 12.0
+                assert waited["camera"]["transitioning"] is False
+            finally:
+                app._control_session = lambda: None
+
+            class StuckControl:
+                def camera_state(self):
+                    return dict(settled, transitioning=True, radius=0.0)
+                def background_color(self):
+                    return None
+            app._control_session = lambda: StuckControl()
+            real_settle = viewstate._CAMERA_SETTLE_S
+            viewstate._CAMERA_SETTLE_S = 0.15
+            try:
+                with raises(ValueError):
+                    viewstate.save_view(
+                        app, root / "stuck", bundle_data=False)
+                assert not (root / "stuck.pxview.json").exists()
+            finally:
+                viewstate._CAMERA_SETTLE_S = real_settle
+                app._control_session = lambda: None
+
             saved_id = entry["id"]
             try:
                 entry["id"] = "model-../escape"
