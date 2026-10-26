@@ -2536,6 +2536,22 @@ def corpus(data_dir, seed=0):
               "float()/int() casts, unchecked enum strings, paths that "
               "skip validation.",
               expect={"models": 0, "nonblank": False}),
+
+        # -- round 47: output-path whitespace + the live-MCP pass -------
+        _spec("az01-whitespace-output-paths", "Whitespace output paths",
+              "save_screenshot (and the other file-output calls) must "
+              "reject whitespace-only paths: '   ' passed _normalized_"
+              "filesystem_path and planted a file literally named spaces "
+              "in the working directory. Probe '   ', '<dir>/  ', and "
+              "tab/newline names — none may reach open().",
+              expect={"models": 0, "nonblank": False}),
+        _spec("az02-markup-color-contract", "Markup color contract",
+              "Validation markup normalized its RGB channels with _number "
+              "(floats) while show_markup's wire contract is operator.index "
+              "(ints) — the app's own MolProbity markers were rejected at "
+              "the session boundary. Run validation, toggle each "
+              "validator's markers on, and confirm they draw.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

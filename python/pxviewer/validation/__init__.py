@@ -215,11 +215,14 @@ def _markup(value: Any) -> list:
             color = _sequence(normalized["color"], f"{label}.color")
             if len(color) != 3:
                 raise ValueError(f"{label}.color must have three components")
-            normalized["color"] = [_number(component, f"{label}.color",
-                                           none=False) for component in color]
-            if not all(0 <= component <= 255
-                       for component in normalized["color"]):
+            channels = [_number(component, f"{label}.color",
+                                none=False) for component in color]
+            if not all(0 <= component <= 255 for component in channels):
                 raise ValueError(f"{label}.color components must be in [0, 255]")
+            # The wire contract is integer RGB (show_markup uses operator.index):
+            # a validator that interpolates a channel still emits an int.
+            normalized["color"] = [min(255, max(0, int(round(c))))
+                                   for c in channels]
         if "alpha" in normalized and normalized["alpha"] is not None:
             alpha = _number(normalized["alpha"], f"{label}.alpha", none=False)
             if not 0 <= alpha <= 1:

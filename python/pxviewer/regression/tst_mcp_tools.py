@@ -311,8 +311,9 @@ def exercise_tool_arguments_validate_before_kernel_or_filesystem_work():
         with tmp_dir() as directory:
             missing_parent = os.path.join(directory, "missing", "view.png")
             for path in (
-                None, 3, "", directory, missing_parent,
+                None, 3, "", "   ", directory, missing_parent,
                 os.path.join(directory, "has\0nul.png"),
+                os.path.join(directory, "  "),
             ):
                 assert _expect_error(server, "save_screenshot", path=path)
 
