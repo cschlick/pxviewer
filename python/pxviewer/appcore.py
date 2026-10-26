@@ -3996,12 +3996,18 @@ class AppCore:
         self._marker_counter += 1
         # 'name' is what the object list shows: a ligand marker to the user, though the
         # marker machinery itself stays generic for other tools.
-        self._markers.append({
+        entry = {
             "id": f"marker-{self._marker_counter}",
             "name": f"Ligand marker {self._marker_counter}",
             "position": point, "atom": atom, "visible": True,
-        })
-        self._draw_markers()
+        }
+        self._markers.append(entry)
+        try:
+            self._draw_markers()
+        except Exception:
+            self._markers.remove(entry)        # not drawn: not registered
+            self._marker_counter -= 1          # the id stays the retry's
+            raise
         self._emit_loaded_changed()
         where = f" on atom {atom}" if atom is not None else ""
         self._status(
@@ -4044,9 +4050,10 @@ class AppCore:
         from .live import _finite_vec3
 
         point = _finite_vec3(position, "marker position")
-        entry["position"] = point
-        entry["atom"] = None  # dragged off whatever it was snapped to
-        self._draw_markers()
+        with self._entry_fields_transaction(entry, ("position", "atom")):
+            entry["position"] = point
+            entry["atom"] = None  # dragged off whatever it was snapped to
+            self._draw_markers()
         if final:
             self._emit_loaded_changed()  # refresh the marker's coordinate + the ligand target
             p = entry["position"]
@@ -4061,8 +4068,9 @@ class AppCore:
         entry = self._marker_entry(mid)
         if entry is None or entry["visible"] == visible:
             return
-        entry["visible"] = visible
-        self._draw_markers()
+        with self._entry_fields_transaction(entry, ("visible",)):
+            entry["visible"] = visible
+            self._draw_markers()
         self._emit_loaded_changed()
 
 
@@ -4071,16 +4079,26 @@ class AppCore:
         entry = self._marker_entry(mid)
         if entry is None:
             return
-        self._markers.remove(entry)
-        self._draw_markers()
+        index = self._markers.index(entry)
+        self._markers.pop(index)
+        try:
+            self._draw_markers()
+        except Exception:
+            self._markers.insert(index, entry)  # still drawn: still registered
+            raise
         self._emit_loaded_changed()
 
 
     def clear_markers(self) -> None:
         """Remove every placed marker."""
         had = bool(self._markers)
+        kept = self._markers[:]
         self._markers.clear()
-        self._draw_markers()  # empty list -> clears the markup channel
+        try:
+            self._draw_markers()  # empty list -> clears the markup channel
+        except Exception:
+            self._markers[:] = kept             # still drawn: still registered
+            raise
         self._emit_loaded_changed()
         if had:
             self._status("Ligand markers cleared")

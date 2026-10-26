@@ -2445,6 +2445,38 @@ def corpus(data_dir, seed=0):
               "mid-operation. Display files, URLs and entry state must "
               "restore together.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("aw01-marker-add-rollback", "Marker add rollback",
+              "Exercise a marker registration whose draw fails. The "
+              "registry must not list a marker the scene never drew, "
+              "and the id counter must not skip silently.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aw02-marker-remove-rollback", "Marker remove rollback",
+              "Exercise a marker removal whose redraw fails. The "
+              "registry must keep the marker the scene still draws.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aw03-marker-clear-rollback", "Marker clear rollback",
+              "Exercise clear_markers with a failing session. The "
+              "registry must keep every marker still on screen.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aw04-marker-visibility-rollback", "Marker visibility rollback",
+              "Exercise set_marker_visible with a failing session. "
+              "The visible flag must match the drawn sphere.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aw05-marker-move-rollback", "Marker move rollback",
+              "Exercise a dragged-marker update whose redraw fails. "
+              "position and atom must describe the sphere still drawn.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("aw06-marker-retry-consistency", "Marker retry consistency",
+              "Exercise a failed marker write followed by a retry. "
+              "The restored registry must make the retry a real draw, "
+              "not a swallowed no-op.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

@@ -2845,6 +2845,77 @@ def exercise_volume_commands_roll_back_on_push_failure():
         app.stop()
 
 
+def exercise_marker_writes_roll_back_on_draw_failure():
+    """Every marker write mutates the registry and then redraws the whole set.
+    When the draw fails the registry must still describe the spheres the scene
+    shows — a removed-but-still-drawn marker could never be removed again."""
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    class FailingControl:
+        def __getattr__(self, name):
+            def send(*args, **kwargs):
+                raise RuntimeError(f"push {name} failed")
+            return send
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(sample_structure_path()))
+        real_control = app._control_session
+
+        try:
+            app._control_session = lambda: FailingControl()
+
+            # Add: the id counter and the registry roll back together.
+            counter = app._marker_counter
+            with raises(RuntimeError):
+                app.place_marker((1.0, 2.0, 3.0))
+            assert app._markers == []
+            assert app._marker_counter == counter
+
+            # Seed a real marker, then fail every write against it.
+            app._control_session = real_control
+            mid = app.place_marker((1.0, 2.0, 3.0))
+            entry = app._markers[-1]
+            app._control_session = lambda: FailingControl()
+
+            # Visibility: the flag follows the drawn sphere.
+            with raises(RuntimeError):
+                app.set_marker_visible(mid, False)
+            assert entry["visible"] is True
+
+            # Move: position/atom follow the drawn sphere.
+            entry["atom"] = 3
+            with raises(RuntimeError):
+                app._on_marker_move(mid, (9.0, 9.0, 9.0), False)
+            assert list(entry["position"]) == [1.0, 2.0, 3.0]
+            assert entry["atom"] == 3
+
+            # Remove: a still-drawn marker stays registered, in place.
+            with raises(RuntimeError):
+                app.remove_marker(mid)
+            assert app._markers == [entry]
+
+            # Clear: the whole set stays registered.
+            with raises(RuntimeError):
+                app.clear_markers()
+            assert app._markers == [entry]
+        finally:
+            app._control_session = real_control
+
+        # The retry path lands for real: remove then clear actually draw.
+        app.remove_marker(mid)
+        assert app._markers == []
+        app.place_marker((4.0, 5.0, 6.0))
+        app.clear_markers()
+        assert app._markers == []
+    finally:
+        app.stop()
+
+
 def exercise_model_state_updates_validate_before_mutating():
     """Empty numeric color ranges and malformed hidden-atom state fail before
     an entry's representation metadata is replaced."""
