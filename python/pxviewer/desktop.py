@@ -3622,8 +3622,7 @@ class ControlsWindow:
         pad_spin.setDecimals(1)
         pad_spin.setSingleStep(1.0)
         pad_spin.setSuffix(" Å")
-        pad_spin.setValue(float(self._desktop._settings.value(
-            "selection/clip_padding", 4.0)))
+        pad_spin.setValue(self._desktop._clip_padding())
         pad_tail = QLabel("past the selected atoms")
         pad_tip = ("The sphere a clipped selection draws is the selection's reach "
                    "plus this much clearance, so even a single atom keeps its "

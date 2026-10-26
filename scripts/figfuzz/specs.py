@@ -2512,6 +2512,30 @@ def corpus(data_dir, seed=0):
               "writes record before re-assert, selection paths draw "
               "before recording, drops stay inside field transactions.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ay01-nonfinite-persisted-numbers", "Nonfinite persisted numbers",
+              "Exercise persisted numeric settings carrying inf/nan. A "
+              "hand-edited ini must fall back, not produce an infinite "
+              "settle or pull.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ay02-clip-padding-consistency", "Clip padding consistency",
+              "Exercise a persisted clip padding that is non-finite, "
+              "negative, or beyond the spinner's range. The Settings pane "
+              "and the sphere fit must agree on the fallback.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ay03-persisted-path-validation", "Persisted path validation",
+              "Exercise a persisted work_dir naming an existing file or "
+              "empty value. Startup must fall back to the default "
+              "directory, not run on a path its own setter would reject.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ay04-settings-read-sweep", "Settings read sweep",
+              "Sweep every QSettings read for a missing guard: unguarded "
+              "float()/int() casts, unchecked enum strings, paths that "
+              "skip validation.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

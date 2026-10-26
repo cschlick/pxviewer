@@ -569,8 +569,13 @@ class AppCore:
                                        QSettings.Format.IniFormat)
         else:
             self._settings = QSettings("pxviewer", "pxviewer")
-        self._work_dir = Path(
-            self._settings.value("work_dir", str(_fetch.default_work_dir())))
+        try:
+            self._work_dir = self._normalized_work_dir(
+                self._settings.value("work_dir", str(_fetch.default_work_dir())))
+        except ValueError:
+            # A hand-edited ini must not start the app on a path its own
+            # setter would refuse (an existing file, an empty value).
+            self._work_dir = Path(_fetch.default_work_dir())
         try:
             saved_reps = json.loads(
                 str(self._settings.value("defaults/model_representations", '["cartoon"]')))
@@ -658,16 +663,10 @@ class AppCore:
         # relaxation is on by default — a drag settles as a living motion, which reads better
         # than a nudge-and-stop; the checkbox in the Refine drag box mirrors this.
         self._tug_into_density = False
-        try:
-            self._tug_settle_seconds = max(0.0, float(
-                self._settings.value("drag/settle_seconds", _TUG_SETTLE_DURATION)))
-        except (TypeError, ValueError):
-            self._tug_settle_seconds = _TUG_SETTLE_DURATION
-        try:
-            self._tug_strength = max(0.05, float(
-                self._settings.value("drag/pull_strength", 1.0)))
-        except (TypeError, ValueError):
-            self._tug_strength = 1.0
+        self._tug_settle_seconds = self._persisted_number(
+            "drag/settle_seconds", _TUG_SETTLE_DURATION, minimum=0.0)
+        self._tug_strength = self._persisted_number(
+            "drag/pull_strength", 1.0, minimum=0.05)
         self._tug_diagnostics = (
             str(self._settings.value("drag/diagnostics", "false")).lower()
             in ("1", "true", "yes"))
@@ -9067,14 +9066,27 @@ class AppCore:
                         "selection/context_rep"))
 
 
+    def _persisted_number(self, key: str, default: float, *,
+                          minimum: float, maximum: float = float("inf")) -> float:
+        """A numeric QSettings value, guarded: a hand-edited ini can carry text,
+        nan or inf where a number belongs, and each field has a sane range."""
+        try:
+            value = float(self._settings.value(key, default))
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(value):
+            return default
+        return min(max(value, minimum), maximum)
+
+
     def _clip_padding(self) -> float:
         """Angstroms of clearance a selection-clip sphere adds past the selection's
         reach — the Settings pane's clip padding, so even a one-atom selection
         keeps readable neighborhood."""
-        try:
-            return float(self._settings.value("selection/clip_padding", 4.0))
-        except (TypeError, ValueError):  # pragma: no cover - a hand-edited ini
-            return 4.0
+        # The 0–50 range is the spinner's: the pane and the fit must agree on
+        # what a hand-edited value means.
+        return self._persisted_number(
+            "selection/clip_padding", 4.0, minimum=0.0, maximum=50.0)
 
 
     def reapply_auto_clips(self) -> None:

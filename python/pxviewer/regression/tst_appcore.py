@@ -3004,6 +3004,60 @@ def exercise_push_bookkeeping_rolls_back_on_failure():
         app.stop()
 
 
+def exercise_corrupt_settings_fall_back_safely():
+    """A hand-edited pxviewer.ini is an input boundary: persisted numbers can
+    carry text, nan or inf, and the persisted work_dir can name an existing
+    file. Every read must fall back to the same default the setter would
+    write — the pane and the computation must agree on it."""
+    import os
+    import tempfile
+    from pathlib import Path
+
+    from pxviewer.appcore import AppCore, _TUG_SETTLE_DURATION
+    from pxviewer import fetch as _fetch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        old = os.environ.get("PXVIEWER_SETTINGS_DIR")
+        os.environ["PXVIEWER_SETTINGS_DIR"] = tmp
+        try:
+            # Seed corrupt persisted values through a first instance.
+            app = AppCore(port=0)
+            try:
+                existing_file = os.path.join(tmp, "not_a_dir")
+                with open(existing_file, "w") as f:
+                    f.write("x")
+                app._settings.setValue("work_dir", existing_file)
+                app._settings.setValue("drag/settle_seconds", "inf")
+                app._settings.setValue("drag/pull_strength", float("nan"))
+                app._settings.setValue("selection/clip_padding", "abc")
+                app._settings.sync()
+
+                # The guarded read answers immediately, in range.
+                assert app._clip_padding() == 4.0
+                app._settings.setValue("selection/clip_padding", 999.0)
+                assert app._clip_padding() == 50.0   # the spinner's max
+                app._settings.setValue("selection/clip_padding", -3.0)
+                assert app._clip_padding() == 0.0
+            finally:
+                app.stop()
+
+            # A fresh instance on the same ini falls back instead of
+            # trusting values its own setters would reject.
+            app2 = AppCore(port=0)
+            try:
+                assert app2.work_dir() == Path(_fetch.default_work_dir())
+                assert app2._tug_settle_seconds == _TUG_SETTLE_DURATION
+                assert app2._tug_strength == 1.0
+                assert app2._clip_padding() == 0.0   # -3 clamped, persisted
+            finally:
+                app2.stop()
+        finally:
+            if old is None:
+                os.environ.pop("PXVIEWER_SETTINGS_DIR", None)
+            else:
+                os.environ["PXVIEWER_SETTINGS_DIR"] = old
+
+
 def exercise_model_state_updates_validate_before_mutating():
     """Empty numeric color ranges and malformed hidden-atom state fail before
     an entry's representation metadata is replaced."""
