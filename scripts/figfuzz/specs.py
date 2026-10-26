@@ -2410,6 +2410,41 @@ def corpus(data_dir, seed=0):
               "any failure the Loaded tree, saved views and the drawn rep must "
               "agree.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("av01-volume-command-rollback", "Volume command rollback",
+              "Exercise live volume commands whose session push fails. The "
+              "entry must keep the value the drawn map still shows, and the "
+              "failure must reach the caller, not be swallowed.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("av02-contour-command-rollback", "Contour command rollback",
+              "Exercise iso and negative-contour setters against a failing "
+              "session. Stored levels, colors and visibility must not claim "
+              "what the scene never drew.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("av03-clip-command-rollback", "Clip command rollback",
+              "Exercise slab, sphere and radius clip commands that fail at "
+              "the session. clip/sphere state must roll back with the entry.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("av04-visibility-and-position-rollback", "Visibility rollback",
+              "Exercise model/volume visibility and position writes whose "
+              "in-place update fails. The flag or offset must match the "
+              "rendered object.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("av05-push-retry-consistency", "Push retry consistency",
+              "Exercise a failed push followed by a retry with the same "
+              "value. The rolled-back entry must not make the retry a "
+              "swallowed no-op.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("av06-heavy-volume-write-rollback", "Heavy write rollback",
+              "Exercise box/mask/downsample/localres writes that fail "
+              "mid-operation. Display files, URLs and entry state must "
+              "restore together.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

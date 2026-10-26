@@ -1382,16 +1382,20 @@ def exercise_model_value_colorings_share_the_scale_machinery():
             entry["session"].model.get_hierarchy().atoms())
 
         # The range is the user's: settable, refusing a crossed pair, resettable.
+        # (Re-read entry["attribute"] each time: domain writes install a fresh
+        # dict so a failed redraw can roll the old one back.)
         app.set_model_value_domain(mid, 5.0, 40.0)
-        assert attribute["domain"] == (5.0, 40.0)
+        assert entry["attribute"]["domain"] == (5.0, 40.0)
         app.set_model_value_domain(mid, 50.0, 5.0)
-        assert attribute["domain"] == (5.0, 40.0), "a crossed range was accepted"
+        assert entry["attribute"]["domain"] == (5.0, 40.0), \
+            "a crossed range was accepted"
         for bad in ((float("nan"), 40.0), (5.0, float("inf"))):
             app.set_model_value_domain(mid, *bad)
-            assert attribute["domain"] == (5.0, 40.0), (
+            assert entry["attribute"]["domain"] == (5.0, 40.0), (
                 "a non-finite range was accepted: %r" % (bad,))
         app.reset_model_value_domain(mid)
-        assert attribute["domain"] == attribute["default_domain"]
+        assert entry["attribute"]["domain"] == \
+            entry["attribute"]["default_domain"]
 
         # Re-picking the coloring keeps a user-set range rather than clobbering it.
         app.set_model_value_domain(mid, 5.0, 40.0)

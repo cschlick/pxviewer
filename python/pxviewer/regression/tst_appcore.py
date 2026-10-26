@@ -2677,6 +2677,174 @@ def exercise_rep_and_visibility_writes_are_transactional():
         app.stop()
 
 
+def exercise_volume_commands_roll_back_on_push_failure():
+    """Every live volume/model appearance command writes its entry field and then
+    pushes to a session. When the push fails the field must still describe what
+    is drawn — otherwise an "already there" early return makes the retry a
+    silent no-op and the entry claims a state the browser never saw."""
+    if not have("iotbx.map_manager"):
+        return
+    import numpy as np
+
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+    from pxviewer.volume_io import VolumeData
+
+    class FailingControl:
+        def __getattr__(self, name):
+            def send(*args, **kwargs):
+                raise RuntimeError(f"push {name} failed")
+            return send
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        vid = app._add_volume(VolumeData.from_numpy(
+            np.zeros((10, 10, 10), dtype=np.float32), name="big"), "big")
+        entry = app._volume_entry(vid)
+        real_control = app._control_session
+
+        def use_failing():
+            app._control_session = lambda: FailingControl()
+
+        def use_real():
+            app._control_session = real_control
+
+        try:
+            use_failing()
+
+            # The funnel setters: write, push, roll back on push failure.
+            for setter, key, after in (
+                    (app.set_volume_opacity, "opacity", 0.4),
+                    (app.set_volume_style, "style", "mesh"),
+                    (app.set_volume_color, "color", "cyan"),
+                    (app.set_volume_iso, "iso", 2.0),
+                    (app.set_volume_position, "position", (1.0, 2.0, 3.0))):
+                before = entry.get(key)
+                with raises(RuntimeError):
+                    setter(vid, after)
+                assert entry.get(key) == before, (key, entry.get(key))
+
+            # Negative-contour setters, behind a live negative_color.
+            use_real()
+            app.set_volume_negative_color(vid, "blue")
+            use_failing()
+            with raises(RuntimeError):
+                app.set_volume_negative_iso(vid, 1.5)
+            assert entry.get("negative_iso") is None
+            with raises(RuntimeError):
+                app.set_volume_negative_visible(vid, False)
+            assert entry.get("negative_visible", True) is True
+            with raises(RuntimeError):
+                app.set_volume_negative_color(vid, "red")
+            assert entry["negative_color"] == "blue"
+
+            # Clip/sphere pushes through _send_volume_clip.
+            clip_before = entry.get("clip")
+            with raises(RuntimeError):
+                app.set_volume_clip(vid, 0.2, 0.8)
+            assert entry.get("clip") == clip_before
+            with raises(RuntimeError):
+                app.set_volume_radius(vid, 8.0)
+            assert app._sphere_state(entry)["mode"] == "off"
+            with raises(RuntimeError):
+                app.set_volume_sphere(vid, "view", 9.0)
+            assert app._sphere_state(entry)["mode"] == "off"
+
+            # Visibility and the scroll target.
+            with raises(RuntimeError):
+                app.set_volume_visible(vid, False)
+            assert entry["visible"] is True
+            app._volume_scroll_target = None
+            with raises(RuntimeError):
+                app.set_volume_scroll_target(vid)
+            assert app._volume_scroll_target is None
+
+            # Downsample: factor and source roll back with the failed push.
+            entry["localres_downsample"] = 1
+            entry["downsample_source"] = "user"
+            with raises(RuntimeError):
+                app.set_volume_downsample(vid, 2)
+            assert int(entry.get("localres_downsample") or 1) == 1
+
+            # The working control then accepts the retried write — no
+            # swallowed "already there" no-op.
+            use_real()
+            app.set_volume_opacity(vid, 0.4)
+            assert entry["opacity"] == 0.4
+            app.set_volume_clip(vid, 0.2, 0.8)
+            assert entry["clip"] == (0.2, 0.8)
+        finally:
+            use_real()
+
+        # Heavy writes: a failed file write or reload restores the entry too.
+        write_boxed = app._write_boxed_display_map
+        app._write_boxed_display_map = lambda e: (_ for _ in ()).throw(
+            RuntimeError("box write failed"))
+        try:
+            with raises(RuntimeError):
+                app.set_volume_box(vid, [5.0, 5.0, 5.0], 4.0)
+            assert entry.get("box") is None
+        finally:
+            app._write_boxed_display_map = write_boxed
+
+        # The clear path: a failed reload restores the carved box and its URL.
+        app.set_volume_box(vid, [5.0, 5.0, 5.0], 4.0)
+        assert entry.get("box") and entry.get("box_url")
+        reload_viewport = app._reload_viewport
+        app._reload_viewport = lambda: (_ for _ in ()).throw(
+            RuntimeError("reload failed"))
+        try:
+            with raises(RuntimeError):
+                app.set_volume_box(vid)
+            assert entry.get("box") == {"center": [5.0, 5.0, 5.0],
+                                        "radius": 4.0}
+            assert entry.get("box_url")
+        finally:
+            app._reload_viewport = reload_viewport
+        app.set_volume_box(vid)
+        assert entry.get("box") is None
+
+        # Local-resolution coloring: the flag must not outlive the failed push.
+        entry["resolution_map"] = "res-1"
+        push = app._push_localres
+        app._push_localres = lambda e: (_ for _ in ()).throw(
+            RuntimeError("localres push failed"))
+        try:
+            with raises(RuntimeError):
+                app.set_color_by_resolution(vid, True)
+            assert entry.get("color_by_resolution") is not True
+        finally:
+            app._push_localres = push
+        entry.pop("resolution_map", None)
+
+        # The model side: visibility and clip pushes go through the entry's
+        # own session, not the volume control session.
+        app.load_file(str(sample_structure_path()))
+        mid = app._models[0]["id"]
+        ment = app._model_entry(mid)
+        real_session = ment["session"]
+        ment["session"] = FailingControl()
+        try:
+            with raises(RuntimeError):
+                app.set_model_visible(mid, False)
+            assert ment["visible"] is True
+            clip_before = ment.get("clip")
+            with raises(RuntimeError):
+                app.set_model_clip(mid, 0.1, 0.9)
+            assert ment.get("clip") == clip_before
+            sphere_before = ment.get("sphere")
+            with raises(RuntimeError):
+                app.set_model_sphere(mid, "view", 8.0)
+            assert ment.get("sphere") == sphere_before
+        finally:
+            ment["session"] = real_session
+    finally:
+        app.stop()
+
+
 def exercise_model_state_updates_validate_before_mutating():
     """Empty numeric color ranges and malformed hidden-atom state fail before
     an entry's representation metadata is replaced."""

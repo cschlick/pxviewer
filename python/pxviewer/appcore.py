@@ -1272,14 +1272,13 @@ class AppCore:
 
 
     @contextmanager
-    def _model_fields_transaction(self, entry: dict, keys) -> None:
-        """Roll an existing entry's fields back if a multi-step mutation fails halfway.
+    def _entry_fields_transaction(self, entry: dict, keys) -> None:
+        """Roll an existing entry's fields back if a mutation+push fails halfway.
 
-        Pairs with :meth:`_object_transaction` (which covers object lifetimes):
-        this covers the *contents* of an entry that is staying — the color,
-        attribute and result fields a worker result rewrites together — so a
-        failing representation call cannot leave the entry claiming a state
-        the browser never drew.
+        The restore primitive behind :meth:`_model_fields_transaction`: the
+        entry stays but some of its fields revert — so after a failed push the
+        entry claims what is actually drawn, and a retry with the same value is
+        not swallowed by an "already there" early return.
         """
         saved = {k: entry[k] for k in keys if k in entry}
         try:
@@ -1290,6 +1289,23 @@ class AppCore:
                     entry[key] = saved[key]
                 else:
                     entry.pop(key, None)
+            raise
+
+
+    @contextmanager
+    def _model_fields_transaction(self, entry: dict, keys) -> None:
+        """Roll an existing entry's fields back if a multi-step mutation fails halfway.
+
+        Pairs with :meth:`_object_transaction` (which covers object lifetimes):
+        this covers the *contents* of an entry that is staying — the color,
+        attribute and result fields a worker result rewrites together — so a
+        failing representation call cannot leave the entry claiming a state
+        the browser never drew.
+        """
+        try:
+            with self._entry_fields_transaction(entry, keys):
+                yield
+        except Exception:
             try:  # put the drawn representation back in step with the restored fields
                 self._apply_model_rep(entry)
             except Exception:  # pragma: no cover - restore is best-effort
@@ -5385,13 +5401,13 @@ class AppCore:
         entry = self._volume_entry(vid)
         if entry is None or entry.get(key) == value:
             return
-        entry[key] = value
         control = self._control_session()
-        if control is not None:
-            try:
-                send(control, entry["ref"], value)
-            except Exception:  # pragma: no cover - defensive
-                pass
+        if control is None:
+            entry[key] = value  # nothing live to tell; the scene rebuild reads the entry
+            return
+        with self._entry_fields_transaction(entry, (key,)):
+            entry[key] = value
+            send(control, entry["ref"], value)
 
 
     def set_volume_style(self, vid: str, style: str) -> None:
@@ -5420,21 +5436,21 @@ class AppCore:
         value = _normalized_finite(value, "contour level")
         if entry is None or entry.get("iso") == value:
             return
-        entry["iso"] = value
-        if entry.get("color_by_resolution"):
-            # The cheap path: the browser retained both grids with the full payload, so a
-            # level change is one float over the wire and a client-side re-contour --
-            # the same work a plain map's level change costs. _push_localres (which
-            # re-encodes and re-streams ~128 MB of unchanged grids) stays for the changes
-            # that actually alter a grid: a new mask, a recomputed resolution map.
-            session = self._control_session()
-            if session is not None:
-                surface = self._display_map_data(entry)
-                session.set_localres_iso(self._absolute_iso(entry, surface))
-            return
-        control = self._control_session()
-        if control is not None:
-            try:
+        with self._entry_fields_transaction(entry, ("iso",)):
+            entry["iso"] = value
+            if entry.get("color_by_resolution"):
+                # The cheap path: the browser retained both grids with the full payload,
+                # so a level change is one float over the wire and a client-side re-contour --
+                # the same work a plain map's level change costs. _push_localres (which
+                # re-encodes and re-streams ~128 MB of unchanged grids) stays for the changes
+                # that actually alter a grid: a new mask, a recomputed resolution map.
+                session = self._control_session()
+                if session is not None:
+                    surface = self._display_map_data(entry)
+                    session.set_localres_iso(self._absolute_iso(entry, surface))
+                return
+            control = self._control_session()
+            if control is not None:
                 if entry.get("box"):
                     # The drawn repr is contoured absolutely (the boxed file's
                     # sigma is not the map's) — a sigma message would flip its
@@ -5444,8 +5460,6 @@ class AppCore:
                 else:
                     control.set_volume_iso(
                         entry["ref"], self._iso_for_wire(entry, value))
-            except Exception:  # pragma: no cover - defensive
-                pass
 
 
     def _boxed_iso_for_wire(self, entry, value: float):
@@ -5553,13 +5567,13 @@ class AppCore:
             raise ValueError("position must be three finite Angstrom offsets")
         if entry.get("position") == pos:
             return
-        entry["position"] = pos
         control = self._control_session()
-        if control is not None:
-            try:
-                control.set_volume_position(entry["ref"], pos)
-            except Exception:  # pragma: no cover - defensive
-                pass
+        if control is None:
+            entry["position"] = pos
+            return
+        with self._entry_fields_transaction(entry, ("position",)):
+            entry["position"] = pos
+            control.set_volume_position(entry["ref"], pos)
 
 
     def set_volume_color(self, vid: str, color: str) -> None:
@@ -5586,16 +5600,14 @@ class AppCore:
         if entry is None or entry.get("negative_color") == color:
             return
         created = not entry.get("negative_color")
-        entry["negative_color"] = color
-        if created:
-            self._reload_viewport()
-            return
-        control = self._control_session()
-        if control is not None:
-            try:
+        with self._entry_fields_transaction(entry, ("negative_color",)):
+            entry["negative_color"] = color
+            if created:
+                self._reload_viewport()
+                return
+            control = self._control_session()
+            if control is not None:
                 control.set_volume_negative_color(entry["ref"], color)
-            except Exception:  # pragma: no cover - defensive
-                pass
 
 
     def set_volume_negative_style(self, vid: str, style: str) -> None:
@@ -5624,13 +5636,13 @@ class AppCore:
             return
         if entry.get(key) == value:
             return
-        entry[key] = value
         control = self._control_session()
-        if control is not None:
-            try:
-                send(control, entry["ref"], value)
-            except Exception:  # pragma: no cover - defensive
-                pass
+        if control is None:
+            entry[key] = value
+            return
+        with self._entry_fields_transaction(entry, (key,)):
+            entry[key] = value
+            send(control, entry["ref"], value)
 
 
     def set_volume_negative_iso(self, vid: str, value: Optional[float]) -> None:
@@ -5656,21 +5668,21 @@ class AppCore:
                                  f"non-negative, got {value!r}")
         if entry.get("negative_iso") == value:
             return
-        entry["negative_iso"] = value
         control = self._control_session()
-        if control is not None:
-            try:
-                if entry.get("box"):
-                    control.set_volume_negative_iso(
-                        entry["ref"],
-                        self._boxed_negative_iso_for_wire(entry, value),
-                        kind="absolute")
-                else:
-                    control.set_volume_negative_iso(
-                        entry["ref"],
-                        None if value is None else self._iso_for_wire(entry, value))
-            except Exception:  # pragma: no cover - defensive
-                pass
+        if control is None:
+            entry["negative_iso"] = value
+            return
+        with self._entry_fields_transaction(entry, ("negative_iso",)):
+            entry["negative_iso"] = value
+            if entry.get("box"):
+                control.set_volume_negative_iso(
+                    entry["ref"],
+                    self._boxed_negative_iso_for_wire(entry, value),
+                    kind="absolute")
+            else:
+                control.set_volume_negative_iso(
+                    entry["ref"],
+                    None if value is None else self._iso_for_wire(entry, value))
 
 
     def set_volume_negative_visible(self, vid: str, visible: bool) -> None:
@@ -5685,13 +5697,13 @@ class AppCore:
             return
         if entry.get("negative_visible", True) == visible:
             return
-        entry["negative_visible"] = visible
         control = self._control_session()
-        if control is not None:
-            try:
+        if control is None:
+            entry["negative_visible"] = visible
+        else:
+            with self._entry_fields_transaction(entry, ("negative_visible",)):
+                entry["negative_visible"] = visible
                 control.set_volume_negative_visible(entry["ref"], visible)
-            except Exception:  # pragma: no cover - defensive
-                pass
         # The contour has a row of its own, so its eye has to follow it -- the same
         # refresh a map's own visibility does.
         self._emit_loaded_changed()
@@ -5828,8 +5840,9 @@ class AppCore:
         clip = self._check_clip_slab(front, back)
         if entry.get("clip") == clip:
             return
-        entry["clip"] = clip
-        self._send_volume_clip(entry)
+        with self._entry_fields_transaction(entry, ("clip",)):
+            entry["clip"] = clip
+            self._send_volume_clip(entry)
 
 
     def set_view_radius(self, radius: Optional[float]) -> None:
@@ -5846,9 +5859,15 @@ class AppCore:
         and it follows the view rather than editing the map (see set_volume_radius, the
         per-map primitive this drives).
         """
-        self.view_radius = self._check_sphere_radius(radius)
-        for entry in list(self._volumes):
-            self.set_volume_radius(entry["id"], self.view_radius)
+        radius = self._check_sphere_radius(radius)
+        before = self.view_radius
+        try:
+            self.view_radius = radius
+            for entry in list(self._volumes):
+                self.set_volume_radius(entry["id"], self.view_radius)
+        except Exception:
+            self.view_radius = before  # a map that kept its bound must not be orphaned
+            raise
 
 
     def set_default_model_representation(self, rep: str, shown: bool) -> bool:
@@ -5909,8 +5928,9 @@ class AppCore:
                 if radius is not None else dict(self._SPHERE_OFF))
         if entry is None or self._sphere_state(entry) == want:
             return
-        entry["sphere"] = want
-        self._send_volume_clip(entry)
+        with self._entry_fields_transaction(entry, ("sphere",)):
+            entry["sphere"] = want
+            self._send_volume_clip(entry)
 
 
     def _reassert_volume_clips(self) -> None:
@@ -6082,15 +6102,17 @@ class AppCore:
         orient parked) in step with the mode — a hand-set mode drops the auto-clip
         bookkeeping the lift paths check.
         """
-        entry["sphere"] = {"mode": mode, "radius": radius,
-                           "center": None if center is None else [float(c) for c in center]}
-        if mode == "selection" and radius is not None:
-            entry["_auto_clip"] = True    # a selection-fitted sphere is standing
-        else:
-            entry.pop("_auto_clip", None)
-            # NB: ``_auto_clip_depth`` is the callers' bookkeeping — a plain lift must
-            # keep it, because reapply re-parks that camera slab.
-        self._send_model_clip(entry, depth=depth)
+        with self._entry_fields_transaction(entry, ("sphere", "_auto_clip")):
+            entry["sphere"] = {"mode": mode, "radius": radius,
+                               "center": (None if center is None
+                                          else [float(c) for c in center])}
+            if mode == "selection" and radius is not None:
+                entry["_auto_clip"] = True    # a selection-fitted sphere is standing
+            else:
+                entry.pop("_auto_clip", None)
+                # NB: ``_auto_clip_depth`` is the callers' bookkeeping — a plain lift must
+                # keep it, because reapply re-parks that camera slab.
+            self._send_model_clip(entry, depth=depth)
         # The sphere row in the Appearance pane is this state's readout — refresh if
         # the pane is showing this object (signature-gated, so a no-op if unchanged).
         # Row-originated changes pass refresh=False: the widget already shows what the
@@ -6182,8 +6204,9 @@ class AppCore:
         clip = self._check_clip_slab(front, back)
         if entry.get("clip") == clip:
             return
-        entry["clip"] = clip
-        self._send_model_clip(entry)
+        with self._entry_fields_transaction(entry, ("clip",)):
+            entry["clip"] = clip
+            self._send_model_clip(entry)
 
 
     def model_sphere_state(self, mid: str) -> dict:
@@ -6271,26 +6294,27 @@ class AppCore:
             raise ValueError(
                 f"volume clip sphere mode must be off, view, or point; got {mode!r}")
         radius = self._check_sphere_radius(radius)
-        if mode == "point":
-            if center is None:
-                center = self._default_sphere_center(entry)
-            if center is None:
-                return
-            center = self._check_sphere_center(center)
-            keep = self._sphere_state(entry).get("radius")
-            entry["sphere"] = {"mode": mode,
-                               "radius": (radius if radius is not None
-                                          else (keep or 10.0)),
-                               "center": center}
-        else:
-            if center is not None:
-                raise ValueError(
-                    f"clip sphere center only applies to point mode, got {center!r}")
-            entry["sphere"] = {"mode": mode,
-                               "radius": ((radius if radius is not None else 10.0)
-                                          if mode == "view" else None),
-                               "center": None}
-        self._send_volume_clip(entry)
+        with self._entry_fields_transaction(entry, ("sphere",)):
+            if mode == "point":
+                if center is None:
+                    center = self._default_sphere_center(entry)
+                if center is None:
+                    return
+                center = self._check_sphere_center(center)
+                keep = self._sphere_state(entry).get("radius")
+                entry["sphere"] = {"mode": mode,
+                                   "radius": (radius if radius is not None
+                                              else (keep or 10.0)),
+                                   "center": center}
+            else:
+                if center is not None:
+                    raise ValueError(
+                        f"clip sphere center only applies to point mode, got {center!r}")
+                entry["sphere"] = {"mode": mode,
+                                   "radius": ((radius if radius is not None else 10.0)
+                                              if mode == "view" else None),
+                                   "center": None}
+            self._send_volume_clip(entry)
         try:
             if (refresh and
                     self._controls._focused in (("volume", vid), ("negative", vid))):
@@ -6317,13 +6341,15 @@ class AppCore:
         # Always re-assert: the viewport reloads on any scene change, and the session
         # carrying volume commands can switch (dummy <-> active model), so the target
         # has to be told to whoever is carrying them now.
+        before = self._volume_scroll_target
         self._volume_scroll_target = entry["id"] if entry else None
         control = self._control_session()
         if control is not None:
             try:
                 control.set_volume_scroll_target(entry["ref"] if entry else None)
-            except Exception:  # pragma: no cover - defensive
-                pass
+            except Exception:
+                self._volume_scroll_target = before
+                raise
 
 
     def _on_volume_iso_changed(self, ref: str, value: float) -> None:
@@ -6384,8 +6410,9 @@ class AppCore:
             return
         if not self._can_hide:
             return  # software: hiding any drawn object segfaults; the model stays shown
-        entry["visible"] = visible
-        entry["session"].set_structure_visible(visible)  # a render skip, in place
+        with self._entry_fields_transaction(entry, ("visible",)):
+            entry["visible"] = visible
+            entry["session"].set_structure_visible(visible)  # a render skip, in place
         self._emit_loaded_changed()
 
 
@@ -6514,9 +6541,10 @@ class AppCore:
                 raise ValueError("masking needs a map paired with a model")
         if entry.get("mask_radius") == radius:
             return
-        entry["mask_radius"] = radius
-        self._write_display_map(vid, self._display_map_data(entry))
-        self._reload_viewport()
+        with self._entry_fields_transaction(entry, ("mask_radius",)):
+            entry["mask_radius"] = radius
+            self._write_display_map(vid, self._display_map_data(entry))
+            self._reload_viewport()
         if entry.get("color_by_resolution"):
             self._push_localres(entry)  # re-extract the colored surface from the masked grid
         self._status(
@@ -6603,15 +6631,18 @@ class AppCore:
             return
         if not self._can_hide:
             return  # software: hiding a map's isosurface segfaults; it stays shown
-        entry["visible"] = visible
         control = self._control_session()
-        if control is not None:
-            if entry.get("color_by_resolution"):
-                # The colored surface is this map's representation: the one checkbox
-                # hides and shows it. The plain contour stays parked regardless.
-                control.set_localres_visible(visible)
-            else:
-                control.set_volume_visible(entry["ref"], visible)  # a render skip
+        if control is None:
+            entry["visible"] = visible
+        else:
+            with self._entry_fields_transaction(entry, ("visible",)):
+                entry["visible"] = visible
+                if entry.get("color_by_resolution"):
+                    # The colored surface is this map's representation: the one checkbox
+                    # hides and shows it. The plain contour stays parked regardless.
+                    control.set_localres_visible(visible)
+                else:
+                    control.set_volume_visible(entry["ref"], visible)  # a render skip
         self._emit_loaded_changed()
 
 
@@ -6981,16 +7012,20 @@ class AppCore:
         if on:
             if not full.get("resolution_map"):
                 raise ValueError("no resolution map computed for this map yet")
-            full["color_by_resolution"] = True
-            self._push_localres(full)
+            with self._entry_fields_transaction(
+                    full, ("color_by_resolution", "localres_domain",
+                           "localres_drawn")):
+                full["color_by_resolution"] = True
+                self._push_localres(full)
         else:
-            full["color_by_resolution"] = False
-            session = self._control_session()
-            if session is not None:
-                session.clear_localres_grid()
-                # The plain contour takes over as the map's representation, at the
-                # visibility the map already has -- the checkbox state carries across.
-                session.set_volume_visible(full["ref"], bool(full["visible"]))
+            with self._entry_fields_transaction(full, ("color_by_resolution",)):
+                full["color_by_resolution"] = False
+                session = self._control_session()
+                if session is not None:
+                    session.clear_localres_grid()
+                    # The plain contour takes over as the map's representation, at the
+                    # visibility the map already has -- the checkbox state carries across.
+                    session.set_volume_visible(full["ref"], bool(full["visible"]))
         self._emit_loaded_changed()
 
 
@@ -7123,26 +7158,28 @@ class AppCore:
         entry = self._volume_entry(vid)
         if entry is None:
             return
-        if center is None and radius is None:
-            if not entry.pop("box", None):
-                return
-            entry.pop("box_url", None)
-        elif center is None or radius is None:
-            raise ValueError(
-                "volume box needs both a center and a radius, or neither to clear")
-        else:
-            center = self._check_sphere_center(center)
-            radius = self._check_sphere_radius(radius)
-            entry["box"] = {"center": center, "radius": radius}
-            self._write_boxed_display_map(entry)
-            if entry.get("box") is None:
-                return   # unwritable box already reported
-        entry.pop("downsample_urls", None)   # the base changed — re-derive
-        factor = int(entry.get("localres_downsample") or 1)
-        if factor > 1:
-            self._downsample_url(entry, factor)
-        if not entry.get("color_by_resolution"):
-            self._reload_viewport()
+        with self._entry_fields_transaction(
+                entry, ("box", "box_url", "downsample_urls")):
+            if center is None and radius is None:
+                if not entry.pop("box", None):
+                    return
+                entry.pop("box_url", None)
+            elif center is None or radius is None:
+                raise ValueError(
+                    "volume box needs both a center and a radius, or neither to clear")
+            else:
+                center = self._check_sphere_center(center)
+                radius = self._check_sphere_radius(radius)
+                entry["box"] = {"center": center, "radius": radius}
+                self._write_boxed_display_map(entry)
+                if entry.get("box") is None:
+                    return   # unwritable box already reported
+            entry.pop("downsample_urls", None)   # the base changed — re-derive
+            factor = int(entry.get("localres_downsample") or 1)
+            if factor > 1:
+                self._downsample_url(entry, factor)
+            if not entry.get("color_by_resolution"):
+                self._reload_viewport()
         self._emit_loaded_changed()
 
     #: Voxel count above which a map opens decimated. Marching cubes cost scales
@@ -7181,17 +7218,20 @@ class AppCore:
                 f"volume downsample factor must be an integer >= 1, got {factor!r}")
         if _source not in ("user", "auto"):
             raise ValueError(f"downsample source must be 'user' or 'auto', got {_source!r}")
-        entry["localres_downsample"] = factor
-        entry["downsample_source"] = _source
-        session = self._control_session()
-        if session is not None:
-            session.set_localres_downsample(factor)   # the colored surface's path
-        if factor > 1:
-            self._downsample_url(entry, factor)
-        if not entry.get("color_by_resolution"):
-            # The plain surface is what is on screen: swap the scene to the coarser
-            # (or full) file. Parked-plain maps pick the right file up on any reload.
-            self._reload_viewport()
+        with self._entry_fields_transaction(
+                entry, ("localres_downsample", "downsample_source",
+                        "downsample_urls")):
+            entry["localres_downsample"] = factor
+            entry["downsample_source"] = _source
+            session = self._control_session()
+            if session is not None:
+                session.set_localres_downsample(factor)   # the colored surface's path
+            if factor > 1:
+                self._downsample_url(entry, factor)
+            if not entry.get("color_by_resolution"):
+                # The plain surface is what is on screen: swap the scene to the coarser
+                # (or full) file. Parked-plain maps pick the right file up on any reload.
+                self._reload_viewport()
         self._emit_loaded_changed()  # the pane shows the current factor
 
     def set_localres_downsample(self, full_vid: str, factor: int) -> None:
