@@ -4580,11 +4580,13 @@ class AppCore:
         now = time.monotonic()
         if not force and now - self._tug_last_push < _TUG_PUSH_INTERVAL:
             return  # too soon; the next frame supersedes this one
-        self._tug_last = coords
-        self._tug_last_push = now
         # The zone is the only thing that can have moved; everything else is untouched.
         zone = self._tug.indices if self._tug is not None else None
         self._tug_session.push(coords, changed=zone)
+        # Recorded after the push lands: a frame the viewer never got must not
+        # de-dup the retry — least of all the identical resting frame.
+        self._tug_last = coords
+        self._tug_last_push = now
         if self._tug_begin_walltime is not None:
             latency = int((time.monotonic() - self._tug_begin_walltime) * 1000)
             self._tug_begin_walltime = None
@@ -4908,10 +4910,12 @@ class AppCore:
 
     def reset_view(self) -> None:
         """Reframe the viewport camera to fit the whole scene."""
-        self._focused_residue = None  # space-bar nav restarts from the top after a reset
         control = self._control_session()
         if control is not None:
             control.reset_view()
+        # Only after the reset lands: space-bar nav restarts from the top, and a
+        # failed reset must not strand the walk position the view still has.
+        self._focused_residue = None
 
 
     def camera_state(self) -> Optional[dict]:
@@ -7322,10 +7326,13 @@ class AppCore:
         if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
             self._warn("the color range needs finite values and max above min")
             return
-        entry["localres_domain"] = (lo, hi)
         session = self._control_session()
-        if session is not None:
-            session.set_localres_domain(lo, hi)
+        if session is None:
+            entry["localres_domain"] = (lo, hi)
+        else:
+            with self._entry_fields_transaction(entry, ("localres_domain",)):
+                entry["localres_domain"] = (lo, hi)
+                session.set_localres_domain(lo, hi)
         self._emit_loaded_changed()
 
 
@@ -8967,10 +8974,15 @@ class AppCore:
 
     def set_computed_interactions(self, visible: bool) -> None:
         """Show or hide Mol*'s computed interaction overlay on the loaded structure."""
-        self._computed_interactions_visible = self._boolean(
-            visible, "computed interactions visibility")
-        if self._session is not None:
-            self._session.set_computed_interactions(self._computed_interactions_visible)
+        visible = self._boolean(visible, "computed interactions visibility")
+        before = self._computed_interactions_visible
+        self._computed_interactions_visible = visible
+        try:
+            if self._session is not None:
+                self._session.set_computed_interactions(visible)
+        except Exception:
+            self._computed_interactions_visible = before
+            raise
 
 
     def set_focus_surroundings(self, enabled: bool) -> None:
@@ -8992,9 +9004,13 @@ class AppCore:
         """Drop the overlay on load — a freshly loaded structure starts clean."""
         if not self._computed_interactions_visible:
             return
+        try:
+            if self._session is not None:
+                self._session.set_computed_interactions(False)
+        except Exception:
+            self._computed_interactions_visible = True   # still drawn: still claimed
+            raise
         self._computed_interactions_visible = False
-        if self._session is not None:
-            self._session.set_computed_interactions(False)
         self.bridge.interactions_changed.emit(False)
 
 

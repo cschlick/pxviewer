@@ -2916,6 +2916,94 @@ def exercise_marker_writes_roll_back_on_draw_failure():
         app.stop()
 
 
+def exercise_push_bookkeeping_rolls_back_on_failure():
+    """Bookkeeping that leads its fallible push is the same defect as an entry
+    write ahead of its send: a failed push must not leave the dedup, flag or
+    walk state claiming a draw that never happened."""
+    if not have("iotbx.map_manager"):
+        return
+    import numpy as np
+
+    from libtbx.test_utils import raises
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.volume_io import VolumeData
+
+    class FailingControl:
+        def __getattr__(self, name):
+            def send(*args, **kwargs):
+                raise RuntimeError(f"push {name} failed")
+            return send
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        vid = app._add_volume(VolumeData.from_numpy(
+            np.zeros((10, 10, 10), dtype=np.float32), name="big"), "big")
+        entry = app._volume_entry(vid)
+        real_control = app._control_session
+
+        # The localres color ramp: the domain follows the colors drawn.
+        entry["localres_domain"] = (2.0, 8.0)
+        try:
+            app._control_session = lambda: FailingControl()
+            with raises(RuntimeError):
+                app.set_localres_domain(vid, 1.0, 4.0)
+            assert entry["localres_domain"] == (2.0, 8.0)
+        finally:
+            app._control_session = real_control
+        app.set_localres_domain(vid, 1.0, 4.0)
+        assert entry["localres_domain"] == (1.0, 4.0)
+
+        # A tug frame the viewer never got must not de-dup the retry — least of
+        # all the identical resting frame a settle would send.
+        app._tug = None
+        app._tug_session = FailingControl()
+        app._tug_begin_walltime = None
+        coords = np.zeros((3, 3))
+        with raises(RuntimeError):
+            app._push_tug(coords)
+        assert app._tug_last is None          # nothing drawn: nothing to skip
+        sent = []
+
+        class TugSession:
+            def push(self, c, changed=None):
+                sent.append((c, changed))
+        app._tug_session = TugSession()
+        app._push_tug(coords, force=True)      # the resting frame still lands
+        assert sent == [(coords, None)]
+        assert app._tug_last is coords
+        app._tug_session = None
+
+        # reset_view: the residue walk only restarts when the view really did.
+        app._focused_residue = ("A", 29)
+        try:
+            app._control_session = lambda: FailingControl()
+            with raises(RuntimeError):
+                app.reset_view()
+            assert app._focused_residue == ("A", 29)
+        finally:
+            app._control_session = real_control
+        app.reset_view()
+        assert app._focused_residue is None
+
+        # The computed-interactions flag follows the overlay drawn — both the
+        # toggle and the load-time reset.
+        app._session = FailingControl()
+        app._computed_interactions_visible = False
+        with raises(RuntimeError):
+            app.set_computed_interactions(True)
+        assert app._computed_interactions_visible is False
+        app._computed_interactions_visible = True
+        with raises(RuntimeError):
+            app._reset_interactions()
+        assert app._computed_interactions_visible is True
+        app._session = None
+        app._computed_interactions_visible = False
+    finally:
+        app.stop()
+
+
 def exercise_model_state_updates_validate_before_mutating():
     """Empty numeric color ranges and malformed hidden-atom state fail before
     an entry's representation metadata is replaced."""

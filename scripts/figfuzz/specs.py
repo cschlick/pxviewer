@@ -2477,6 +2477,41 @@ def corpus(data_dir, seed=0):
               "The restored registry must make the retry a real draw, "
               "not a swallowed no-op.",
               expect={"models": 0, "nonblank": False}),
+
+        _spec("ax01-localres-domain-rollback", "Localres domain rollback",
+              "Exercise set_localres_domain against a failing session. "
+              "The entry's ramp range must match the colors drawn.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ax02-tug-frame-dedup-after-failure", "Tug dedup after failure",
+              "Exercise a tug push that fails mid-drag, then a final "
+              "resting frame with the same coordinates. The de-dup must "
+              "not skip a frame the viewer never got.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ax03-interaction-flag-rollback", "Interaction flag rollback",
+              "Exercise set_computed_interactions and the load-time reset "
+              "against a failing session. The flag must match the overlay "
+              "drawn.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ax04-reset-view-bookkeeping", "Reset-view bookkeeping",
+              "Exercise a reset_view that fails at the session. The "
+              "residue-walk position must survive — the view did not "
+              "actually reset.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ax05-sweep-completeness", "Sweep completeness",
+              "Re-sweep every mutate-then-call site in AppCore after the "
+              "av/aw rounds; no entry field or bookkeeping flag may lead "
+              "its fallible push.",
+              expect={"models": 0, "nonblank": False}),
+
+        _spec("ax06-push-order-invariants", "Push order invariants",
+              "Exercise the surviving order choices: viewport-originated "
+              "writes record before re-assert, selection paths draw "
+              "before recording, drops stay inside field transactions.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 
