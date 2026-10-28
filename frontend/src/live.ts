@@ -1510,6 +1510,29 @@ export class LiveViewer {
         this.applyOwnSelection(this.highlightLoci);
     }
 
+    /** Round-robin index fanning measurement labels out around their anchors. */
+    private measureSeq = 0;
+
+    /** Label placement for one measurement: off-anchor, tethered back.
+     *
+     *  Mol* anchors every label at its geometry (rod midpoint, wedge center), so
+     *  several measurements in one site stack their labels into a single smear.
+     *  Its own callout mechanism — `attachment` pushes the label off the anchor
+     *  in that direction and `tether` draws the leader triangle back — cycles
+     *  through the compass so neighboring labels fan out instead of stacking.
+     */
+    private measureLabelParams() {
+        const ATTACHMENTS = [
+            'top-left', 'top-center', 'top-right', 'middle-right',
+            'bottom-right', 'bottom-center', 'bottom-left', 'middle-left',
+        ] as const;
+        return {
+            attachment: ATTACHMENTS[this.measureSeq++ % ATTACHMENTS.length],
+            tether: true,
+            tetherLength: 1.4,
+        };
+    }
+
     /**
      * Add a measurement primitive from atom-index groups. Mol*'s measurement
      * manager builds these from position-independent bundles that depend on the
@@ -1529,24 +1552,27 @@ export class LiveViewer {
         const loci = decoded.groups.map((g) => lociFromElementIndices(structure, g));
         const m = this.plugin.managers.structure.measurement;
         const opacity = decoded.options.opacity ?? 0.35;
-        const withText = <T extends string>(base: T[]): T[] => (decoded.options.label === false ? base : ([...base, 'text'] as T[]));
+        const labeled = decoded.options.label !== false;
+        const withText = <T extends string>(base: T[]): T[] => (labeled ? ([...base, 'text'] as T[]) : base);
+        const labelParams = labeled ? this.measureLabelParams() : {};
         let res: any;
         if (decoded.kind === 'distance') {
             res = await m.addDistance(loci[0], loci[1], {
-                visualParams: { visuals: withText(['lines']) as any },
+                visualParams: { visuals: withText(['lines']) as any, ...labelParams },
             });
         } else if (decoded.kind === 'angle') {
             res = await m.addAngle(loci[0], loci[1], loci[2], {
-                visualParams: { visuals: withText(['vectors', 'sector', 'arc']) as any, sectorOpacity: opacity },
+                visualParams: { visuals: withText(['vectors', 'sector', 'arc']) as any, sectorOpacity: opacity, ...labelParams },
             });
         } else if (decoded.kind === 'dihedral') {
             res = await m.addDihedral(loci[0], loci[1], loci[2], loci[3], {
-                visualParams: { visuals: withText(['vectors', 'extenders', 'connector', 'sector']) as any, sectorOpacity: opacity },
+                visualParams: { visuals: withText(['vectors', 'extenders', 'connector', 'sector']) as any, sectorOpacity: opacity, ...labelParams },
             });
         } else {
             res = await m.addLabel(loci[0], { visualParams: { customText: decoded.options.text ?? '' } });
         }
         if (res?.selection) this.primitives.set(decoded.id, res.selection);
+        else console.warn(`pxviewer: measurement ${decoded.kind} ${decoded.id} built no representation`);
     }
 
     /** Remove a single primitive by id. */
@@ -1560,6 +1586,7 @@ export class LiveViewer {
 
     /** Remove all primitives. */
     async clearPrimitives() {
+        this.measureSeq = 0;
         for (const id of Array.from(this.primitives.keys())) await this.removePrimitive(id);
     }
 
@@ -4431,7 +4458,15 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                 // A throttled RAF (hidden tab, headless) must not stall the answer.
                 setTimeout(finish, 400);
             });
-            dataUri = await plugin.helpers.viewportScreenshot?.getImageDataUri();
+            // The capture itself can wedge (a renderer that never rasterizes
+            // leaves getImageDataUri pending forever) — race it against the
+            // same bound so the answer always goes back.
+            dataUri = await Promise.race<string | undefined>([
+                plugin.helpers.viewportScreenshot?.getImageDataUri() ?? Promise.resolve(undefined),
+                new Promise<undefined>((_, reject) =>
+                    setTimeout(() => reject(new Error('screenshot capture timed out')),
+                               Math.max(deadline - performance.now(), 5000))),
+            ]);
         } catch (e) {
             error = String(e);
         }
