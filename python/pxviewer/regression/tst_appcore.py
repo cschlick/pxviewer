@@ -1555,11 +1555,13 @@ def exercise_saved_view_boundaries_are_transactional():
             for bundle_data in ("yes", 1, 0, None):
                 with raises(ValueError):
                     viewstate.save_view(app, root / "bad", bundle_data=bundle_data)
-            for path in (None, 3, True, "", root, root / "missing" / "view",
-                         str(root / "has\0nul")):
+            for path in (None, 3, True, "", "   ", root,
+                         root / "missing" / "view", str(root / "has\0nul"),
+                         root / "   "):
                 with raises(ValueError):
                     viewstate.save_view(app, path)
             assert not (root / "missing").exists()
+            assert not Path("   .pxview.json").exists()
 
             good = root / "scene"
             doc = viewstate.save_view(app, good, bundle_data=False)

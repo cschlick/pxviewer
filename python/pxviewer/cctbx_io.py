@@ -66,7 +66,7 @@ def _normalized_filesystem_path(path: Any, label: str) -> Path:
         raise ValueError(f"{label} must be a filesystem path, got {path!r}") from exc
     if not isinstance(raw, str):
         raise ValueError(f"{label} must be a text filesystem path, got {path!r}")
-    if not raw:
+    if not raw or not raw.strip():
         raise ValueError(f"{label} must not be empty")
     if "\0" in raw:
         raise ValueError(f"{label} contains an embedded NUL byte")
@@ -84,7 +84,7 @@ def _normalized_input_path(path: Any, label: str) -> Path:
 def _normalized_output_path(path: Any, label: str) -> Path:
     """A caller-supplied file that can be opened without an ``open`` surprise."""
     target = _normalized_filesystem_path(path, label)
-    if not target.name:
+    if not target.name or not target.name.strip():
         raise ValueError(f"{label} needs a file name")
     if target.is_dir():
         raise ValueError(f"{label} is a directory: {target}")

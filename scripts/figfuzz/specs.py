@@ -2562,6 +2562,30 @@ def corpus(data_dir, seed=0):
               "save_view must poll until the camera validates AND reports "
               "transitioning: false, then refuse when it never settles.",
               expect={"models": 0, "nonblank": False}),
+
+        # -- round 49: whitespace paths through the cctbx_io validators ---
+        _spec("bb01-cctbx-io-whitespace-paths", "cctbx_io whitespace paths",
+              "cctbx_io._normalized_filesystem_path/_normalized_output_path "
+              "are a stale, weaker copy of appcore's validators — the az01 "
+              "fix hardened appcore's twin but not this one, so "
+              "viewstate.save_view('   ') planted '   .pxview.json' in the "
+              "working directory and whitespace input paths parsed through. "
+              "Probe '   ', '<dir>/   ', and tab-only paths through every "
+              "cctbx_io consumer (save_view, load_view, read_model, "
+              "write_model_with_attributes) — none may reach open().",
+              expect={"models": 0, "nonblank": False}),
+
+        # -- round 49: concurrent ligand fits race the cwd sandbox --------
+        _spec("bb02-ligand-fit-cwd-race", "Ligand fit cwd race",
+              "ligands.fit_into_density sandboxes explode_and_refine's "
+              "scratch PDBs with a process-global os.chdir, but fits run on "
+              "background job threads — concurrent fits interleave so one "
+              "fit's cwd restore fires while another is still writing, and "
+              "merged.pdb lands in the user's working directory. The chdir "
+              "window must be serialized. Fire two overlapping "
+              "fit_into_density calls and confirm no scratch files escape "
+              "the pxviewer-ligand temp dirs and cwd is restored after.",
+              expect={"models": 0, "nonblank": False}),
     ]
     return specs
 

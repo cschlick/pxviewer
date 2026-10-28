@@ -20,12 +20,19 @@ import math
 import os
 import shutil
 import tempfile
+import threading
 from collections.abc import Mapping
 from typing import Any, List, Optional, Tuple
 
 import numpy as np
 
 from .cctbx_io import _require_interface
+
+
+# os.chdir is process-global, and explode_and_refine calls can overlap on
+# background job threads. Without this lock one fit's cwd restore can fire
+# while another is still writing, so its scratch PDBs land in the user's cwd.
+_EAR_CWD_LOCK = threading.Lock()
 
 __all__ = ["available", "ideal_atoms", "build_ligand_model",
            "build_ligand_from_smiles", "restraints_cif_text", "coarse_orient",
@@ -702,30 +709,32 @@ def fit_into_density(model: Any, map_data: Any, *, resolution: float = 3.0,
     from mmtbx.refinement.real_space import explode_and_refine
 
     # explode_and_refine writes scratch PDBs (merged.pdb, …) to the current directory, so
-    # run it in a throwaway temp dir. The app's own file I/O uses absolute paths, so the
-    # process-wide chdir does not disturb it, and the result is read from memory below.
-    cwd = os.getcwd()
+    # run it in a throwaway temp dir, with the chdir serialized across fits. The app's
+    # own file I/O uses absolute paths, so the process-wide chdir does not disturb it,
+    # and the result is read from memory below.
     tmp = tempfile.mkdtemp(prefix="pxviewer-ligand-")
-    try:
-        os.chdir(tmp)
-        ear = explode_and_refine.run(
-            xray_structure=xray_structure,
-            pdb_hierarchy=hierarchy,
-            map_data=map_data,
-            restraints_manager=restraints,
-            resolution=resolution,
-            number_of_trials=number_of_trials,
-            nproc=nproc,
-            # Keep the single best-by-correlation trial. The default "merge_models"
-            # scoring averages the ensemble, and its merge step is broken under Python 3
-            # in this mmtbx (an uncomparable-object sort); "cc" takes the best pose, which
-            # is what a ligand fit wants anyway.
-            score_method=["cc"],
-            show=False,
-            log=None)
-    finally:
-        os.chdir(cwd)
-        shutil.rmtree(tmp, ignore_errors=True)
+    with _EAR_CWD_LOCK:
+        cwd = os.getcwd()
+        try:
+            os.chdir(tmp)
+            ear = explode_and_refine.run(
+                xray_structure=xray_structure,
+                pdb_hierarchy=hierarchy,
+                map_data=map_data,
+                restraints_manager=restraints,
+                resolution=resolution,
+                number_of_trials=number_of_trials,
+                nproc=nproc,
+                # Keep the single best-by-correlation trial. The default "merge_models"
+                # scoring averages the ensemble, and its merge step is broken under
+                # Python 3 in this mmtbx (an uncomparable-object sort); "cc" takes the
+                # best pose, which is what a ligand fit wants anyway.
+                score_method=["cc"],
+                show=False,
+                log=None)
+        finally:
+            os.chdir(cwd)
+            shutil.rmtree(tmp, ignore_errors=True)
     ear_xray = _require_interface(
         getattr(ear, "xray_structure", None), ("sites_cart",),
         "ligand fit result")

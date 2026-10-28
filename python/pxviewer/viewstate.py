@@ -122,9 +122,11 @@ def save_view(app, path, *, bundle_data: bool = True) -> dict:
     path = _normalized_filesystem_path(path, "view path")
     if path.is_dir():
         raise ValueError(f"view path is a directory: {path}")
+    # Before the suffix, not after: 'dir/   ' must be refused on its own
+    # name, not waved through once it reads '   .pxview.json'.
+    path = _normalized_output_path(path, "view path")
     if not str(path).endswith(".json"):
         path = path.with_suffix(VIEW_SUFFIX)
-    path = _normalized_output_path(path, "view path")
     data_dir = _data_dir(path)
     if data_dir.exists() and not data_dir.is_dir():
         raise ValueError(f"view data path is not a directory: {data_dir}")

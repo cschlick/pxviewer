@@ -164,6 +164,68 @@ def exercise_ligand_fit_and_restraint_boundaries():
     assert model.get_restraint_objects() in (None, [])
 
 
+def exercise_concurrent_fits_share_the_cwd_sandbox():
+    """Two overlapping fits must not race the process-global chdir: without the
+    fit-side lock, one fit's cwd restore fires while the other still writes, so
+    its scratch PDBs (merged.pdb) land in the user's directory."""
+    if not _restraints_ready():
+        print("  skipping: rdkit / monomer library not available")
+        return
+    import os
+    import tempfile
+    import threading
+    import time
+    import types
+
+    from mmtbx.refinement.real_space import explode_and_refine
+
+    with tempfile.TemporaryDirectory() as home:
+        before = os.getcwd()
+        os.chdir(home)
+        try:
+            model_a = ligands.build_ligand_model("GOL", (0, 0, 0))
+            model_b = ligands.build_ligand_model("GOL", (10, 10, 10))
+            xrs = model_a.get_xray_structure()
+            map_data = xrs.structure_factors(d_min=2.0).f_calc().fft_map(
+                resolution_factor=0.25).real_map_unpadded()
+
+            # A faithful stand-in: hold whatever cwd it inherits for a beat,
+            # then drop scratch exactly like mmtbx does — slow enough that two
+            # unsynchronized fits would overlap inside and outside the sandbox.
+            written = []
+            real_run = explode_and_refine.run
+            def fake_run(**kwargs):
+                time.sleep(0.4)
+                scratch = os.path.join(os.getcwd(), "merged.pdb")
+                with open(scratch, "w") as fh:
+                    fh.write("scratch")
+                written.append(scratch)
+                return types.SimpleNamespace(
+                    xray_structure=kwargs["xray_structure"])
+            explode_and_refine.run = fake_run
+            try:
+                results, errors = [], []
+                threads = [threading.Thread(
+                    target=lambda m=m: results.append(
+                        ligands.fit_into_density(
+                            m, map_data, number_of_trials=1)),
+                    daemon=True)
+                    for m in (model_a, model_b)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            finally:
+                explode_and_refine.run = real_run
+            assert not errors
+            assert len(results) == 2
+            assert len(written) == 2
+            assert all("pxviewer-ligand-" in p for p in written)
+            assert not os.path.exists(os.path.join(home, "merged.pdb"))
+        finally:
+            os.chdir(before)
+
+
 def exercise_ligand_collaborator_results_validate_before_expensive_work():
     """Malformed model, hierarchy, map and selected-model results fail as
     ValueError before scoring, pdb_interpretation or rdkit gets them."""
