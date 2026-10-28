@@ -56,6 +56,36 @@ def exercise_metadata_from_a_map_manager():
     assert vol.suggested_iso() > 0
 
 
+def exercise_the_opening_contour_is_a_guess_not_a_constant():
+    """suggested_iso derives the level that leaves a small share of voxels
+    above it — a noise map lands near the classic ~1.6 sigma, a blob-dominated
+    map tightens until the surface hugs the dense core instead of hiding
+    whatever was loaded with it as an opaque ball, and a flat grid falls back
+    to the constant (figfuzz fig3)."""
+    from pxviewer.volume_io import DEFAULT_ISO_SIGMA
+
+    rng = np.random.default_rng(7)
+    noise = rng.normal(0.0, 1.0, (60, 60, 60)).astype(np.float32)
+    noise_sigma = VolumeData.from_numpy(noise).suggested_iso()
+    # N(0,1): the 95th percentile sits at ~1.64 sigma
+    assert 1.2 < noise_sigma < 2.2, noise_sigma
+
+    # One broad smooth mass over noise: a fixed sigma opens as an
+    # everything-ball; the guess must tighten until only the dense core shows.
+    x, y, z = np.meshgrid(*[np.linspace(-1, 1, 40)] * 3, indexing="ij")
+    blob = (np.exp(-(x ** 2 + y ** 2 + z ** 2) * 2.0) * 5.0
+            + rng.normal(0, 0.02, x.shape)).astype(np.float32)
+    blob_sigma = VolumeData.from_numpy(blob).suggested_iso()
+    assert blob_sigma > noise_sigma, (blob_sigma, noise_sigma)
+    # and the suggested level must actually cut a contour, not empty the map
+    st = blob.astype(np.float64)
+    level = st.mean() + blob_sigma * st.std()
+    assert blob.min() < level < blob.max()
+
+    flat = VolumeData.from_numpy(np.ones((10, 10, 10), dtype=np.float32))
+    assert flat.suggested_iso() == DEFAULT_ISO_SIGMA
+
+
 def exercise_trimmed_slices_to_the_density():
     """A masked display map is exactly zero outside the mask, so slicing it to
     its nonzero voxels loses nothing — and tightens the grid extent the

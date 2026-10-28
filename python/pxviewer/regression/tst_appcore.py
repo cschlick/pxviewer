@@ -318,6 +318,25 @@ def exercise_measure_and_edit_take_explicit_atoms():
         measured = app.measure_selection("distance", atoms=[0, 1])
         assert measured["kind"] == "distance"
         assert measured["unit"] == "Å" and isinstance(measured["value"], float)
+        # A measurement on a cartoon model shows just the anchors it marks —
+        # a ball-and-stick layer on the touched residues — not an all-atom
+        # takeover of the ribbon (figfuzz fig2).
+        app.set_model_representation(mid, "cartoon")
+        entry = app._model_entry(mid)
+        session = entry["session"]
+        app.measure_selection("distance", atoms=[0, 1])
+        assert entry["rep"] == "cartoon", entry["rep"]
+        assert "measure-anchors" in session._representations
+        anchors = entry["_measure_anchor_iseqs"]
+        assert {0, 1} <= anchors
+        assert len(anchors) < session.model.get_sites_cart().size()
+        # a second measure reuses the one layer rather than stacking
+        app.measure_selection("angle", atoms=[0, 1, 2])
+        assert sum(1 for r in session._representations
+                   if r == "measure-anchors") == 1
+        app.clear_measurements()
+        assert "measure-anchors" not in session._representations
+        assert "_measure_anchor_iseqs" not in entry
         # vertex order is semantic: the same three atoms in two orders give
         # the angles at DIFFERENT vertices, not the sorted-index answer twice
         a = app.measure_selection("angle", atoms=[0, 1, 2])["value"]

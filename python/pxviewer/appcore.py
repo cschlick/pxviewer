@@ -3326,7 +3326,7 @@ class AppCore:
                     "or pass atoms=[...]")
             raise ValueError(
                 f"{kind} needs exactly {need} atoms (have {len(atoms)}){hint}")
-        self.ensure_atoms_shown()  # the measurement marks atoms — show them under the ribbon
+        self._show_measure_anchors(session, atoms)
         if kind == "distance":
             session.add_distance(atoms[0], atoms[1])
         elif kind == "angle":
@@ -3373,6 +3373,36 @@ class AppCore:
         session = self.active_model_session()
         if session is not None:
             session.clear_primitives()
+        entry = self._model_entry(self._active_model_id)
+        if (entry is not None and session is not None
+                and entry.pop("_measure_anchor_iseqs", None)
+                and "measure-anchors" in session._representations):
+            session.remove_representation("measure-anchors")
+
+
+    def _show_measure_anchors(self, session, atoms: list) -> None:
+        """Show just the atoms a measurement marks — a ball-and-stick layer on
+        their residues — instead of undressing the whole ribbon the way
+        :meth:`ensure_atoms_shown` does. A label needs its anchors drawn; the
+        rest of the cartoon is the figure (figfuzz fig2: one distance on a
+        ribbon model used to explode the display into all-atom sticks).
+        Only needed while the model draws a cartoon — any atom-resolution rep
+        already shows the anchors. Successive measures reuse the one layer."""
+        entry = self._model_entry(self._active_model_id)
+        if entry is None or entry.get("rep") != "cartoon":
+            return
+        shown = set(entry.get("_measure_anchor_iseqs") or ())
+        hierarchy_atoms = list(session.model.get_hierarchy().atoms())
+        for i in atoms:
+            residue = hierarchy_atoms[i].parent().parent()
+            shown.update(a.i_seq for a in residue.atoms())
+        entry["_measure_anchor_iseqs"] = shown
+        # One fixed id: a second measurement replaces the layer rather than
+        # stacking another one on top of it.
+        if "measure-anchors" in session._representations:
+            session.remove_representation("measure-anchors")
+        session.add_representation(
+            "ball_and_stick", on=sorted(shown), id="measure-anchors")
 
 
     def _clashes_work(self, name: str, src_mid, analysis) -> None:

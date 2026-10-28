@@ -4329,6 +4329,8 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
     let chainBusyLabel: string | null = null;
     let chainStallTimer: ReturnType<typeof setTimeout> | null = null;
     const STALL_WARN_MS = 5000;
+    // How long a screenshot waits for quiet before it just captures what exists.
+    const SCREENSHOT_SETTLE_MS = 10000;
     const serializeApply = (work: () => Promise<void> | void, label = 'work'): Promise<void> => {
         chainPending++;
         applyChain = applyChain.then(() => {
@@ -4380,6 +4382,60 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                 await serializeApply(() => apply(target), 'latest:' + key);
             }
         })();
+    };
+
+    // A screenshot means "everything sent so far, drawn" — and it is itself just
+    // another message, so it cannot ride the apply chain it must wait on (a
+    // chain item that awaits the chain is a deadlock). Instead it waits OFF the
+    // chain until the chain's tail stops growing AND no latest-wins pump has a
+    // target outstanding — those pumps enqueue their real work while their
+    // handler runs, so a screenshot that merely queued behind 'msg:volume_iso'
+    // would still capture the map BEFORE the level it was told to show
+    // (figfuzz fig1: 'set iso; screenshot' returned the old surface). A camera
+    // tween gets the same courtesy, and one rendered frame, since a committed
+    // state is not yet a rasterized frame. Bounded: a stalled chain already
+    // reports itself via 'chain-stall'; past the deadline we capture what
+    // exists rather than hang the caller.
+    const answerScreenshot = async (msg: any) => {
+        const deadline = performance.now() + SCREENSHOT_SETTLE_MS;
+        let dataUri: string | undefined;
+        let error: string | undefined;
+        try {
+            for (;;) {
+                const tail = applyChain;
+                const remain = deadline - performance.now();
+                if (remain <= 0) break;
+                // Race the wait: a stalled chain item cannot hang the answer.
+                await Promise.race([tail, new Promise(r => setTimeout(r, Math.min(remain, 1000)))]);
+                // Quiet means more than an empty chain: while a topology build
+                // runs, every viewer-bound message waits in pendingControl and
+                // the deferred binary payloads sit in their own slots — real
+                // work the chain tail cannot see (figfuzz fig1b: a screenshot
+                // taken mid-build caught measurement labels on a white void —
+                // the primitives had queued but the model's reps never got to).
+                const quiet = applyChain === tail
+                    && latestTargets.size === 0 && latestRunning.size === 0
+                    && !building && pendingControl.length === 0
+                    && pendingDots.length === 0 && pendingMapBox === null
+                    && pendingHotspotVolume === null && pendingLocalres === null;
+                if (quiet) break;
+            }
+            const cam: any = plugin.canvas3d?.camera;
+            while (cam?.transition?.inTransition && performance.now() < deadline)
+                await new Promise(r => setTimeout(r, 50));
+            await new Promise<void>(resolve => {
+                let done = false;
+                const finish = () => { if (!done) { done = true; resolve(); } };
+                try { (plugin.canvas3d as any)?.requestDraw?.(); } catch { /* capture anyway */ }
+                requestAnimationFrame(() => requestAnimationFrame(finish));
+                // A throttled RAF (hidden tab, headless) must not stall the answer.
+                setTimeout(finish, 400);
+            });
+            dataUri = await plugin.helpers.viewportScreenshot?.getImageDataUri();
+        } catch (e) {
+            error = String(e);
+        }
+        ws.send(JSON.stringify({ type: 'screenshot-result', reqId: msg.reqId, dataUri, error }));
     };
 
     // Volumes clipped by this connection (models carry their own slab on the viewer).
@@ -5199,6 +5255,12 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                     busyMs: chainBusySince === null ? 0 : Math.round(performance.now() - chainBusySince),
                     viewer: !!viewer,
                 }));
+                return;
+            }
+            // A screenshot waits on the chain, so it cannot queue on it: answered
+            // off-chain once the work it was sent after has actually drawn.
+            if (msg.type === 'screenshot') {
+                void answerScreenshot(msg);
                 return;
             }
             await serializeApply(() => handleControlMessage(msg), 'msg:' + msg.type);

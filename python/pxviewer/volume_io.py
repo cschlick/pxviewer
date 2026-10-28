@@ -34,6 +34,14 @@ from .cctbx_io import (ModelData, _normalized_input_path,
 # default for both cryo-EM and crystallographic maps.
 DEFAULT_ISO_SIGMA = 1.5
 
+# Opening-contour guess (see VolumeData.suggested_iso): the share of voxels the
+# surface may enclose, the histogram subsample cap, and the sigma clamp on the
+# derived level.
+_ISO_GUESS_FRACTION = 0.95
+_ISO_GUESS_SAMPLES = 2_000_000
+_ISO_GUESS_MIN_SIGMA = 0.5
+_ISO_GUESS_MAX_SIGMA = 10.0
+
 
 def _finite_number(value: Any, label: str) -> float:
     if isinstance(value, (bool, np.bool_, str, bytes)):
@@ -433,8 +441,29 @@ class VolumeData:
         return {"min": float(a.min()), "max": float(a.max()), "mean": float(a.mean()), "std": float(a.std())}
 
     def suggested_iso(self) -> float:
-        """A reasonable default isosurface level, in sigma (relative)."""
-        return DEFAULT_ISO_SIGMA
+        """A reasonable opening isosurface level, in sigma (relative).
+
+        Not a constant: the level that leaves only a small share of the grid
+        above it. A Gaussian-noise map lands at ~1.6σ — the classic default —
+        while a map whose bulk is one smooth mass tightens until the contour
+        hugs its densest core instead of hiding, as an opaque ball, whatever
+        the map was loaded with (figfuzz fig3: every model+map load opened as
+        an everything-swallowing sphere at 1.5σ). Flat or degenerate grids
+        keep the constant."""
+        a = self.array
+        if a.size == 0:
+            return DEFAULT_ISO_SIGMA
+        step = max(1, a.size // _ISO_GUESS_SAMPLES)
+        sample = np.asarray(a.ravel()[::step], dtype=np.float64)
+        sd = float(sample.std())
+        if not np.isfinite(sd) or sd <= 0.0:
+            return DEFAULT_ISO_SIGMA
+        level = float(np.quantile(sample, _ISO_GUESS_FRACTION))
+        sigma = (level - float(sample.mean())) / sd
+        if not np.isfinite(sigma):
+            return DEFAULT_ISO_SIGMA
+        return float(min(max(sigma, _ISO_GUESS_MIN_SIGMA),
+                         _ISO_GUESS_MAX_SIGMA))
 
     # -- output ----------------------------------------------------------
 
