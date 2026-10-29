@@ -1169,6 +1169,22 @@ export class LiveViewer {
     }
 
     /**
+     * Pull every pending streamed target into the displayed conformation and
+     * commit it, as the smoothing loop would eventually — but now.
+     *
+     * Streamed frames glide (SMOOTH_TAU_S): a big push takes seconds to settle.
+     * A bounds read in that window — reset-view's scene sphere, a focus loci
+     * sphere built from the current structure — measures where the atoms are
+     * still travelling from, and frames the wrong box (figfuzz b8-diptych:
+     * a pushed copy reset-framed where it used to sit, half out of view).
+     */
+    async snapToTargets() {
+        if (!this.tx) return;
+        this.cx.set(this.tx); this.cy.set(this.ty); this.cz.set(this.tz);
+        await this.scheduleCommit();
+    }
+
+    /**
      * Commit the held conformation, coalescing bursts: while one commit is in flight,
      * further frames only mark it dirty, and a single follow-up commit picks up whatever
      * the conformation has become.
@@ -4322,6 +4338,22 @@ export interface LiveConnectionHandle {
     close(): void;
 }
 
+// Every model session opens its own connection and builds its own LiveViewer,
+// each with its own smoothing targets. Scene-wide bounds reads — reset-view's
+// bounding sphere — span all of them, so a control message arriving on one
+// connection must be able to land every viewer's streamed frame, not just its
+// own (figfuzz b8-diptych: two displaced models, one framed mid-glide).
+const liveViewers = new Set<LiveViewer>();
+
+// The apply chain is page-global on purpose: every model session opens its own
+// connection, and each serializes its own work — but the Mol* state tree is
+// shared, so two per-connection chains would interleave state updates exactly
+// the way a single unsynchronized page did: one connection deleting nodes the
+// other's in-flight update still references ("Node 'X' is not present in the
+// tree" in multi-model scenes). Serialization, and hence in-order application,
+// only holds if all connections queue on the same promise.
+let applyChain: Promise<void> = Promise.resolve();
+
 /**
  * Connect to a pxviewer `LiveSession` WebSocket, build the viewer from the
  * topology message, and drive it from streamed frames. Pick events are sent back.
@@ -4378,8 +4410,8 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
     // must call further updates directly, never enqueue-and-await them -- that is a
     // deadlock; and coordinate frames plus the live map box stay OUT of the chain --
     // they are latest-wins by design (targets + pumpLiveBox) and must never queue
-    // behind a slow rebuild.
-    let applyChain: Promise<void> = Promise.resolve();
+    // behind a slow rebuild. The chain itself is module scope, shared by every
+    // model's connection — see the declaration above connectLive.
     // Chain health, so a stalled item is visible instead of silently swallowing every
     // message queued behind it (screenshots included). `busy` names the item currently
     // holding the chain and `pending` counts what is queued behind it; a stall sends a
@@ -4412,7 +4444,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                 chainBusySince = null;
                 chainBusyLabel = null;
             });
-        }).catch((e) => console.warn('pxviewer: applying a viewer update failed:', e));
+        }).catch((e) => console.warn(`pxviewer: applying ${label} failed:`, e?.stack || e));
         return applyChain;
     };
 
@@ -4752,6 +4784,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
         console.error('pxviewer live WebSocket error for', url, err);
     };
     ws.onclose = (ev) => {
+        if (viewer) liveViewers.delete(viewer);
         if (!ev.wasClean) {
             console.error('pxviewer live WebSocket closed unexpectedly:', ev.code, ev.reason);
         }
@@ -4826,6 +4859,13 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
 
     const handleControlMessage = async (msg: any) => {
             if (msg.type === 'reset-view') {
+                // A streamed frame still gliding toward its target has to land
+                // before the scene sphere is measured, or a just-pushed model
+                // frames where it used to sit (figfuzz b8-diptych). Every model
+                // has its own viewer — snap them all, not only this session's.
+                for (const v of liveViewers) await v.snapToTargets();
+                plugin.canvas3d?.requestDraw();
+                await new Promise(r => setTimeout(r, 40));  // boundingSphere refreshes on the draw
                 plugin.managers.camera.reset();  // reframe the whole scene, default orientation
             } else if (msg.type === 'zoom' && finiteNumber(msg.factor) && msg.factor > 0) {
                 // Step the camera along its own view direction, keeping the target and
@@ -5250,6 +5290,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                 if (msg.frame !== undefined && typeof msg.frame !== 'boolean') return;
                 const indices = decodeIndexSet(msg.atoms, viewer.atomCount() - 1);
                 if (indices === undefined) return;
+                await viewer.snapToTargets();  // focus the settled positions, not mid-glide
                 viewer.focusIndices(indices, {
                     distance: msg.distance,
                     frame: msg.frame === true,
@@ -5351,6 +5392,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                 console.warn('pxviewer: malformed live topology ignored:', error);
                 return;
             }
+            liveViewers.add(viewer);
             viewer.serialize = serializeApply;  // subscription-driven work joins the apply chain
             viewer.onSelectionChange = (indices) => ws.send(JSON.stringify({ type: 'mouse-selection', indices }));
             (window as any).__isoApplied = () => isoApplied;
