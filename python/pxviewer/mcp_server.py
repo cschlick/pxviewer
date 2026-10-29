@@ -620,6 +620,7 @@ def _make_server():
         state = await _qt(work)
         jobs = app.job_state()
         state["busy"] = jobs["busy"]
+        state["pending"] = jobs["pending"]
         state["job_errors"] = jobs["errors"]
         kernel = app._kernel
         state["kernel"] = ({"connection_file": kernel.connection_file}

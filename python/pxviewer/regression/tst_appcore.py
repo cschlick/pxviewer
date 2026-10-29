@@ -149,7 +149,7 @@ def exercise_load_select_describe_without_a_viewer():
                                    focus=False, clip=False)
         description = app.selection_description()
         assert "5 residues" in description or "43 atoms" in description, description
-        assert app.job_state() == {"busy": [], "errors": []}
+        assert app.job_state() == {"busy": [], "pending": 0, "errors": []}
     finally:
         app.stop()
 
@@ -291,6 +291,25 @@ def exercise_lifecycle_jobs_validate_and_fail_atomic():
         assert state["busy"] == []
         assert state["errors"][-1]["name"] == "bad"
         assert "worker exploded" in state["errors"][-1]["error"]
+
+        # A callback queued on the GUI thread counts in job_state until it
+        # actually runs — busy alone can read idle while a marshalled
+        # add_on_main is still in flight (figfuzz b6).
+        from PySide6.QtCore import QCoreApplication
+
+        posted = threading.Event()
+        ran = threading.Event()
+        def post_from_worker():
+            posted.wait(5.0)
+            app._post_main(ran.set)
+        t = threading.Thread(target=post_from_worker, daemon=True)
+        t.start()
+        posted.set()
+        t.join(5.0)
+        assert app.job_state()["pending"] == 1
+        QCoreApplication.processEvents()
+        assert app.job_state()["pending"] == 0
+        assert ran.is_set()
     finally:
         app.stop()
 

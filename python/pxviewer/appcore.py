@@ -618,6 +618,12 @@ class AppCore:
         # it up until the last one finishes.
         self._busy_labels: list = []
         self._busy_lock = threading.Lock()
+        # GUI callbacks queued via _post_main but not yet run — a worker's busy
+        # label clears when it returns, while its marshalled add_on_main is still
+        # queued, so an agent polling job_state().busy and then reading the object
+        # lists could miss the just-arrived object (figfuzz b6). Counted so the
+        # window is visible in job_state.
+        self._pending_main = 0
         # Recent background-job failures: an agent driving over MCP cannot see
         # the _warn flash, so the last few are kept here for status() to report.
         self._job_errors: list = []
@@ -970,6 +976,28 @@ class AppCore:
             raise
 
 
+    def _post_main(self, fn) -> None:
+        """Queue ``fn`` on the GUI thread, counted until it actually runs.
+
+        ``run_on_main.emit`` is fire-and-forget: the worker that emitted it
+        finishes (and drops its busy label) while the callback is still queued,
+        so ``job_state`` could report idle with the job's effect — a new model,
+        a swapped map — not yet landed. ``pending`` in :meth:`job_state` covers
+        that window; a caller waiting for settled state checks both are empty.
+        """
+        with self._busy_lock:
+            self._pending_main += 1
+
+        def run_and_release() -> None:
+            try:
+                fn()
+            finally:
+                with self._busy_lock:
+                    self._pending_main -= 1
+
+        self.bridge.run_on_main.emit(run_and_release)
+
+
     def _report_callback_error(self, name: str, label: str, exc: Exception) -> None:
         """Record a failure that happened inside a GUI-thread slot.
 
@@ -1045,9 +1073,16 @@ class AppCore:
     def job_state(self) -> dict:
         """Background work as an agent sees it: what is running and what just
         failed. A fetch that timed out or a validation that never landed is
-        answered here, not guessed at from the object lists."""
+        answered here, not guessed at from the object lists.
+
+        ``busy`` holds the worker-side labels; ``pending`` counts callbacks
+        queued on the GUI thread that have not run yet — a job whose effect
+        lands on the main thread (a placed ligand, a swapped map) can show an
+        empty ``busy`` with ``pending`` still nonzero. Waiting for settled
+        state means both are empty."""
         with self._busy_lock:
             return {"busy": list(self._busy_labels),
+                    "pending": self._pending_main,
                     "errors": list(self._job_errors)}
 
 
@@ -1080,7 +1115,7 @@ class AppCore:
         # sites when the geometry was last built — stale the moment atoms move too.
         mid = entry.get("id")
         if mid is not None:
-            self.bridge.run_on_main.emit(self._guarded_gui_call(
+            self._post_main(self._guarded_gui_call(
                 "pxviewer-controls", "Updating controls after the move",
                 lambda mid=mid: self._controls._coordinates_moved(mid)))
 
@@ -2566,7 +2601,7 @@ class AppCore:
                     self._report_callback_error(
                         "pxviewer-qscore", "Q-score", exc)
 
-            self.bridge.run_on_main.emit(apply_on_main)
+            self._post_main(apply_on_main)
 
         self.run_background(work, name="pxviewer-qscore", label="Computing Q-score")
 
@@ -2656,7 +2691,7 @@ class AppCore:
                     self._report_callback_error(
                         "pxviewer-mapcc", "Map-model CC", exc)
 
-            self.bridge.run_on_main.emit(apply_on_main)
+            self._post_main(apply_on_main)
 
         self.run_background(work, name="pxviewer-mapcc", label="Computing map-model CC")
 
@@ -2758,7 +2793,7 @@ class AppCore:
                 self._report_callback_error(
                     "pxviewer-hotspots", "Finding hotspots", exc)
 
-        self.bridge.run_on_main.emit(apply_on_main)
+        self._post_main(apply_on_main)
 
 
     def _populate_validation_from_analysis(self, mid: str, model, analysis) -> None:
@@ -3477,7 +3512,7 @@ class AppCore:
             finally:
                 ready.set()
 
-        self.bridge.run_on_main.emit(add_on_main)
+        self._post_main(add_on_main)
         ready.wait()
         if box.get("error") is not None:
             raise box["error"]
@@ -4279,7 +4314,7 @@ class AppCore:
                     + (" and fitted into density" if map_data is not None else "")
                     + f" at ({position[0]:.1f}, {position[1]:.1f}, {position[2]:.1f})")
 
-            self.bridge.run_on_main.emit(add_on_main)
+            self._post_main(add_on_main)
 
         self.run_background(work, name="pxviewer-ligand", label="Building ligand")
 
@@ -4572,7 +4607,7 @@ class AppCore:
             return  # the model was removed mid-drag; there is nothing to re-phase
         if reflections is None:
             return  # nothing phased against this model; there are no maps to bring up to date
-        self.bridge.run_on_main.emit(self._guarded_gui_call(
+        self._post_main(self._guarded_gui_call(
             "pxviewer-maps", "Scheduling a map update",
             lambda rid=reflections["id"]: self._schedule_map_update(rid)))
 
@@ -4730,7 +4765,7 @@ class AppCore:
                 finally:
                     added.set()
 
-            self.bridge.run_on_main.emit(add_on_main)
+            self._post_main(add_on_main)
             added.wait()
 
         self.run_background(work, name="pxviewer-rs-difference",
@@ -4843,7 +4878,7 @@ class AppCore:
             reflections = self.reflections_for_model(entry["id"])
             if reflections is not None:
                 gid = entry.get("group")
-                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                self._post_main(self._guarded_gui_call(
                     "pxviewer-minimize", "Dimming the stale map",
                     lambda gid=gid: self._suppress_static_diff(gid)))
             try:
@@ -4896,7 +4931,7 @@ class AppCore:
                         # silently cleared on the next touch.
                         if reflections is not None:
                             updated_at_hold = True
-                            self.bridge.run_on_main.emit(self._guarded_gui_call(
+                            self._post_main(self._guarded_gui_call(
                                 "pxviewer-minimize", "Re-phasing the maps",
                                 lambda rid=reflections["id"]:
                                 self._update_maps_if_live(rid)))
@@ -4908,7 +4943,7 @@ class AppCore:
                         break
             except Exception as exc:  # pragma: no cover - restraints/runtime errors
                 self._status(f"minimization failed: {exc}")
-                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                self._post_main(self._guarded_gui_call(
                     "pxviewer-minimize", "Restoring the difference map",
                     self._restore_static_diff))
                 return
@@ -4928,11 +4963,11 @@ class AppCore:
             # were. Once per run, never per step — each update is two transforms — and
             # not again if the at-hold update above already re-phased this resting model.
             if reflections is not None and not updated_at_hold:
-                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                self._post_main(self._guarded_gui_call(
                     "pxviewer-minimize", "Re-phasing the maps",
                     lambda rid=reflections["id"]: self._update_maps_if_live(rid)))
             elif reflections is None:
-                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                self._post_main(self._guarded_gui_call(
                     "pxviewer-minimize", "Restoring the difference map",
                     self._restore_static_diff))
 
@@ -6817,7 +6852,7 @@ class AppCore:
             h2 = VolumeData.from_map_file(half2_path)
             res = local_resolution_from_half_maps(h1, h2, full["data"])
 
-            self.bridge.run_on_main.emit(self._guarded_gui_call(
+            self._post_main(self._guarded_gui_call(
                 "pxviewer-localres", "Pinning the resolution map",
                 lambda: self._pin_resolution_map(full_vid, res, color=color)))
 
@@ -6948,7 +6983,7 @@ class AppCore:
                 progress=self._fetch_progress(), reuse_existing=reuse_existing)
             if "model" in paths:
                 model_path = str(paths["model"])
-                self.bridge.run_on_main.emit(self._guarded_gui_call(
+                self._post_main(self._guarded_gui_call(
                     "pxviewer-localres-fetch", "Loading the fetched model",
                     lambda model_path=model_path: self.load_file(model_path)))
 
@@ -7010,7 +7045,7 @@ class AppCore:
                 finally:
                     added.set()
 
-            self.bridge.run_on_main.emit(add_on_main)
+            self._post_main(add_on_main)
             # Hold this worker's busy label until the main-thread add has run: returning
             # now would drop the indicator while the add, the payload stream and the
             # viewport's build are all still ahead -- the reported dead air. By the time
@@ -7570,7 +7605,7 @@ class AppCore:
                     self._report_callback_error(
                         "pxviewer-fetch", "Adding the fetched files", exc)
 
-            self.bridge.run_on_main.emit(add_on_main)
+            self._post_main(add_on_main)
 
         self.run_background(work, name="pxviewer-fetch", label="Fetching")
 
@@ -8171,7 +8206,7 @@ class AppCore:
                     f"{rentry['name']}: R-work {out['r_work']:.4f}, R-free {out['r_free']:.4f}"
                     f" — maps: {', '.join(types)}")
 
-            self.bridge.run_on_main.emit(add_on_main)
+            self._post_main(add_on_main)
 
         self.run_background(work, name="pxviewer-phasing", label="Computing maps")
 
@@ -8392,7 +8427,7 @@ class AppCore:
                     f"{rentry['name']}: R-work {out['r_work']:.4f}, "
                     f"R-free {out['r_free']:.4f} — maps updated")
 
-            self.bridge.run_on_main.emit(swap)
+            self._post_main(swap)
 
         self.run_background(work, name="pxviewer-rephasing", label="Updating maps")
 
@@ -8962,7 +8997,7 @@ class AppCore:
                 finally:
                     added.set()
 
-            self.bridge.run_on_main.emit(add_on_main)
+            self._post_main(add_on_main)
             added.wait()
 
         self.run_background(work, name="pxviewer-fetch-pair",
