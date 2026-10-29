@@ -73,6 +73,7 @@ import re
 import struct
 import threading
 import time
+import warnings
 from http import HTTPStatus
 from collections.abc import Mapping
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, get_args
@@ -2652,11 +2653,19 @@ class LiveSession:
             "dihedral", [a, b, c, d], {"opacity": opacity, "label": label}, id
         )
 
-    def add_label(self, a: Any, text: str, *, id: Optional[str] = None) -> Primitive:
-        """Draw a floating text label at an atom group's position."""
+    def add_label(self, a: Any, text: str, *, size: Optional[float] = None,
+                  id: Optional[str] = None) -> Primitive:
+        """Draw a floating text label at an atom group's position.
+
+        ``size`` overrides the text size in Mol* units (default ~0.5 — labels
+        render at a fixed display size, not scaled by the anchor's radius).
+        """
         if not isinstance(text, str) or not text:
             raise ValueError(f"label text must be a non-empty string, got {text!r}")
-        return self._add_primitive("label", [a], {"text": text}, id)
+        options: dict = {"text": text}
+        if size is not None:
+            options["size"] = _normalized_finite(size, "label size")
+        return self._add_primitive("label", [a], options, id)
 
     def remove_primitive(self, primitive_id: str) -> None:
         """Remove a primitive (angle/distance/dihedral/label) by its id. Thread-safe."""
@@ -2845,6 +2854,19 @@ class LiveSession:
             )
         return _normalized_attribute_values(attribute, self._n_atoms)
 
+    # Theme names a user is likely to reach for in color_by — they are Mol* color
+    # themes, not per-atom attributes, so route them to set_representation.
+    _COLOR_THEME_ALIASES = {
+        "chain": "chain-id",
+        "chain-id": "chain-id",
+        "element": "element-symbol",
+        "element-symbol": "element-symbol",
+        "secondary-structure": "secondary-structure",
+        "residue-name": "residue-name",
+        "sequence-id": "sequence-id",
+        "hydrophobicity": "hydrophobicity",
+    }
+
     def color_by(
         self,
         attribute: Any,
@@ -2872,6 +2894,12 @@ class LiveSession:
         Returns the representation id. The coloring is replayed to late viewers.
         """
         replace = _strict_bool(replace, "color_by replace")
+        if isinstance(attribute, str):
+            theme = self._COLOR_THEME_ALIASES.get(attribute.strip().lower())
+            if theme is not None:
+                # 'chain'/'element'/theme names are Mol* color themes, not scalar
+                # attributes — the rep path is what the caller meant.
+                return self.set_representation(type, color=theme, on=on, id=id)
         values = self._resolve_attribute(attribute)
         if domain is None:
             finite = values[np.isfinite(values)]
@@ -3185,8 +3213,16 @@ class LiveSession:
                 "uniform", _normalized_wire_color(color, "representation color"))
         elif color is not None:
             spec["color"] = color  # a Mol* color theme, e.g. 'element-symbol'
+        on_indices: Optional[List[int]] = None
         if on is not None:
-            spec["on"] = _encode_index_set(self._as_selection(on).indices)
+            on_indices = [int(i) for i in self._as_selection(on).indices]
+            spec["on"] = _encode_index_set(on_indices)
+        if spec["type"] == "cartoon" and not self._selection_has_polymer(on_indices):
+            warnings.warn(
+                "a 'cartoon' representation traces only polymer chains and this "
+                + ("model has none" if on is None else "selection covers none")
+                + " — the representation will draw no geometry",
+                stacklevel=3)
         if opacity is not None:
             spec["opacity"] = _normalized_opacity(opacity, "representation opacity")
         if params:
@@ -3204,6 +3240,33 @@ class LiveSession:
         # frontend built the new nodes. Volume-ref clips re-apply harmlessly.
         for clip in self._clips.values():
             self._send_control(clip)
+
+    def _polymer_atom_mask(self) -> np.ndarray:
+        """Atoms a polymer-grained representation can trace, per ``model_is_polymer``.
+
+        Model-less sessions (from_sites) and models where the residue-class
+        table is missing fall back to the model-level ``polymer`` flag broadcast
+        over all atoms — conservative, i.e. it won't warn about an empty draw it
+        can't disprove."""
+        mask = getattr(self._data, "_polymer_atom_mask_cache", None)
+        if mask is None:
+            if not self._data.polymer:
+                mask = np.zeros(self._n_atoms, dtype=bool)
+            elif self._data.model is not None:
+                from .cctbx_io import model_polymer_atom_mask
+                mask = model_polymer_atom_mask(self._data.model, self._n_atoms)
+            else:
+                mask = np.ones(self._n_atoms, dtype=bool)
+            self._data._polymer_atom_mask_cache = mask
+        return mask
+
+    def _selection_has_polymer(self, indices: Optional[List[int]]) -> bool:
+        mask = self._polymer_atom_mask()
+        if indices is None:
+            return bool(mask.any())
+        if not indices:
+            return False
+        return bool(mask[np.asarray(indices, dtype=np.int64)].any())
 
     def _as_selection(self, spec: Any) -> Selection:
         """Coerce a Selection / index / indices / mask to a Selection.

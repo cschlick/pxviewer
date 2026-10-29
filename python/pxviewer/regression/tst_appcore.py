@@ -564,6 +564,61 @@ def exercise_selection_and_control_boundaries_are_strict():
         app.stop()
 
 
+def exercise_an_interactions_failure_is_reported_not_swallowed():
+    """'No overlay drawn' must not look like 'no contacts found' — a failed send
+    warns, and the recorded flag keeps matching what actually drew."""
+    import warnings
+
+    from pxviewer.appcore import AppCore
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(sample_structure_path())
+        mid = app._models[0]["id"]
+        entry = app._model_entry(mid)
+
+        def fail(visible):
+            raise RuntimeError("boom")
+
+        entry["session"].set_computed_interactions = fail
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            app.set_model_interactions(mid, True)
+        assert any("interactions" in str(w.message) for w in seen), \
+            [str(w.message) for w in seen]
+        assert not entry.get("interactions", False)
+    finally:
+        app.stop()
+
+
+def exercise_probe_channel_toggle_reports_the_drawn_channels():
+    """'Clashes shown' while contacts were already drawn must not read as
+    'clashes only' — the status names every channel actually on."""
+    from pxviewer.appcore import AppCore
+    from pxviewer.live import PROBE_CLASHES, PROBE_CONTACTS
+    from pxviewer.loader import sample_structure_path
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(sample_structure_path())
+        entry = app._model_entry(app._models[0]["id"])
+        status = []
+        app._status = status.append
+        dots = [((0, 0, 0), (0, 0, 0), (0, 255, 0))]
+        entry["probe_dots"] = {PROBE_CONTACTS: dots, PROBE_CLASHES: dots}
+        entry["session"].show_probe_dots(dots, channel=PROBE_CONTACTS)
+
+        app.set_probe_channel(PROBE_CLASHES, True)
+        assert "clashes" in status[-1] and "contacts" in status[-1], status
+        app.set_probe_channel(PROBE_CLASHES, False)
+        assert "hidden" in status[-1] and "contacts" in status[-1], status
+    finally:
+        app.stop()
+
+
 def _scene_text(app):
     return (app._webapp.volume_dir
             / app._write_volume_scene().lstrip("/")).read_text()

@@ -358,6 +358,54 @@ def exercise_multi_model_is_reduced_to_the_first():
     assert session._n_atoms == 2              # the session took model 1
 
 
+def exercise_polymer_atom_mask_tracks_traceable_chains():
+    """``model_is_polymer`` resolved to atoms: 1ubq's protein atoms are traceable
+    and its waters are not; a metal site has nothing a cartoon could draw."""
+    from pxviewer.cctbx_io import model_polymer_atom_mask
+
+    model = read_model(UBIQUITIN)
+    mask = model_polymer_atom_mask(model, model.get_number_of_atoms())
+    assert mask.any()
+    water = model.selection("resname HOH").as_numpy_array().astype(bool)
+    assert not mask[water].any()
+    assert mask[~water].all()
+
+    site = read_model(data_path("zn_site.pdb"))
+    assert not model_is_polymer(site)
+    assert not model_polymer_atom_mask(
+        site, site.get_number_of_atoms()).any()
+
+
+def exercise_cartoon_without_polymer_warns_instead_of_silently_drawing_nothing():
+    """Mol*'s cartoon provider draws nothing on non-polymer content — a silent
+    empty frame was the figfuzz finding. The API says so now."""
+    import warnings
+
+    session = LiveSession.from_sites([[0, 0, 0], [1, 0, 0]])
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        session.set_representation("cartoon")
+        session.set_representation("ball_and_stick")
+    messages = [str(w.message) for w in seen]
+    assert sum("no geometry" in m for m in messages) == 1  # cartoon only
+
+
+def exercise_cartoon_on_a_nonpolymer_subset_warns():
+    """The subset case too: cartoon over only water atoms has no trace to draw."""
+    import warnings
+
+    session = LiveSession.from_model_file(UBIQUITIN)
+    water = session.select_by(selection="resname HOH")
+    helix = session.select_by(selection="resseq 23:34")
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        session.add_representation("cartoon", on=water)
+        session.add_representation("cartoon", on=helix)
+        session.add_representation("cartoon")
+    messages = [str(w.message) for w in seen]
+    assert sum("no geometry" in m for m in messages) == 1  # the water subset only
+
+
 # One chain A (2 atoms) + an unlisted chain B (1 atom at x=100). The assembly
 # declares dimer ops on chain A only; the _struct_ncs_oper record (a +50 A
 # translation) is there to prove the declared assembly wins over cctbx's

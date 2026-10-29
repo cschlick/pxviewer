@@ -106,6 +106,22 @@ def exercise_coloring_by_an_unknown_attribute_is_rejected():
         assert "unknown attribute" in str(e.value)
 
 
+def exercise_color_by_theme_names_route_to_color_themes():
+    """``chain``/``element`` are Mol* color themes, not scalar attributes — the
+    rep path is what a caller asking for them means, and no attribute payload
+    should be built for them."""
+    with session() as live:
+        counter = live._attribute_counter
+        rid = live.color_by("chain")
+        spec = live._representations[rid]
+        assert spec["color"] == "chain-id"
+        assert "attribute" not in spec
+        assert live._attribute_counter == counter
+
+        rid = live.color_by("element")
+        assert live._representations[rid]["color"] == "element-symbol"
+
+
 # -- what goes on the wire ----------------------------------------------------
 
 

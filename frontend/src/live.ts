@@ -61,6 +61,9 @@ import { BoundaryHelper } from 'molstar/lib/mol-math/geometry/boundary-helper';
 // screenshot, measure the fraction spanned. Used by orient() and focus(frame).
 const FOV_CALIBRATION = 2.42;
 
+// Representation types that draw polymer traces — they need whole-residue loci.
+const POLYMER_REP_TYPES = new Set(['cartoon', 'backbone', 'ribbon', 'nucleotide-block']);
+
 export interface AtomInfo {
     id: number;
     name: string;
@@ -875,11 +878,19 @@ export class LiveViewer {
                 const struct = this.currentStructure();
                 const indices = selections.get(spec) ?? [];
                 if (!struct || indices.length === 0) continue;
-                const bundle = StructureElement.Bundle.fromLoci(lociFromElementIndices(struct, indices));
-                const comp = await this.plugin.builders.structure.tryCreateComponent(
+                // Polymer-grained representations (cartoon) need whole-residue loci —
+                // an atom-level subset leaves the trace iterator with no complete
+                // residue to draw and the representation silently makes no geometry.
+                let loci = lociFromElementIndices(struct, indices);
+                if (POLYMER_REP_TYPES.has(spec.type)) {
+                    loci = StructureElement.Loci.extendToWholeResidues(loci);
+                }
+                const bundle = StructureElement.Bundle.fromLoci(loci);
+                const comp = await this.plugin.builders.structure.tryCreateComponentFromExpression(
                     this.structure,
-                    { type: { name: 'bundle', params: bundle }, nullIfEmpty: true, label: `rep:${spec.id}` } as any,
+                    StructureElement.Bundle.toExpression(bundle),
                     `rep-comp:${spec.id}`,
+                    { label: `rep:${spec.id}` },
                 );
                 if (!comp) continue;
                 target = comp;
@@ -914,6 +925,12 @@ export class LiveViewer {
             const repr = await this.plugin.builders.structure.representation.addRepresentation(target, params);
             this.reprNodes.push(repr);
             if (spec.type === 'cartoon') this.cartoonReprNodes.push(repr);
+            // A representation that built no geometry (cartoon on non-polymer
+            // content, a subset the type can't cover) should never die silently.
+            const renderObjects = (repr as any)?.cell?.obj?.data?.repr?.renderObjects;
+            if (renderObjects !== undefined && renderObjects.length === 0) {
+                console.warn(`[pxviewer] representation ${spec.id ?? '?'} (${spec.type}) produced no geometry`);
+            }
         }
         // Directly: setRepresentations runs on the apply chain (via a control
         // message), and enqueueing from inside the chain would deadlock it.
@@ -1385,8 +1402,10 @@ export class LiveViewer {
                 ? Vec3.normalize(Vec3(), toCenter)
                 : Vec3.create(0, 0, -1);
         }
-        // A single atom is a point — give the frame a floor so 'frame' still flies in.
-        const r = Math.max(sphere.radius, 1.0);
+        // A single atom is a point — give the frame a floor so 'frame' still flies
+        // in *and shows context*: ~1 Å zooms into an empty void, 6 Å keeps the
+        // neighboring residues in the picture.
+        const r = Math.max(sphere.radius, 6.0);
         let distance = opts?.distance;
         if (distance === undefined || !(distance > 0)) {
             const fov = state.fov;
@@ -1542,7 +1561,7 @@ export class LiveViewer {
         id: string,
         kind: string,
         groups: number[][],
-        options: { opacity?: number; label?: boolean; text?: string },
+        options: { opacity?: number; label?: boolean; text?: string; size?: number },
     ) {
         const decoded = decodePrimitiveCommand(
             { action: 'add', id, kind, groups, options }, this.nAtoms);
@@ -1569,7 +1588,16 @@ export class LiveViewer {
                 visualParams: { visuals: withText(['vectors', 'extenders', 'connector', 'sector']) as any, sectorOpacity: opacity, ...labelParams },
             });
         } else {
-            res = await m.addLabel(loci[0], { visualParams: { customText: decoded.options.text ?? '' } });
+            // scaleByRadius multiplies text by the anchor's bounding radius —
+            // a single-atom anchor balloons the label to a quarter of the frame.
+            const labelText: any = {
+                customText: decoded.options.text ?? '',
+                scaleByRadius: false,
+                ...labelParams,
+            };
+            const size = decoded.options.size;
+            if (size != null) labelText.textSize = size;
+            res = await m.addLabel(loci[0], { visualParams: labelText });
         }
         if (res?.selection) this.primitives.set(decoded.id, res.selection);
         else console.warn(`pxviewer: measurement ${decoded.kind} ${decoded.id} built no representation`);
@@ -3063,7 +3091,7 @@ export function decodePrimitiveCommand(msg: any, atomCount: number):
     { action: 'clear' } |
     { action: 'remove'; id: string } |
     { action: 'add'; id: string; kind: string; groups: number[][];
-      options: { opacity?: number; label?: boolean; text?: string } } | undefined {
+      options: { opacity?: number; label?: boolean; text?: string; size?: number } } | undefined {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return undefined;
     if (msg.action === 'clear') return { action: 'clear' };
     if (msg.action === 'remove') {
@@ -3081,11 +3109,11 @@ export function decodePrimitiveCommand(msg: any, atomCount: number):
                 || !group.every((i) => atomIndex(i, atomCount))) return undefined;
         groups.push(group.slice());
     }
-    const options: { opacity?: number; label?: boolean; text?: string } = {};
+    const options: { opacity?: number; label?: boolean; text?: string; size?: number } = {};
     const raw = msg.options;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)
             || Object.keys(raw).some((key) =>
-                !['opacity', 'label', 'text'].includes(key))) return undefined;
+                !['opacity', 'label', 'text', 'size'].includes(key))) return undefined;
     if (raw.opacity !== undefined) {
         const opacity = decodeOpacity(raw.opacity);
         if (opacity === undefined) return undefined;
@@ -3098,6 +3126,11 @@ export function decodePrimitiveCommand(msg: any, atomCount: number):
     if (raw.text !== undefined) {
         if (typeof raw.text !== 'string' || !raw.text.length) return undefined;
         options.text = raw.text;
+    }
+    if (raw.size !== undefined) {
+        if (typeof raw.size !== 'number' || !Number.isFinite(raw.size)
+                || raw.size <= 0) return undefined;
+        options.size = raw.size;
     }
     if (msg.kind === 'label' && options.text === undefined) return undefined;
     return { action: 'add', id: msg.id, kind: msg.kind, groups, options };

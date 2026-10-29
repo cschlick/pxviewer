@@ -38,6 +38,7 @@ __all__ = [
     "model_to_arrays",
     "model_secondary_structure",
     "model_is_polymer",
+    "model_polymer_atom_mask",
     "load_model",
     "model_from_sites",
     "custom_atom_site_attributes",
@@ -692,6 +693,20 @@ def model_secondary_structure(model: Any) -> List[Tuple[str, int, int, str]]:
     return rows
 
 
+_POLYMER_CLASSES = {"common_amino_acid", "modified_amino_acid",
+                    "common_rna_dna", "modified_rna_dna"}
+
+
+def _residue_group_is_polymer(rg: Any, get_class: Any) -> bool:
+    atom_groups = getattr(rg, "atom_groups", None)
+    if not callable(atom_groups):
+        raise ValueError("model residue must provide atom_groups()")
+    groups = atom_groups()
+    if not groups or not isinstance(getattr(groups[0], "resname", None), str):
+        raise ValueError("model residue must contain a named atom group")
+    return get_class(groups[0].resname) in _POLYMER_CLASSES
+
+
 def model_is_polymer(model: Any) -> bool:
     """Whether the model has an actual polymer *chain* — at least two protein or nucleic-acid
     residues in one chain — which is what cartoon can trace. A lone amino acid, or a handful
@@ -704,25 +719,52 @@ def model_is_polymer(model: Any) -> bool:
     except Exception:  # pragma: no cover - defensive
         return False
 
-    polymer = {"common_amino_acid", "modified_amino_acid",
-               "common_rna_dna", "modified_rna_dna"}
     for chain in hierarchy.chains():
         residue_groups = getattr(chain, "residue_groups", None)
         if not callable(residue_groups):
             raise ValueError("model chain must provide residue_groups()")
         n = 0
         for rg in residue_groups():
-            atom_groups = getattr(rg, "atom_groups", None)
-            if not callable(atom_groups):
-                raise ValueError("model residue must provide atom_groups()")
-            groups = atom_groups()
-            if not groups or not isinstance(getattr(groups[0], "resname", None), str):
-                raise ValueError("model residue must contain a named atom group")
-            if get_class(groups[0].resname) in polymer:
+            if _residue_group_is_polymer(rg, get_class):
                 n += 1
         if n >= 2:
             return True
     return False
+
+
+def model_polymer_atom_mask(model: Any, n_atoms: int) -> np.ndarray:
+    """Per-atom bool: in a chain cartoon can trace (≥2 polymer residues).
+
+    Same chain-level rule as :func:`model_is_polymer`, resolved to atoms so a
+    subset can be checked for whether a polymer-grained representation has
+    anything to draw on it. Falls back to ``model_is_polymer`` broadcast when
+    the residue class table is unavailable."""
+    mask = np.zeros(n_atoms, dtype=bool)
+    hierarchy = _require_interface(
+        _model(model).get_hierarchy(), ("chains",), "model hierarchy")
+    try:
+        from iotbx.pdb import common_residue_names_get_class as get_class
+    except Exception:  # pragma: no cover - defensive
+        mask.fill(model_is_polymer(model))
+        return mask
+    for chain in hierarchy.chains():
+        residue_groups = getattr(chain, "residue_groups", None)
+        if not callable(residue_groups):
+            raise ValueError("model chain must provide residue_groups()")
+        groups = list(residue_groups())
+        if sum(_residue_group_is_polymer(rg, get_class) for rg in groups) < 2:
+            continue
+        for rg in (rg for rg in groups if _residue_group_is_polymer(rg, get_class)):
+            atoms = getattr(rg, "atoms", None)
+            if not callable(atoms):
+                raise ValueError("model residue must provide atoms()")
+            for atom in atoms():
+                i_seq = getattr(atom, "i_seq", None)
+                if not isinstance(i_seq, (int, np.integer)) or isinstance(i_seq, bool):
+                    raise ValueError("model atom must provide an integer i_seq")
+                if 0 <= i_seq < n_atoms:
+                    mask[i_seq] = True
+    return mask
 
 
 class ModelData:

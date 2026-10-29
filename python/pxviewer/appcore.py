@@ -3242,11 +3242,18 @@ class AppCore:
         entry = self._model_entry(mid)
         if entry is None or entry.get("interactions", False) == visible:
             return
-        entry["interactions"] = visible
         try:
             entry["session"].set_computed_interactions(visible)
-        except Exception:  # pragma: no cover - defensive
-            pass
+        except Exception as exc:  # pragma: no cover - defensive
+            # "No overlay drawn" must never look identical to "no contacts found" —
+            # report the failure instead of dropping it silently, and leave the
+            # recorded state matching what actually drew.
+            import warnings
+            warnings.warn(
+                f"interactions overlay could not be applied: {exc!r}",
+                RuntimeWarning, stacklevel=2)
+            return
+        entry["interactions"] = visible
 
 
     # -- tools (measure / clashes / display) -----------------------------
@@ -3522,6 +3529,17 @@ class AppCore:
                     entry["session"].show_probe_dots(dots, channel=channel)
             else:
                 entry["session"].clear_probe_dots(channel=channel)
+        # Echo the whole channel state — "clashes on" while contacts were already
+        # drawn must not read as "clashes only".
+        names = {PROBE_CONTACTS: "contacts", PROBE_CLASHES: "clashes"}
+        drawn = sorted(
+            names[ch]
+            for e in self._models
+            for ch in getattr(e["session"], "_probe_dots_payloads", {})
+        )
+        self._status(
+            f"probe {names[channel]}: {'shown' if visible else 'hidden'}"
+            f" — channels on: {', '.join(drawn) if drawn else 'none'}")
 
 
     def run_validation(self, keys=None, clashes: bool = False,
@@ -8817,7 +8835,11 @@ class AppCore:
             session = self._model_session(model_data.model, SAMPLE_STRUCTURE[1])
             self._add_model(session, f"{SAMPLE_STRUCTURE[0]} (model, shaken)", group=gid)
             for vd in volumes:
-                self._add_volume(vd, f"{SAMPLE_STRUCTURE[0]} (synthetic density)", group=gid)
+                vid = self._add_volume(vd, f"{SAMPLE_STRUCTURE[0]} (synthetic density)", group=gid)
+                # A generated map fills its whole cell; open masked to the model's
+                # footprint so the demo's first frame is the model in its density,
+                # not a box of noise. The real map is untouched (mask writes a copy).
+                self.set_volume_mask(vid, 4.0)
         self._status(
             "Synthetic demo: a shaken model in its density — Minimize with 'Into the "
             "density' to real-space refine it back in")

@@ -258,6 +258,12 @@ for (const bad of [
           'valid primitive rejected');
     check(decodePrimitiveCommand({ type: 'primitive', action: 'clear' }, 3)?.action === 'clear',
           'valid primitive clear rejected');
+    const label = decodePrimitiveCommand({
+        type: 'primitive', action: 'add', id: 'l1', kind: 'label',
+        groups: [[0]], options: { text: 'site', size: 0.6 },
+    }, 3);
+    check(label?.action === 'add' && label.options.size === 0.6,
+          'label size option dropped');
     for (const bad of [
         { action: 'remove' },
         { action: 'add', id: '', kind: 'distance', groups: [[0], [1]] },
@@ -268,6 +274,14 @@ for (const bad of [
         { action: 'add', id: 'x', kind: 'label', groups: [[0]], options: {} },
         { action: 'add', id: 'x', kind: 'distance', groups: [[0], [1]],
           options: { opacity: 2 } },
+        { action: 'add', id: 'x', kind: 'label', groups: [[0]],
+          options: { text: 't', size: 0 } },
+        { action: 'add', id: 'x', kind: 'label', groups: [[0]],
+          options: { text: 't', size: -1 } },
+        { action: 'add', id: 'x', kind: 'label', groups: [[0]],
+          options: { text: 't', size: 'big' } },
+        { action: 'add', id: 'x', kind: 'label', groups: [[0]],
+          options: { text: 't', size: Number.NaN } },
     ]) rejected('primitive command', decodePrimitiveCommand(bad, 3));
 
     const markup = decodeMarkupPrimitives([
