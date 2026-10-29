@@ -122,6 +122,32 @@ def exercise_color_by_theme_names_route_to_color_themes():
         assert live._representations[rid]["color"] == "element-symbol"
 
 
+def exercise_color_by_inherits_the_current_representation_type():
+    """No ``type`` argument recolors what is drawn — a cartoon asked to be
+    colored by chain stays a cartoon rather than reverting to sticks."""
+    with session() as live:
+        live.set_representation("cartoon")
+        rid = live.color_by("chain")
+        spec = live._representations[rid]
+        assert spec["type"] == "cartoon", spec
+        assert spec["color"] == "chain-id"
+
+        # An explicit type still wins.
+        rid = live.color_by("chain", type="spacefill")
+        assert live._representations[rid]["type"] == "spacefill"
+
+        # Scalar attributes inherit the same way.
+        live.set_representation("cartoon")
+        rid = live.color_by([0.0, 1.0, 2.0, 3.0])
+        assert live._representations[rid]["type"] == "cartoon"
+
+        # And a bare session falls back to the default drawing.
+        live.clear_representations()
+        rid = live.color_by("chain")
+        assert live._representations[rid]["type"] == "ball-and-stick", \
+            live._representations[rid]
+
+
 # -- what goes on the wire ----------------------------------------------------
 
 

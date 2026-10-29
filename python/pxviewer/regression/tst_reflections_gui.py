@@ -239,6 +239,10 @@ def exercise_making_maps_pairs_them_with_the_model_that_phased_them():
         assert set(by_name) == {"2mFo-DFc", "mFo-DFc"}
         assert by_name["2mFo-DFc"]["color"] == "dodgerblue"  # canonical, as on file load
         assert (by_name["mFo-DFc"]["color"], by_name["mFo-DFc"]["iso"]) == ("green", 3.0)
+        # Model density opens masked to the model (a full cell of 1σ mesh buries
+        # the scene); the difference map stays full-cell — distant lobes are its point.
+        assert by_name["2mFo-DFc"]["mask_radius"] == 4.0
+        assert by_name["mFo-DFc"]["mask_radius"] is None
 
         gid = app._models[0]["group"]
         assert gid is not None

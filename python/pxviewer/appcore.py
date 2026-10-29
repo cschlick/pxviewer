@@ -8144,13 +8144,25 @@ class AppCore:
                             # here clashed with the live recalc's conventions. The color
                             # controls stay authoritative afterwards.
                             color, iso, negative = MAP_STYLE[is_diff]
-                            self._add_volume(
+                            vid = self._add_volume(
                                 VolumeData.from_map_manager(
                                     mmm.get_map_manager_by_id(map_type),
                                     name=map_type, map_id=map_type),
                                 map_type, group=gid, color=color, iso=iso,
                                 negative_color=negative,
                                 style="mesh")  # chickenwire: difference lobes stay visible
+                            if not is_diff:
+                                # Model density should hug the model: an unmasked
+                                # 2mFo-DFc at 1 sigma fills the cell and buries the
+                                # scene (figfuzz b5). Difference maps stay full-cell —
+                                # lobes away from the model are the evidence a
+                                # difference map exists to show. A mask failure must
+                                # not take the maps down with it — unmasked is the
+                                # fallback, not no maps at all.
+                                try:
+                                    self.set_volume_mask(vid, 4.0)
+                                except Exception as exc:
+                                    self._status(f"masking skipped: {exc}")
                 except Exception:
                     rentry["r_work"], rentry["r_free"] = r_before
                     raise

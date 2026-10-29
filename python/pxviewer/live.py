@@ -2871,7 +2871,7 @@ class LiveSession:
         self,
         attribute: Any,
         *,
-        type: str = "ball_and_stick",
+        type: Optional[str] = None,
         palette: Any = "turbo",
         domain: Optional[tuple] = None,
         on: Any = None,
@@ -2891,9 +2891,16 @@ class LiveSession:
         replacing any current ones — like :meth:`set_representation` — unless
         ``replace=False``, which *adds* the attribute-colored layer alongside what is
         already drawn (the selection-neighborhood layer over a value-colored model).
-        Returns the representation id. The coloring is replayed to late viewers.
+        ``type`` defaults to the current stack's base representation — coloring a
+        model should not change how it is drawn, so a ``cartoon`` colored by a value
+        stays a cartoon — and falls back to ``'ball_and_stick'`` when nothing is
+        drawn yet. Returns the representation id. The coloring is replayed to late
+        viewers.
         """
         replace = _strict_bool(replace, "color_by replace")
+        if type is None:
+            type = (next(iter(self._representations.values()))["type"]
+                    if self._representations else "ball_and_stick")
         if isinstance(attribute, str):
             theme = self._COLOR_THEME_ALIASES.get(attribute.strip().lower())
             if theme is not None:
