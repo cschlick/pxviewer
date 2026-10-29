@@ -357,7 +357,11 @@ def exercise_measure_and_edit_take_explicit_atoms():
             key=lambda i: float(np.linalg.norm(np.asarray(atoms[i].xyz) - zz)))
         edit = app.add_edit_from_selection(zmid, "bond", atoms=[zn, donor])
         assert edit["kind"] == "bond"
+        # The return carries the authored atoms so it feeds show_restraint_notations
+        # directly — same shape model_edits returns (figfuzz b6).
+        assert edit["i_seqs"] == [zn, donor]
         assert len(app.model_edits(zmid)) == 1
+        assert app.model_edits(zmid)[0]["i_seqs"] == [zn, donor]
         # bad input fails loudly (figfuzz i08): an atom index that does not
         # exist names itself, and removing a nonexistent edit must not no-op —
         # a removal the caller *thinks* happened is worse than an error

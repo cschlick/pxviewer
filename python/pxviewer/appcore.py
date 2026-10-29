@@ -5397,7 +5397,8 @@ class AppCore:
         edits_mod.add_entry(scope, obj, kind)
         self._apply_edits(entry, scope)
         self.ensure_atoms_shown(mid)  # an edit is about specific atoms — show them
-        return {"kind": kind, "summary": edits_mod.summarize(kind, obj)}
+        return {"kind": kind, "summary": edits_mod.summarize(kind, obj),
+                "i_seqs": atoms}
 
 
     def remove_edit(self, mid: str, index: int) -> None:
