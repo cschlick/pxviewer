@@ -2898,15 +2898,22 @@ class LiveSession:
         viewers.
         """
         replace = _strict_bool(replace, "color_by replace")
+        base: Optional[dict] = None
         if type is None:
-            type = (next(iter(self._representations.values()))["type"]
-                    if self._representations else "ball_and_stick")
+            base = next(iter(self._representations.values()), None)
+            type = base["type"] if base is not None else "ball_and_stick"
         if isinstance(attribute, str):
             theme = self._COLOR_THEME_ALIASES.get(attribute.strip().lower())
             if theme is not None:
                 # 'chain'/'element'/theme names are Mol* color themes, not scalar
-                # attributes — the rep path is what the caller meant.
-                return self.set_representation(type, color=theme, on=on, id=id)
+                # attributes — the rep path is what the caller meant. An inferred
+                # type keeps the base rep's drawing style — see the spec build
+                # below (figfuzz b8-under-glass: a recolor stripped surface
+                # opacity).
+                return self.set_representation(
+                    type, color=theme, on=on,
+                    opacity=(base or {}).get("opacity"),
+                    params=(base or {}).get("params"), id=id)
         values = self._resolve_attribute(attribute)
         if domain is None:
             finite = values[np.isfinite(values)]
@@ -2929,7 +2936,13 @@ class LiveSession:
 
         self._validate_representation_id(id)
         palette = _normalized_color_palette(palette)
-        spec = self._make_repr_spec(type, None, None, None, on, None, None, id)
+        # An inferred type means "the same drawing style" — carry the base
+        # rep's non-color fields (a translucent surface stays translucent).
+        # Color fields deliberately do not carry: that is what is being
+        # recolored (figfuzz b8-under-glass).
+        spec = self._make_repr_spec(
+            type, None, None, None, on,
+            (base or {}).get("opacity"), (base or {}).get("params"), id)
 
         # The per-atom values go over the wire as a compact binary message (f32,
         # NaN = missing), keyed so the representation JSON can stay small — this is

@@ -141,6 +141,22 @@ def exercise_color_by_inherits_the_current_representation_type():
         rid = live.color_by([0.0, 1.0, 2.0, 3.0])
         assert live._representations[rid]["type"] == "cartoon"
 
+        # Non-color style carries too: a translucent surface stays translucent
+        # through a recolor, while the color fields being replaced do not
+        # (figfuzz b8-under-glass: opacity=0.35 was stripped by color_by).
+        live.set_representation("surface", opacity=0.35)
+        rid = live.color_by("chain")
+        spec = live._representations[rid]
+        assert spec["type"] == "molecular-surface" and spec["opacity"] == 0.35, spec
+        assert spec["color"] == "chain-id"
+        rid = live.color_by([0.0, 1.0, 2.0, 3.0])
+        assert live._representations[rid]["opacity"] == 0.35
+
+        # An explicit type means a fresh rep — no style to carry.
+        live.set_representation("surface", opacity=0.35)
+        rid = live.color_by("chain", type="spacefill")
+        assert "opacity" not in live._representations[rid]
+
         # And a bare session falls back to the default drawing.
         live.clear_representations()
         rid = live.color_by("chain")
