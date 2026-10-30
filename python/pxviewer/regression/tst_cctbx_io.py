@@ -305,6 +305,27 @@ def exercise_model_selection_sees_the_full_grammar_before_the_warm():
         model.selection("resseq 5 7 9")
 
 
+def exercise_within_radius_past_the_structure_is_clamped():
+    """A within(r) beyond the model's bounding diagonal can only resolve to
+    'all' — but cctbx's pair generator enumerates symmetry mates across the
+    literal radius: within(1000) on a small crystal spun for minutes at ~10 GB
+    while holding the GIL (figfuzz b9-huge-within). The radius is clamped to
+    the bounding diagonal, which can never change the answer."""
+    session = LiveSession.from_model_file(UBIQUITIN)
+    huge = session.select_by(selection="within(1000, resseq 38)")
+    everything = session.select_by(selection="all")
+    assert sorted(huge.indices) == sorted(everything.indices)
+
+    # Small radii are untouched — the clamp only fires past the diagonal.
+    near = session.select_by(selection="within(4, resseq 38)")
+    assert 0 < len(near) < len(everything)
+
+    # residues_within takes the same clamp; a compound expression's other
+    # radius survives when it is inside the bound.
+    residues = session.select_by(selection="residues_within(1000, resseq 38)")
+    assert sorted(residues.indices) == sorted(everything.indices)
+
+
 def exercise_diff_detects_model_drift():
     loaded = load_model(UBIQUITIN)
     data = ModelData(loaded.arrays, model=loaded.model)

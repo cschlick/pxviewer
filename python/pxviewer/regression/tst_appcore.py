@@ -1068,6 +1068,13 @@ def exercise_model_appearance_controls_validate_before_mutating():
         after = (entry["rep"], list(entry["reps"]), entry["color"],
                  list(app._default_model_reps), set(app._default_shown_types))
         assert after == before
+
+        # volume_appearance reports drawn/not-drawn; model_appearance did not —
+        # a hidden model read back indistinguishable from a shown one (figfuzz
+        # b9-hidden-appearance). Whatever the entry holds is what it reports.
+        assert app.model_appearance(mid)["visible"] == entry["visible"]
+        app.set_model_visible(mid, not entry["visible"])
+        assert app.model_appearance(mid)["visible"] == entry["visible"]
     finally:
         app.stop()
 

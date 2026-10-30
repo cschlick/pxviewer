@@ -5003,7 +5003,7 @@ class AppCore:
         self._focused_residue = None
 
 
-    def camera_state(self) -> Optional[dict]:
+    def camera_state(self, *, timeout: float = 5.0) -> Optional[dict]:
         """The viewport camera: target, position, up, radius (the near/far depth
         slab, NOT the dolly distance — ``distance`` carries that), radiusMax, fov.
 
@@ -5011,9 +5011,14 @@ class AppCore:
         the camera belongs to the viewport, not to a model. ``radius`` is the
         depth slab the near/far planes come from; it does not zoom. To dolly,
         write ``set_camera`` a new ``position``.
+
+        ``timeout`` is the answer deadline — a request sent while a load's
+        viewport reload has the page briefly gone is queued for the returning
+        page, but the default 5 s can expire inside that window; pass a larger
+        value when a readback must survive a reload.
         """
         session = self._control_session()
-        return None if session is None else session.camera_state()
+        return None if session is None else session.camera_state(timeout=timeout)
 
 
     def set_camera(self, state: dict) -> None:
@@ -6439,6 +6444,7 @@ class AppCore:
         """A model's clip state for the Appearance pane (see :meth:`volume_appearance`)."""
         entry = self._model_entry(mid)
         return {} if entry is None else {"clip": entry.get("clip"),
+                                         "visible": entry.get("visible", True),
                                          "sphere": self._sphere_state(entry)}
 
 

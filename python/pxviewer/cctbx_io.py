@@ -975,6 +975,13 @@ class ModelData:
                 f"selection expression must be non-empty text, got {expression!r}")
         with self._lock:
             self._ensure_processed_for_selection()
+            # A within(r) radius bigger than the structure's own extent resolves
+            # to the same atoms as the bounding diagonal itself — no model atom
+            # can lie farther away. Unclamped, the pair generator enumerates
+            # symmetry mates across the whole radius: within(1000) on 1ubq spun
+            # for minutes, allocated ~10 GB, and starved the GUI of the GIL
+            # (figfuzz b9-huge-within).
+            expression = self._clamp_within_radius(expression)
             if callable(getattr(self.model, "selection", None)):
                 bsel = self.model.selection(expression)  # flex.bool
             else:  # raw hierarchy — bare cache, no spatial keywords
@@ -994,6 +1001,29 @@ class ModelData:
                 (indices.size and (indices.min() < 0 or indices.max() >= self.n_atoms)):
             raise ValueError("selection result must be in-range 1-D atom indices")
         return indices
+
+    _WITHIN_RADIUS = re.compile(
+        r"((?:residues_)?within\s*\(\s*)([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)",
+        re.IGNORECASE)
+
+    def _clamp_within_radius(self, expression: str) -> str:
+        """Rewrite any ``within``/``residues_within`` radius past the structure's
+        bounding diagonal down to the diagonal — semantically identical, but the
+        pair search stays inside one shell of unit cells instead of exploding."""
+        if "within" not in expression:
+            return expression
+        if self.model is None:
+            return expression
+        sites = np.asarray(self.model.get_sites_cart().as_numpy_array())
+        if sites.size == 0:
+            return expression
+        bound = float(np.linalg.norm(sites.max(axis=0) - sites.min(axis=0)))
+        bound = bound if bound > 0 else 1.0
+
+        def repl(match):
+            radius = float(match.group(2))
+            return match.group(1) + (repr(radius) if radius <= bound else repr(bound))
+        return self._WITHIN_RADIUS.sub(repl, expression)
 
     def diff(self, tol: float = 1e-3) -> Optional[str]:
         """None if the cached columns still match the model, else a drift message.
