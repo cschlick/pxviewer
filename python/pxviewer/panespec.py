@@ -67,21 +67,23 @@ def volume_pane_rows(vid, it):
                    "themes": ([("Local resolution", "localres")]
                               if it.get("resolution_map") else None),
                    "title": "Map color"}),
-        ("opacity", {"value": it.get("opacity"),
+        ("opacity", {"label": "Opacity", "value": it.get("opacity"),
                      "setter": {"verb": "set_volume_opacity"}, "record": "opacity"}),
-        ("iso", {"value": it.get("iso"), "max_sigma": it.get("max_sigma"),
+        ("iso", {"label": "Iso (sigma)", "value": it.get("iso"),
+           "max_sigma": it.get("max_sigma"),
                  "setter": {"verb": "set_volume_iso"}, "record": "iso"}),
-        ("clip", {"value": it.get("clip"),
+        ("clip", {"label": "Clip slab", "value": it.get("clip"),
                   "setter": {"verb": "set_volume_clip", "bind": "pair"},
            "record": "clip"}),
-        ("sphere", {"state": it.get("sphere"), "allow_selection": False,
+        ("sphere", {"label": "Clip sphere", "state": it.get("sphere"),
+            "allow_selection": False,
                     "on_pick": {"verb": "set_volume_sphere"},
                     "on_radius": {"verb": "set_volume_sphere",
                                   "extra": {"refresh": False}}}),
-        ("box", {"state": it.get("box"),
+        ("box", {"label": "Clip box", "state": it.get("box"),
                  "on_pick": {"verb": "set_volume_box"},
                  "on_radius": {"verb": "set_volume_box"}}),
-        ("mask", {"value": it.get("mask_radius"),
+        ("mask", {"label": "Mask radius", "value": it.get("mask_radius"),
                   "setter": {"verb": "set_volume_mask"}, "record": "mask_radius"}),
     ]
     if it.get("color_by_resolution"):
@@ -99,3 +101,83 @@ def volume_pane_rows(vid, it):
             "fit_tip": "Span the ramp over the resolution values inside the "
                        "current contour \u2014 what is actually on screen."}))
     return rows
+
+
+_REP_OPTIONS = [("Cartoon", "cartoon"), ("Ball & stick", "ball-and-stick"),
+                ("Spacefill", "spacefill"), ("Surface", "surface")]
+
+# The model's Color row: Mol* themes and attribute colorings ride one dropdown
+# in the Qt pane (desktop.py _MODEL_COLOR_OPTIONS) — same list here so both
+# renderers offer the same choices.
+_MODEL_COLOR_OPTIONS = [
+    ("Default", None),
+    ("By element", "element-symbol"),
+    ("By chain", "chain-id"),
+    ("By secondary structure", "secondary-structure"),
+    ("By residue", "residue-name"),
+    ("By hydrophobicity", "hydrophobicity"),
+    ("By B-factor", "bfactor"),
+    ("By occupancy", "occupancy"),
+]
+
+
+def model_pane_rows(mid, it):
+    """The model Appearance pane spec for ``mid`` — serializable as-is."""
+    rows = [
+        ("check", {"label": "Visible", "value": it.get("visible", True),
+                   "setter": {"verb": "set_model_visible"},
+                   "record": "visible"}),
+        ("combo", {"label": "Representation", "options": _REP_OPTIONS,
+                   "value": it.get("rep") or "cartoon",
+                   "setter": {"verb": "set_model_representation"},
+                   "record": "rep"}),
+        ("combo", {"label": "Color", "options": _MODEL_COLOR_OPTIONS,
+                   "value": it.get("color"),
+                   "setter": {"verb": "set_model_color"},
+                   "record": "color"}),
+        ("clip", {"label": "Clip slab", "value": it.get("clip"),
+                  "setter": {"verb": "set_model_clip", "bind": "pair"},
+                  "record": "clip"}),
+        ("sphere", {"label": "Clip sphere", "state": it.get("sphere"),
+                    "allow_selection": True,
+                    "on_pick": {"verb": "set_model_sphere"},
+                    "on_radius": {"verb": "set_model_sphere",
+                                  "extra": {"refresh": False}}}),
+    ]
+    conformers = it.get("conformers") or []
+    if len(conformers) > 1:
+        rows.insert(2, ("combo", {"label": "Conformer", "options": conformers,
+                                  "value": it.get("conformer"),
+                                  "setter": {"verb": "set_model_conformer"}}))
+    if it.get("attribute") or it.get("value_domain"):
+        rows.append(("value_scale", {
+            "title": it.get("attribute") or "Values",
+            "domain": it.get("value_domain"), "unit": "",
+            "setter": {"verb": "set_model_value_domain", "bind": "pair"},
+            "on_fit": {"verb": "fit_model_value_domain"},
+            "on_reset": {"verb": "reset_model_value_domain"},
+            "fit_label": "Fit to values",
+            "fit_tip": "Span the ramp over the coloring's value range."}))
+    return rows
+
+
+def pane_rows(kind, oid, it):
+    """Dispatch on object kind — the spec a renderer asks for by object id."""
+    if kind == "model":
+        return model_pane_rows(oid, it)
+    if kind == "volume":
+        return volume_pane_rows(oid, it)
+    return []
+
+
+def objects_list(app):
+    """The Loaded pane's object list — kind/id/name/visible/active per entry."""
+    objs = [{"id": m["id"], "kind": "model", "name": m.get("name") or m["id"],
+             "visible": m.get("visible", True),
+             "active": m["id"] == app._active_model_id}
+            for m in app._models if not m.get("is_resolution")]
+    objs += [{"id": v["id"], "kind": "volume",
+              "name": v.get("name") or v["id"],
+              "visible": v.get("visible", True), "active": False}
+             for v in app._volumes if not v.get("is_resolution")]
+    return objs

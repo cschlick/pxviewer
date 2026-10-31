@@ -129,14 +129,32 @@ def kernel_exec(code, timeout=15.0):
     return "".join(out)
 
 
-class PaneSpec(tornado.web.RequestHandler):
+class Objects(tornado.web.RequestHandler):
+    """The Loaded pane's object list as JSON."""
     def get(self):
-        vid = self.get_argument("vid", "volume-1")
+        self.set_header("Content-Type", "application/json")
+        self.write(kernel_exec(
+            "import json\nfrom pxviewer import panespec\n"
+            "print(json.dumps(panespec.objects_list(app)))"))
+
+
+class PaneSpec(tornado.web.RequestHandler):
+    """The Appearance pane spec for one object — kind dispatch kernel-side."""
+    def get(self):
+        oid = self.get_argument("id", "")
         code = (
             "import json\nfrom pxviewer import panespec\n"
-            "e = app._volume_entry(%r)\n"
-            "print(json.dumps(panespec.volume_pane_rows("
-            "%r, {**e, **app.volume_appearance(%r)})))" % (vid, vid, vid))
+            "def _spec(oid):\n"
+            "    for m in app._models:\n"
+            "        if m['id'] == oid:\n"
+            "            return panespec.pane_rows('model', oid,"
+            " {**m, **app.model_appearance(oid)})\n"
+            "    for v in app._volumes:\n"
+            "        if v['id'] == oid:\n"
+            "            return panespec.pane_rows('volume', oid,"
+            " {**v, **app.volume_appearance(oid)})\n"
+            "    return []\n"
+            "print(json.dumps(_spec(%r)))" % oid)
         self.set_header("Content-Type", "application/json")
         self.write(kernel_exec(code))
 
@@ -176,6 +194,7 @@ def main(connection_file, port=8877, ws_url=""):
     app = tornado.web.Application([
         (r"/api/kernels", Kernels),
         (r"/api/kernels/([^/]+)/channels", Channels),
+        (r"/objects", Objects),
         (r"/pane-spec", PaneSpec),
         (r"/verb", Verb),
         (r"/(.*)", tornado.web.StaticFileHandler,
