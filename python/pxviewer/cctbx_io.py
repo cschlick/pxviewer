@@ -1022,6 +1022,10 @@ class ModelData:
 
         def repl(match):
             radius = float(match.group(2))
+            if radius <= 0:
+                raise ValueError(
+                    "within()/residues_within() radius must be positive, "
+                    f"got {radius:g} in {expression!r}")
             return match.group(1) + (repr(radius) if radius <= bound else repr(bound))
         return self._WITHIN_RADIUS.sub(repl, expression)
 

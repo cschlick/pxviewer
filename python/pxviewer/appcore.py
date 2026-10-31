@@ -2134,6 +2134,8 @@ class AppCore:
         session._volume_ref_validator = self._has_volume_ref
         self._model_counter += 1
         mid = f"model-{self._model_counter}"
+        session._on_attribute_coloring = (
+            lambda spec, m=mid: self._sync_session_coloring(m, spec))
         if rep is not None:
             reps = [rep]
         else:
@@ -2487,6 +2489,28 @@ class AppCore:
             self._apply_model_rep(entry)
         self._emit_loaded_changed()
 
+
+    def _sync_session_coloring(self, mid: str, spec: dict) -> None:
+        """A session-driven color_by lands here: mirror it onto the model entry
+        (``attribute``/``color``) so the Appearance pane's value-domain controls
+        know a value coloring is active — they silently no-op'd on session-driven
+        colorings before (figfuzz MINOR_ISSUES)."""
+        entry = self._model_entry(mid, missing_ok=True)
+        if entry is None:
+            return
+        if "values" in spec:
+            domain = spec.get("domain")
+            entry["attribute"] = {
+                "name": spec.get("name"), "values": spec["values"],
+                "domain": tuple(domain) if domain else None,
+                "default_domain": tuple(domain) if domain else None,
+                "palette": spec.get("palette"),
+            }
+            entry["color"] = spec.get("name")
+        else:
+            entry["attribute"] = None
+            entry["color"] = spec.get("name")
+        self._emit_loaded_changed()
 
     def set_model_value_domain(self, mid: str, lo: float, hi: float) -> None:
         """Set the color scale's range for a model's value coloring -- the model-side
@@ -3334,8 +3358,9 @@ class AppCore:
         return granularity
 
 
-    def measure_selection(self, kind: str, atoms: Optional[list] = None) -> dict:
-        """Draw a distance/angle/dihedral from the active model's selected atoms.
+    def measure_selection(self, kind: str, atoms: Optional[list] = None,
+                          mid: Optional[str] = None) -> dict:
+        """Draw a distance/angle/dihedral from a model's selected atoms.
 
         ``atoms`` may name the vertices explicitly (positional indices, in order —
         vertex order is semantic for angle/dihedral) instead of reading the scene
@@ -3347,7 +3372,12 @@ class AppCore:
         value is computed here from the model's coordinates, since the drawn
         label is the only place the number otherwise exists.
         """
-        session = self.active_model_session()
+        if mid is not None:
+            session = self.session_for(mid)
+            if session is None:
+                raise ValueError(f"no model loaded with id {mid!r}")
+        else:
+            session = self.active_model_session()
         if session is None:
             raise ValueError("load a model first")
         need = self._MEASURE_ARITY.get(kind)
@@ -3357,10 +3387,33 @@ class AppCore:
                 f"got {kind!r}")
         if atoms is None:
             with self._scene_lock:
-                atoms = list(self._scene_selection.get(self._active_model_id, []))
+                atoms = list(self._scene_selection.get(
+                    mid or self._active_model_id, []))
         else:
+            raw = list(atoms)
+            # Vertices may be qualified as (model_id, index); mixing models is
+            # refused loudly — resolving a foreign i_seq on the active model was
+            # a silent 0.00 Å (figfuzz MINOR_ISSUES).
+            mids = {a[0] for a in raw
+                    if isinstance(a, (tuple, list)) and len(a) == 2
+                    and isinstance(a[0], str)}
+            if len(mids) > 1:
+                raise ValueError(
+                    "a measurement's atoms must come from one model, got "
+                    f"vertices on {sorted(mids)} — qualify all on the same "
+                    "model or pass mid=")
+            if mids:
+                target = mids.pop()
+                if mid is not None and mid != target:
+                    raise ValueError(
+                        f"atoms name model {target!r} but mid={mid!r}")
+                session = self.session_for(target)
+                if session is None:
+                    raise ValueError(f"no model loaded with id {target!r}")
+            raw = [a[1] if isinstance(a, (tuple, list)) and len(a) == 2
+                   and isinstance(a[0], str) else a for a in raw]
             n_atoms = len(session.model.get_sites_cart())
-            atoms = self._atom_indices(atoms, n_atoms)
+            atoms = self._atom_indices(raw, n_atoms)
         if len(atoms) != need:
             hint = ("" if atoms else
                     " — session.select()/highlight() only draw; select with "
@@ -7530,7 +7583,10 @@ class AppCore:
 
     def set_work_dir(self, path) -> None:
         """Set (and persist) the download directory."""
-        self._work_dir = self._normalized_work_dir(path)
+        work_dir = self._normalized_work_dir(path)
+        if not work_dir.is_dir():
+            raise ValueError(f"working directory does not exist: {work_dir}")
+        self._work_dir = work_dir
         self._settings.setValue("work_dir", str(self._work_dir))
         self._status(f"working directory: {self._work_dir}")
 
@@ -8594,8 +8650,17 @@ class AppCore:
                 session = self._model_session(model_data.model, group_name)
                 mid = self._add_model(session, group_name, group=gid)
                 self._model_entry(mid)["source"] = dict(group_source)
+            from .reflections import MAP_STYLE
             for vd in volumes:
-                vid = self._add_volume(vd, vd.name, group=gid)
+                # Same signed-map treatment as _load_volume_file: a file map with
+                # a real negative lobe is a difference map — draw ±3σ green/red
+                # rather than a positive-only shell (figfuzz: lone-sphere figs).
+                color, iso, negative = (
+                    MAP_STYLE[True] if _bipolar_map(vd.stats())
+                    else (None, None, None))
+                vid = self._add_volume(vd, vd.name, group=gid,
+                                       color=color, iso=iso,
+                                       negative_color=negative)
                 self._volume_entry(vid)["source"] = dict(group_source)
         self._status(f"Loaded group: {group_name} ({len(volumes)} map(s), model={'yes' if model_data else 'no'})")
         return "group"

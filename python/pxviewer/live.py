@@ -2702,6 +2702,14 @@ class LiveSession:
         self._representations.clear()
         self._representations[spec["id"]] = spec
         self._send_representations()
+        hook = getattr(self, "_on_attribute_coloring", None)
+        if callable(hook):
+            try:
+                hook({"name": spec["attribute"]["name"], "key": key,
+                      "domain": spec["attribute"]["domain"],
+                      "palette": palette, "values": values})
+            except Exception:
+                pass
         return spec["id"]
 
     def add_representation(
@@ -2737,6 +2745,14 @@ class LiveSession:
             type, color, color_value, carbon_color, on, opacity, params, id)
         self._representations[spec["id"]] = spec
         self._send_representations()
+        hook = getattr(self, "_on_attribute_coloring", None)
+        if callable(hook):
+            try:
+                hook({"name": spec["attribute"]["name"], "key": key,
+                      "domain": spec["attribute"]["domain"],
+                      "palette": palette, "values": values})
+            except Exception:
+                pass
         return spec["id"]
 
     def remove_representation(self, representation_id: str) -> None:
@@ -2910,10 +2926,17 @@ class LiveSession:
                 # type keeps the base rep's drawing style — see the spec build
                 # below (figfuzz b8-under-glass: a recolor stripped surface
                 # opacity).
-                return self.set_representation(
+                rep_id = self.set_representation(
                     type, color=theme, on=on,
                     opacity=(base or {}).get("opacity"),
                     params=(base or {}).get("params"), id=id)
+                hook = getattr(self, "_on_attribute_coloring", None)
+                if callable(hook):
+                    try:
+                        hook({"name": theme})
+                    except Exception:
+                        pass
+                return rep_id
         values = self._resolve_attribute(attribute)
         if domain is None:
             finite = values[np.isfinite(values)]
@@ -2976,6 +2999,14 @@ class LiveSession:
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast, payload)
         self._send_representations()
+        hook = getattr(self, "_on_attribute_coloring", None)
+        if callable(hook):
+            try:
+                hook({"name": spec["attribute"]["name"], "key": key,
+                      "domain": spec["attribute"]["domain"],
+                      "palette": palette, "values": values})
+            except Exception:
+                pass
         return spec["id"]
 
     def _prune_attributes(self) -> None:
