@@ -5422,6 +5422,11 @@ class AppCore:
         edits_mod.set_edits(model, scope)
         try:
             edits_mod.build_restraints(model, force=True)
+            restored = getattr(model, "_pxviewer_restored_bonds", 0)
+            if restored:
+                self._status(
+                    f"{entry['name']}: kept {restored} load-time inferred "
+                    "bond(s) through the rebuild — the model has displaced atoms")
         except Exception as exc:
             edits_mod.set_edits(model, previous)
             try:

@@ -563,6 +563,96 @@ def set_edits(model: Any, scope: Any) -> None:
     setattr(model, _ATTR, scope)
 
 
+#: Load-time inferred bond pairs kept on the model for union-on-rebuild.
+_BASELINE_ATTR = "_pxviewer_baseline_bonds"
+_BASELINE_LABELS_ATTR = "_pxviewer_baseline_labels"
+
+
+def _atom_labels(model: Any) -> list:
+    """A per-i_seq identity label — catches a hierarchy rebuild shifting an
+    index onto a different atom before a baseline pair is restored onto it."""
+    return [(a.chain_id, a.resid(), a.name, a.altloc, a.resname)
+            for a in model.get_hierarchy().atoms_with_labels()]
+
+
+def _bond_table(model: Any) -> dict:
+    """{sorted i_seq pair: (distance_ideal, weight, slack, limit, top_out)}
+    for every bond proxy the restraints manager currently carries."""
+    rm = model.get_restraints_manager()
+    proxies = rm.geometry.pair_proxies(
+        sites_cart=model.get_sites_cart()).bond_proxies.simple
+    table = {}
+    for p in proxies:
+        key = (min(int(p.i_seqs[0]), int(p.i_seqs[1])),
+               max(int(p.i_seqs[0]), int(p.i_seqs[1])))
+        table[key] = (float(p.distance_ideal), float(p.weight),
+                      float(p.slack), float(p.limit), bool(p.top_out))
+    return table
+
+
+def _edited_out_bond_pairs(model: Any, scope: Any) -> set:
+    """Bond pairs an authored edit explicitly deletes — never restored."""
+    removed = set()
+    for entry in getattr(scope, "bond", None) or []:
+        if getattr(entry, "action", "add") not in ("delete", "remove"):
+            continue
+        try:
+            sels = [model.selection(getattr(entry, f"atom_selection_{n}"))
+                    for n in (1, 2)]
+            idx = [int(s.iselection()[0]) for s in sels
+                   if s is not None and s.count_selected() == 1]
+            if len(idx) == 2:
+                removed.add((min(idx), max(idx)))
+        except Exception:
+            continue
+    return removed
+
+
+def _restore_baseline_bonds(model: Any, scope: Any) -> int:
+    """Re-add load-time inferred bonds the positional rebuild dropped.
+
+    Rebuilds infer bonds from *current* coordinates: a pair tugged past the
+    inference distance ceases to look bonded and silently leaves the restraint
+    set (figfuzz: tug Zn + any edits call + minimize -> 4.32 A instead of
+    2.30 A). The first build on a model snapshots its inferred pairs; here we
+    union them back — unless an authored edit explicitly deleted the pair, or
+    the hierarchy shifted the i_seqs onto different atoms (labels recorded at
+    baseline catch that)."""
+    baseline = getattr(model, _BASELINE_ATTR, None)
+    labels = getattr(model, _BASELINE_LABELS_ATTR, None)
+    if baseline is None:
+        setattr(model, _BASELINE_ATTR, _bond_table(model))
+        setattr(model, _BASELINE_LABELS_ATTR, _atom_labels(model))
+        return 0
+    current = _bond_table(model)
+    removed = _edited_out_bond_pairs(model, scope)
+    now_labels = _atom_labels(model)
+    from cctbx_geometry_restraints_ext import bond_simple_proxy
+    proxies = []
+    for (i, j), (ideal, weight, slack, limit, top_out) in baseline.items():
+        if (i, j) in current or (i, j) in removed:
+            continue
+        if i >= len(now_labels) or j >= len(now_labels) or labels is None \
+                or now_labels[i] != labels[i] or now_labels[j] != labels[j]:
+            continue
+        proxies.append(bond_simple_proxy(
+            i_seqs=(i, j), distance_ideal=ideal, weight=weight,
+            slack=slack, limit=limit, top_out=top_out, origin_id=0))
+    if proxies:
+        # Default cutoff caps at 5.1 A — a baseline pair tugged farther than
+        # that is exactly the case this restore exists for, so size the ASU
+        # buffer for the pairs actually being re-added.
+        sites = np.asarray(model.get_sites_cart().as_numpy_array())
+        farthest = max(np.linalg.norm(sites[p.i_seqs[0]] - sites[p.i_seqs[1]])
+                       for p in proxies)
+        model.get_restraints_manager().geometry\
+            .add_new_bond_restraints_in_place(
+                proxies, model.get_sites_cart(),
+                max_distance_between_connecting_atoms=5.0 + farthest)
+    setattr(model, "_pxviewer_restored_bonds", len(proxies))
+    return len(proxies)
+
+
 def build_restraints(model: Any, *, make_restraints: bool = True, force: bool = False) -> None:
     """Process ``model``'s restraints, folding in any edits carried on it — the one call
     every pxviewer restraint build (minimize, drag) goes through, so custom bonds/angles/
@@ -609,3 +699,5 @@ def build_restraints(model: Any, *, make_restraints: bool = True, force: bool = 
             # the way -- see edits_from_phil.
             params.geometry_restraints.edits = scope
         model.process(pdb_interpretation_params=params, make_restraints=make_restraints)
+        if make_restraints and model.restraints_manager_available():
+            _restore_baseline_bonds(model, scope)

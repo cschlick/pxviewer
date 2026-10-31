@@ -1527,6 +1527,48 @@ def exercise_export_and_edit_paths_validate_before_io():
         app.stop()
 
 
+def exercise_restraint_rebuild_keeps_load_time_inferred_bonds():
+    """A displaced model's inferred bonds survive an edits-table rebuild.
+
+    force=True rebuilds infer bonds at *current* positions, so a pair tugged
+    past the inference distance used to silently leave the restraint set
+    (figfuzz: tug Zn + clear_edits -> minimize drifted to 4.32 A instead of
+    2.30 A). The first build's pairs now union back in."""
+    import numpy as np
+    from scitbx.array_family import flex
+
+    from pxviewer.appcore import AppCore
+    from pxviewer import edits as edits_mod
+
+    app = AppCore(port=0)
+    try:
+        app._webapp.start()
+        app.load_file(str(data_path("zn_site.pdb")))
+        mid = app._models[0]["id"]
+        model = app._models[0]["session"].model
+        atoms = model.get_hierarchy().atoms()
+        zn = next(i for i, a in enumerate(atoms) if a.element.strip() == "ZN")
+
+        def zn_pairs():
+            proxies = model.get_restraints_manager().geometry.pair_proxies(
+                sites_cart=model.get_sites_cart()).bond_proxies.simple
+            return {(min(p.i_seqs), max(p.i_seqs))
+                    for p in proxies if zn in tuple(p.i_seqs)}
+
+        edits_mod.build_restraints(model)  # deterministic baseline snapshot
+        baseline = zn_pairs()
+        assert baseline, "zn_site should load with inferred Zn bonds"
+        sites = model.get_sites_cart().as_numpy_array()
+        sites[zn] += (4.8, 0.0, 0.0)
+        model.set_sites_cart(flex.vec3_double(sites))
+        app.clear_edits(mid)  # unrelated edits touch -> force rebuild
+        assert zn_pairs() == baseline, \
+            f"inferred Zn bonds dropped on displaced rebuild: {zn_pairs()}"
+        assert getattr(model, "_pxviewer_restored_bonds", 0) == len(baseline)
+    finally:
+        app.stop()
+
+
 def exercise_pairing_and_volume_controls_validate_before_mutation():
     """Registry and volume controls are transactional too: a malformed group id,
     truthy boolean, half-box, bad sphere radius or downsample factor cannot
