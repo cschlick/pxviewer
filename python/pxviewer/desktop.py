@@ -3643,6 +3643,43 @@ class ControlsWindow:
         pad_row.addWidget(pad_tail)
         pad_row.addStretch()
         sg.addLayout(pad_row)
+
+        # Camera state as JSON over the clipboard: the same dict camera_state()
+        # reports and set_camera() consumes, so a view round-trips between the
+        # pane and a script with no slots or files in between.
+        from PySide6.QtWidgets import QApplication, QPushButton
+        view_row = QHBoxLayout()
+        view_lab = QLabel("View")
+        view_lab.setMinimumWidth(80)
+        copy_btn = QPushButton("Copy view")
+        copy_btn.setToolTip(
+            "Copy the camera state (target, position, up, fov) to the clipboard "
+            "as JSON — set_camera() takes the same dict, so a view round-trips "
+            "through scripts and sessions.")
+        paste_btn = QPushButton("Paste view")
+        paste_btn.setToolTip(
+            "Restore the camera from a camera_state() dict on the clipboard.")
+        def _copy_view():
+            import json as _json
+            state = self._desktop.camera_state()
+            if state is not None:
+                QApplication.clipboard().setText(_json.dumps(state))
+        def _paste_view():
+            import json as _json
+            try:
+                state = _json.loads(QApplication.clipboard().text())
+            except ValueError:
+                self._desktop._warn(
+                    "clipboard does not hold a camera_state dict")
+                return
+            self._safe(lambda: self._desktop.set_camera(state))
+        copy_btn.clicked.connect(_copy_view)
+        paste_btn.clicked.connect(_paste_view)
+        view_row.addWidget(view_lab)
+        view_row.addWidget(copy_btn)
+        view_row.addWidget(paste_btn)
+        view_row.addStretch()
+        sg.addLayout(view_row)
         layout.addWidget(selection)
 
         defaults = QGroupBox("New model defaults")
@@ -4108,6 +4145,16 @@ class ControlsWindow:
                     lambda: self._desktop.set_volume_sphere(
                         vid, (self._desktop.volume_sphere_state(vid).get("mode")
                               or "view"), r, refresh=False)))
+            self._add_box_row(
+                live.get("box"),
+                on_pick=lambda mode, r: self._safe(
+                    lambda: self._desktop.set_volume_box(
+                        vid, self._camera_target() if mode != "off" else None,
+                        float(r) if mode != "off" else None)),
+                on_radius=lambda r: self._safe(
+                    lambda: self._desktop.set_volume_box(
+                        vid, (self._desktop.volume_appearance(vid).get("box")
+                              or {}).get("center"), float(r))))
 
             def _set_mask(radius, it=it):
                 it["mask_radius"] = radius
@@ -4512,6 +4559,57 @@ class ControlsWindow:
         row.addWidget(radius)
         self._appearance_layout.addLayout(row)
         return combo, radius
+
+    def _add_box_row(self, box, on_pick, on_radius):
+        """The clip box — carve the map's grid to a cube before meshing.
+
+        Unlike the Clip sphere (a shader-side clip that follows), the box cuts
+        the served density file itself — marching cubes never sees the outside,
+        which is what makes a clipped mesh on a huge map cheap. The center is
+        frozen at the moment it is armed: it is where the camera's target was,
+        not a following clip. Re-pick "At view center" to re-center.
+        """
+        from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel
+
+        box = dict(box or {})
+        row = QHBoxLayout()
+        lab = QLabel("Clip box")
+        lab.setMinimumWidth(80)
+        row.addWidget(lab)
+        combo = QComboBox()
+        combo.addItem("Off", "off")
+        combo.addItem("At view center", "view")
+        combo.setCurrentIndex(1 if box else 0)
+        radius = QDoubleSpinBox()
+        radius.setRange(1.0, 200.0)
+        radius.setDecimals(1)
+        radius.setSingleStep(1.0)
+        radius.setSuffix(" Å")
+        radius.setValue(float(box.get("radius") or 10.0))
+        radius.setEnabled(bool(box))
+        tip = ("Carve the map's density grid to a cube — half-width here — around "
+               "the camera's target at the moment it is armed. Unlike the Clip "
+               "sphere this cuts the file itself, so contouring and meshing stay "
+               "cheap on huge maps. Re-pick 'At view center' to re-center.")
+        lab.setToolTip(tip)
+        combo.setToolTip(tip)
+        radius.setToolTip(tip)
+        combo.currentIndexChanged.connect(
+            lambda _i, c=combo, r=radius: (
+                r.setEnabled(c.currentData() != "off"),
+                on_pick(c.currentData(),
+                        float(r.value()) if c.currentData() != "off" else None)))
+        radius.valueChanged.connect(
+            lambda v, c=combo: on_radius(float(v))
+            if c.currentData() != "off" else None)
+        row.addWidget(combo)
+        row.addWidget(radius)
+        self._appearance_layout.addLayout(row)
+        return combo, radius
+
+    def _camera_target(self):
+        state = self._desktop.camera_state()
+        return None if state is None else list(state.get("target") or [])
 
     def _add_opacity_row(self, current, on_change):
         """Opacity as a slider with its value beside it (QSlider is integer-only)."""
