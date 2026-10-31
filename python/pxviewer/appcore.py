@@ -4380,6 +4380,12 @@ class AppCore:
         takes the better part of a second, and stalling that loop for it means the
         viewer goes deaf and blind exactly as the drag begins.
         """
+        if not self._tug_enabled:
+            # set_tug_enabled disarms the viewer gesture, but the flag meant
+            # "no coordinate-changing drags", not "no drag messages" — an event
+            # that still arrives (API path, or queued before the toggle) must
+            # not reach the worker and move atoms (figfuzz MINOR_ISSUES).
+            return
         if action == "arm":
             # Refine drag enabled: a drag is imminent. Do exactly what Pause does —
             # stop any running minimization (same call, same message) — so by the time the
@@ -4411,11 +4417,15 @@ class AppCore:
         import queue
 
         while not self._stopped:
-            free_running = self._tug is not None and self._tug_continuous
+            free_running = (self._tug is not None and self._tug_continuous
+                            and self._tug_enabled)
             waiting = []
             if not free_running:
                 try:
-                    waiting.append(self._tug_queue.get(timeout=0.2))
+                    item = self._tug_queue.get(timeout=0.2)
+                    # A drag queued before the toggle off is dropped, not served.
+                    if self._tug_enabled:
+                        waiting.append(item)
                 except queue.Empty:
                     continue
             while True:
