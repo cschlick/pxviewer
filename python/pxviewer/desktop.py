@@ -4096,115 +4096,59 @@ class ControlsWindow:
     def _volume_pane_rows(self, vid, it, live):
         """The volume Appearance pane as data — the spec every renderer draws.
 
-        Each entry is ``(kind, params)``: the row's kind, its state, and the
-        setter callbacks (which end at AppCore verbs either way). The Qt
-        renderer below maps kinds to the existing ``_add_*_row`` builders, so
-        nothing is reimplemented; a web renderer draws the same rows rather
-        than transcribing this pane a second time.
+        Row list, labels, options, values and verb names come from
+        ``panespec.volume_pane_rows``; this layer resolves the declarative
+        setters into the callables the Qt row builders take — recording the
+        change in ``it`` for the pane signature — and supplies the compound
+        rows' binding plumbing (the sphere's mode/radius pair, the box's
+        camera-target center), which is per-kind renderer code on any client.
         """
-        def _set_style(v):
-            it["style"] = v
-            self._safe(lambda: self._desktop.set_volume_style(vid, v))
-
-        def _set_color(v):
-            # "Local resolution" rides the same dropdown as the flat colors:
-            # both answer "what colors this map", so two controls for one
-            # question (a color row AND a separate checkbox) made each look
-            # unrelated to the other. Picking it turns the coloring on;
-            # picking any color returns to a flat surface in that color.
-            if v == "localres":
-                it["color_by_resolution"] = True
-                self._safe(lambda: self._desktop.set_color_by_resolution(vid, True))
-                return
-            if it.get("color_by_resolution"):
-                it["color_by_resolution"] = False
-                self._safe(lambda: self._desktop.set_color_by_resolution(vid, False))
-            it["color"] = v
-            self._safe(lambda: self._desktop.set_volume_color(vid, v))
-
-        def _set_localres_ds(v):
-            it["localres_downsample"] = v
-            self._safe(lambda: self._desktop.set_volume_downsample(vid, v))
-
-        def _set_opacity(v):
-            it["opacity"] = v
-            self._safe(lambda: self._desktop.set_volume_opacity(vid, v))
-
-        def _set_iso(v):
-            it["iso"] = v
-            self._safe(lambda: self._desktop.set_volume_iso(vid, v))
-
-        def _set_clip(front, back):
-            it["clip"] = (front, back)
-            self._safe(lambda: self._desktop.set_volume_clip(vid, front, back))
-
-        def _set_mask(radius):
-            it["mask_radius"] = radius
-            self._safe(lambda: self._desktop.set_volume_mask(vid, radius))
-
-        rows = [
-            ("combo", {"label": "Style", "options": _VOLUME_STYLE_OPTIONS,
-                       "value": live.get("style"), "setter": _set_style}),
-            # Downsample is a property of how any map is drawn: the plain
-            # isosurface redraws from an on-lattice decimated copy, and the
-            # color-by-resolution surface (when active) rebuilds from its held
-            # grids at the same factor. Plain maps default to Full; the
-            # localres wizard defaults its map to 4x.
-            ("combo", {"label": "Downsample",
-                       "options": [("Full", 1), ("2\u00d7", 2),
-                                   ("4\u00d7", 4), ("8\u00d7", 8)],
-                       "value": int(it.get("localres_downsample") or 1),
-                       "setter": _set_localres_ds}),
-            ("color", {"value": ("localres" if it.get("color_by_resolution")
-                                 else live.get("color")),
-                       "setter": _set_color,
-                       "themes": ([("Local resolution", "localres")]
-                                  if it.get("resolution_map") else None),
-                       "title": "Map color"}),
-            ("opacity", {"value": live.get("opacity"), "setter": _set_opacity}),
-            ("iso", {"value": live.get("iso"), "setter": _set_iso,
-                     "max_sigma": live.get("max_sigma")}),
-            ("clip", {"value": live.get("clip"), "setter": _set_clip}),
-            ("sphere", {"state": live.get("sphere"), "allow_selection": False,
-                "on_pick": lambda mode, r: self._safe(
-                    lambda: self._desktop.set_volume_sphere(vid, mode, r)),
-                "on_radius": lambda r: self._safe(
-                    lambda: self._desktop.set_volume_sphere(
-                        vid, (self._desktop.volume_sphere_state(vid).get("mode")
-                              or "view"), r, refresh=False))}),
-            ("box", {"state": live.get("box"),
-                "on_pick": lambda mode, r: self._safe(
-                    lambda: self._desktop.set_volume_box(
+        from . import panespec
+        app = self._desktop
+        rows = []
+        for kind, p in panespec.volume_pane_rows(vid, {**it, **live}):
+            q = dict(p)
+            if "setter" in q:
+                bound = panespec.resolve(app, vid, q["setter"])
+                if kind == "color":
+                    # The localres-vs-flat conditional lives in the verb; the
+                    # pane side only keeps its snapshot of the mode current.
+                    def _setter(*a, _b=bound):
+                        v = a[-1]
+                        it["color_by_resolution"] = (v == "localres")
+                        if v != "localres":
+                            it["color"] = v
+                        self._safe(lambda: _b(*a))
+                else:
+                    field = q.get("record")
+                    def _setter(*a, _b=bound, _f=field):
+                        it[_f] = a[0] if len(a) == 1 else a
+                        self._safe(lambda: _b(*a))
+                q["setter"] = _setter
+            if kind == "sphere":
+                q["on_pick"] = lambda mode, r: self._safe(
+                    lambda: app.set_volume_sphere(vid, mode, r))
+                q["on_radius"] = lambda r: self._safe(
+                    lambda: app.set_volume_sphere(
+                        vid, (app.volume_sphere_state(vid).get("mode")
+                              or "view"), r, refresh=False))
+            elif kind == "box":
+                q["on_pick"] = lambda mode, r: self._safe(
+                    lambda: app.set_volume_box(
                         vid, self._camera_target() if mode != "off" else None,
-                        float(r) if mode != "off" else None)),
-                "on_radius": lambda r: self._safe(
-                    lambda: self._desktop.set_volume_box(
-                        vid, (self._desktop.volume_appearance(vid).get("box")
-                              or {}).get("center"), float(r)))}),
-            ("mask", {"value": live.get("mask_radius"),
-                      "enabled": self._desktop.can_mask_volume(vid),
-                      "setter": _set_mask}),
-        ]
-        if it.get("color_by_resolution"):
-            # The coloring's own settings, shown only while "Local resolution"
-            # is the selected coloring (the Color dropdown is the switch; this
-            # panel is its detail) — the shared value-scale builder, so the
-            # map's range control is the identical widget a model's B-factor
-            # coloring gets.
-            def _set_map_domain(lo_v, hi_v):
-                it["localres_domain"] = (lo_v, hi_v)
-                self._safe(lambda: self._desktop.set_localres_domain(
-                    vid, lo_v, hi_v))
-            rows.append(("value_scale", {
-                "title": "Local resolution", "domain": it.get("localres_domain"),
-                "unit": " \u00c5", "setter": _set_map_domain,
-                "on_fit": lambda: self._safe(
-                    lambda: self._desktop.fit_localres_domain(vid)),
-                "on_reset": lambda: self._safe(
-                    lambda: self._desktop.reset_localres_domain(vid)),
-                "fit_label": "Fit to surface",
-                "fit_tip": "Span the ramp over the resolution values inside the "
-                           "current contour \u2014 what is actually on screen."}))
+                        float(r) if mode != "off" else None))
+                q["on_radius"] = lambda r: self._safe(
+                    lambda: app.set_volume_box(
+                        vid, (app.volume_appearance(vid).get("box")
+                              or {}).get("center"), float(r)))
+            elif kind == "value_scale":
+                q["on_fit"] = lambda: self._safe(
+                    lambda: app.fit_localres_domain(vid))
+                q["on_reset"] = lambda: self._safe(
+                    lambda: app.reset_localres_domain(vid))
+            elif kind == "mask":
+                q["enabled"] = app.can_mask_volume(vid)
+            rows.append((kind, q))
         return rows
 
     def _render_pane_rows(self, rows, add_combo):

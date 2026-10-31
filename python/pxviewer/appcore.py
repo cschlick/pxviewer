@@ -5766,6 +5766,20 @@ class AppCore:
                              lambda c, ref, v: c.set_volume_color(ref, v))
 
 
+    def set_volume_color_or_coloring(self, vid: str, color: str) -> None:
+        """The pane's Color row: "localres" is a theme entry that turns
+        resolution coloring on; any real color switches the coloring back off
+        and flats the surface in that color. The conditional lives here, not
+        in a pane, so every renderer inherits it."""
+        if color == "localres":
+            self.set_color_by_resolution(vid, True)
+            return
+        entry = self._volume_entry(vid)
+        if entry is not None and entry.get("color_by_resolution"):
+            self.set_color_by_resolution(vid, False)
+        self.set_volume_color(vid, color)
+
+
     def set_volume_negative_color(self, vid: str, color: str) -> None:
         """Set a difference map's negative-contour color live.
 

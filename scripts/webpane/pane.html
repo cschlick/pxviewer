@@ -1,0 +1,175 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>pxviewer</title>
+<style>
+body{margin:0;font:13px system-ui;display:flex;height:100vh}
+#sidebar{width:340px;min-width:300px;border-right:1px solid #ccc;
+         display:flex;flex-direction:column;background:#fafafa}
+#loaded{max-height:30%;overflow-y:auto;border-bottom:1px solid #ddd;
+        padding:8px}
+#loaded h2{margin:0 0 6px;font-size:12px;text-transform:uppercase;color:#888}
+#loaded .obj{padding:2px 6px;border-radius:4px;cursor:default}
+#loaded .obj.active{background:#dce9ff;font-weight:600}
+#tabs{display:flex;border-bottom:1px solid #ddd;background:#eee}
+#tabs div{padding:7px 14px;cursor:pointer;font-size:12px}
+#tabs div.on{background:#fafafa;border-bottom:2px solid #4a7fd0;font-weight:600}
+#pages{flex:1;overflow-y:auto;padding:10px}
+.page{display:none}.page.on{display:block}
+.w{margin:6px 0}.w label{display:block;color:#444;margin-bottom:2px}
+.w input[type=range]{width:100%}
+.w button{padding:4px 10px}
+.w>div>label{display:inline}
+h3{font-size:11px;text-transform:uppercase;color:#888;margin:14px 0 4px}
+#viewer{flex:1;border:0}
+</style></head><body>
+<div id="sidebar">
+  <div id="loaded"><h2>Loaded</h2><div id="objects"></div></div>
+  <div id="tabs">
+    <div class="on" data-p="appearance">Appearance</div>
+    <div data-p="selection">Selection</div>
+    <div data-p="tools">Tools</div>
+  </div>
+  <div id="pages">
+    <div class="page on" id="page-appearance"><div id="widgets"></div></div>
+    <div class="page" id="page-selection"><i>selection pane — see kernel</i></div>
+    <div class="page" id="page-tools"><i>tools — see kernel</i></div>
+  </div>
+</div>
+<iframe id="viewer"></iframe>
+<script>
+const params=new URLSearchParams(location.search);
+document.getElementById('viewer').src=params.get('viewer')||'about:blank';
+const bridge=params.get('bridge')||`${location.host}`;
+document.querySelectorAll('#tabs div').forEach(t=>t.onclick=()=>{
+  document.querySelectorAll('#tabs div').forEach(x=>x.classList.remove('on'));
+  document.querySelectorAll('.page').forEach(x=>x.classList.remove('on'));
+  t.classList.add('on');
+  document.getElementById('page-'+t.dataset.p).classList.add('on');});
+const params=new URLSearchParams(location.search);
+document.getElementById('viewer').src=params.get('viewer')||'about:blank';
+const bridge=params.get('bridge')||`${location.host}`;
+document.querySelectorAll('#tabs div').forEach(t=>t.onclick=()=>{
+  document.querySelectorAll('#tabs div').forEach(x=>x.classList.remove('on'));
+  document.querySelectorAll('.page').forEach(x=>x.classList.remove('on'));
+  t.classList.add('on');
+  document.getElementById('page-'+t.dataset.p).classList.add('on');});
+const ws=new WebSocket(`ws://${bridge}/api/kernels/kernel/channels`);
+const mk=t=>document.createElement(t);
+const vid=params.get('vid')||'volume-1';
+async function callVerb(verb,args){
+  await fetch(`http://${bridge}/verb`,{method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({verb,vid,args})});
+}
+
+// ---------- the spec renderer: one builder per row kind ----------------
+const label=t=>{const l=mk('label');l.textContent=t;return l;};
+const rowOf=(l,el)=>{const d=mk('div');d.className='w';d.append(l,el);return d;};
+const builders={
+  combo:(r)=>{
+    const sel=mk('select');
+    (r.options||[]).forEach(([text,val])=>{
+      const o=mk('option');o.textContent=text;o.value=JSON.stringify(val);
+      if(JSON.stringify(val)===JSON.stringify(r.value))o.selected=true;
+      sel.appendChild(o);});
+    sel.onchange=()=>callVerb(r.setter.verb,[JSON.parse(sel.value)]);
+    return rowOf(label(r.label),sel);
+  },
+  color:(r)=>{
+    const sel=mk('select');
+    const colors=['#80FFDB','#4682B4','white','gray','red','green','yellow','magenta','cyan','orange'];
+    (r.themes||[]).forEach(([text,val])=>{
+      const o=mk('option');o.textContent=text;o.value=val;sel.appendChild(o);});
+    colors.forEach(c=>{
+      const o=mk('option');o.textContent=c;o.value=c;sel.appendChild(o);});
+    sel.value=r.value;
+    sel.onchange=()=>callVerb(r.setter.verb,[sel.value]);
+    return rowOf(label(r.title||'Color'),sel);
+  },
+  opacity:(r)=>slider(r.label,r.value??1,0,1,0.05,r.setter.verb),
+  iso:(r)=>slider(r.label+' (σ)',r.value??1,0.1,r.max_sigma??8,0.1,r.setter.verb),
+  mask:(r)=>slider(r.label+' radius',r.value??0,0,20,0.5,r.setter.verb),
+  clip:(r)=>{
+    const d=mk('div');d.className='w';
+    const lo=mk('input'),hi=mk('input');
+    const v=r.value||[0,1];
+    [lo,hi].forEach(i=>{i.type='range';i.min=-0.5;i.max=1.5;i.step=0.02;i.style.width='48%';});
+    lo.value=v[0];hi.value=v[1];
+    const val=mk('span');val.textContent=` ${lo.value}–${hi.value}`;
+    const upd=()=>{val.textContent=` ${lo.value}–${hi.value}`;
+      callVerb(r.setter.verb,[+lo.value,+hi.value]);};
+    lo.onchange=upd;hi.onchange=upd;
+    d.append(label('Clip slab'),lo,hi,val);return d;
+  },
+  sphere:(r)=>{
+    const d=mk('div');d.className='w';
+    const sel=mk('select');
+    ['off','view','point'].forEach(m=>{
+      const o=mk('option');o.textContent=m;o.value=m;sel.appendChild(o);});
+    sel.value=(r.state&&r.state.mode)||'off';
+    const rad=mk('input');rad.type='number';rad.min=0.5;rad.max=500;
+    rad.step=1;rad.value=(r.state&&r.state.radius)||10;rad.style.width='60px';
+    sel.onchange=()=>callVerb(r.on_pick.verb,[sel.value,+rad.value]);
+    rad.onchange=()=>callVerb(r.on_radius.verb,[sel.value,+rad.value]);
+    d.append(label('Clip sphere'),sel,rad);return d;
+  },
+  box:(r)=>{
+    const d=mk('div');d.className='w';
+    const sel=mk('select');
+    ['off','view'].forEach(m=>{
+      const o=mk('option');o.textContent=m;o.value=m;sel.appendChild(o);});
+    sel.value=r.state?'view':'off';
+    const rad=mk('input');rad.type='number';rad.min=1;rad.max=200;rad.step=1;
+    rad.value=(r.state&&r.state.radius)||8;rad.style.width='60px';
+    sel.onchange=()=>callVerb(r.on_pick.verb,
+      sel.value==='off'?[null,null]:['{camera}',+rad.value]);
+    rad.onchange=()=>callVerb(r.on_radius.verb,
+      (r.state&&r.state.center)||['{camera}', +rad.value]);
+    d.append(label('Clip box'),sel,rad);return d;
+  },
+  value_scale:(r)=>{
+    const d=mk('div');d.className='w';
+    const lo=mk('input'),hi=mk('input');
+    const v=r.domain||[0,0];
+    [lo,hi].forEach(i=>{i.type='number';i.step=0.1;i.style.width='60px';});
+    lo.value=v[0];hi.value=v[1];
+    const fit=mk('button');fit.textContent=r.fit_label||'Fit';
+    fit.onclick=()=>callVerb(r.on_fit.verb,[]);
+    const rst=mk('button');rst.textContent='Reset';
+    rst.onclick=()=>callVerb(r.on_reset.verb,[]);
+    const go=()=>callVerb(r.setter.verb,[+lo.value,+hi.value]);
+    lo.onchange=go;hi.onchange=go;
+    d.append(label(r.title),lo,hi,fit,rst);return d;
+  },
+};
+function slider(desc,val,lo,hi,step,verb){
+  const d=mk('div');d.className='w';
+  const inp=mk('input');inp.type='range';inp.min=lo;inp.max=hi;
+  inp.step=step;inp.value=val;
+  const out=mk('span');out.textContent=' '+inp.value;
+  inp.oninput=()=>out.textContent=' '+inp.value;
+  inp.onchange=()=>callVerb(verb,[+inp.value]);
+  d.append(label(desc),inp,out);return d;
+}
+async function buildPane(){
+  const spec=await (await fetch(`http://${bridge}/pane-spec?vid=${vid}`)).json();
+  const host=document.getElementById('widgets');host.innerHTML='';
+  spec.forEach(([kind,p])=>{
+    const b=builders[kind];if(b)host.appendChild(b(p));});
+}
+buildPane();
+ws.onmessage=ev=>{
+  const m=JSON.parse(ev.data);const c=m.content||{};
+  const t=m.header.msg_type;
+  if(t==='comm_open'&&c.target_name==='jupyter.widget'){
+    const model=c.data?.state||{};
+    const classes=model._dom_classes||[];
+    let host=null;
+    if(classes.includes('px-objects'))host='objects';
+    if(classes.includes('px-sel'))host='page-selection';
+    if(classes.includes('px-tools'))host='page-tools';
+    if(!host)return;
+    const d=mk('div');d.innerHTML=model.value??'';
+    document.getElementById(host).appendChild(d);
+  }
+};
+</script></body></html>
