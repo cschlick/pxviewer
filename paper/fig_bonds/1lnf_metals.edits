@@ -1,0 +1,219 @@
+geometry_restraints.edits {
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  800 and name ZN
+    atom_selection_2 = chain E and resseq  166 and name OE1
+    distance_ideal = 2.378
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  800 and name ZN
+    atom_selection_2 = chain E and resseq  166 and name OE2
+    distance_ideal = 2.242
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  800 and name ZN
+    atom_selection_2 = chain E and resseq  906 and name O
+    distance_ideal = 2.384
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  800 and name ZN
+    atom_selection_2 = chain E and resseq  907 and name O
+    distance_ideal = 2.276
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  901 and name CA
+    atom_selection_2 = chain E and resseq  138 and name OD2
+    distance_ideal = 2.307
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  901 and name CA
+    atom_selection_2 = chain E and resseq  177 and name OE1
+    distance_ideal = 2.520
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  901 and name CA
+    atom_selection_2 = chain E and resseq  177 and name OE2
+    distance_ideal = 2.832
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  901 and name CA
+    atom_selection_2 = chain E and resseq  185 and name OD1
+    distance_ideal = 2.407
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  901 and name CA
+    atom_selection_2 = chain E and resseq  187 and name O
+    distance_ideal = 2.203
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  901 and name CA
+    atom_selection_2 = chain E and resseq  190 and name OE1
+    distance_ideal = 2.421
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  901 and name CA
+    atom_selection_2 = chain E and resseq  190 and name OE2
+    distance_ideal = 2.531
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  901 and name CA
+    atom_selection_2 = chain E and resseq  925 and name O
+    distance_ideal = 2.560
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  902 and name CA
+    atom_selection_2 = chain E and resseq  177 and name OE2
+    distance_ideal = 2.268
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  902 and name CA
+    atom_selection_2 = chain E and resseq  183 and name O
+    distance_ideal = 2.424
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  902 and name CA
+    atom_selection_2 = chain E and resseq  185 and name OD2
+    distance_ideal = 2.233
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  902 and name CA
+    atom_selection_2 = chain E and resseq  190 and name OE2
+    distance_ideal = 2.263
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  902 and name CA
+    atom_selection_2 = chain E and resseq  905 and name O
+    distance_ideal = 2.352
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  902 and name CA
+    atom_selection_2 = chain E and resseq  908 and name O
+    distance_ideal = 2.265
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  903 and name CA
+    atom_selection_2 = chain E and resseq   57 and name OD1
+    distance_ideal = 2.380
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  903 and name CA
+    atom_selection_2 = chain E and resseq   57 and name OD2
+    distance_ideal = 2.596
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  903 and name CA
+    atom_selection_2 = chain E and resseq   59 and name OD1
+    distance_ideal = 2.317
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  903 and name CA
+    atom_selection_2 = chain E and resseq   61 and name O
+    distance_ideal = 2.241
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  903 and name CA
+    atom_selection_2 = chain E and resseq  910 and name O
+    distance_ideal = 2.349
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  903 and name CA
+    atom_selection_2 = chain E and resseq  911 and name O
+    distance_ideal = 2.318
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  903 and name CA
+    atom_selection_2 = chain E and resseq  966 and name O
+    distance_ideal = 2.475
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  904 and name CA
+    atom_selection_2 = chain E and resseq  193 and name O
+    distance_ideal = 2.409
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  904 and name CA
+    atom_selection_2 = chain E and resseq  194 and name O
+    distance_ideal = 2.342
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  904 and name CA
+    atom_selection_2 = chain E and resseq  194 and name OG1
+    distance_ideal = 2.243
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  904 and name CA
+    atom_selection_2 = chain E and resseq  200 and name OD1
+    distance_ideal = 2.223
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  904 and name CA
+    atom_selection_2 = chain E and resseq  909 and name O
+    distance_ideal = 2.252
+    sigma = 0.02
+  }
+  bond {
+    action = *add delete change
+    atom_selection_1 = chain E and resseq  904 and name CA
+    atom_selection_2 = chain E and resseq  932 and name O
+    distance_ideal = 2.430
+    sigma = 0.02
+  }
+}
