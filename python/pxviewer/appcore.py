@@ -295,6 +295,20 @@ def _rep_shows_atoms(rep: str) -> bool:
     return rep in _ATOM_REPS
 
 
+def _electron_weight(atom) -> float:
+    """Electrons x occupancy — a molmap atom's contribution to generated density.
+    Elements the table does not know (X, blanks) contribute like a hydrogen."""
+    try:
+        from cctbx.eltbx import tiny_pse
+        number = tiny_pse.table(atom.element.strip()).atomic_number()
+    except Exception:
+        number = 1
+    try:
+        return float(number) * float(atom.occ)
+    except Exception:
+        return float(number)
+
+
 def _structure_type_groups(session) -> dict:
     """Map each present structure type -> its atom indices, via cctbx's residue class.
 
@@ -421,7 +435,6 @@ def _make_bridge():
         atom_picked = Signal(str, int, bool, str)  # (model id, atom index or -1, shift held, hit repr name) — a click, any mode
         status_changed = Signal(str)
         status_warned = Signal(str)  # like status_changed, but flashed so it is noticed
-        interactions_changed = Signal(bool)
         structure_changed = Signal(object)  # the active LiveSession (or None)
         loaded_changed = Signal(object)     # {groups, items} for the Loaded tree
         restraints_changed = Signal(object)  # a model's restraints were rebuilt (model id)
@@ -516,10 +529,11 @@ class AppCore:
         self._mcp_port = mcp_port
         # Whether objects can be hidden at all. Hiding recomposes the scene without the
         # hidden object and reloads the page — a clean context teardown that never disposes
-        # anything mid-frame. A software renderer (SwiftShader) segfaults even on that, so
-        # hiding is refused there and the tree checkboxes are non-checkable. run_desktop sets
-        # this from the GL backend (hardware only). See pxviewer.gpu and [[gpu-webgl]].
-        self._can_hide = can_hide or self._headless
+        # anything mid-frame. A software renderer (SwiftShader) was once refused here on a
+        # misdiagnosed segfault (the crash was an object-tree use-after-free, not the
+        # renderer); re-tested working under software GL, so hiding is always allowed.
+        # Callers may still clear it post-construction where a frontend truly cannot hide.
+        self._can_hide = True
 
         self._webapp = Webapp(host=host, port=port)
 
@@ -591,9 +605,6 @@ class AppCore:
             saved_show = list(_STRUCTURE_TYPE_ORDER)
         self._default_shown_types = {
             label for label in saved_show if label in _STRUCTURE_TYPE_ORDER}
-        self._default_model_interactions = (
-            str(self._settings.value("defaults/molstar_interactions", "false")).lower()
-            in ("1", "true", "yes"))
         # Mol*'s native click-focus display is retired (the stored preference is
         # deliberately ignored): a click now runs pxviewer's own selection pipeline,
         # and the local ball-and-stick context is the Selection pane's
@@ -636,7 +647,6 @@ class AppCore:
         self._demo_thread: Optional[threading.Thread] = None
         self._selection_enabled = False
         self._tug_enabled = False
-        self._computed_interactions_visible = False
         self._load_counter = 0
 
         self._stopped = False
@@ -1871,6 +1881,8 @@ class AppCore:
         scene_dir = self._webapp.volume_dir / "scene" / str(self._scene_counter)
         scene_dir.mkdir(parents=True, exist_ok=True)
         (scene_dir / "scene.mvsj").write_text(create_volume_view(volumes=nodes))
+        import shutil as _shutil
+        _shutil.copy(scene_dir / "scene.mvsj", scene_dir.parent / "current.mvsj")
         return f"/scene/{self._scene_counter}/scene.mvsj"
 
 
@@ -1899,6 +1911,13 @@ class AppCore:
         if mvsj:
             params.append(f"mvsj={mvsj}")
         params.append("ws=" + ",".join(ws))
+        # A reload recomposes the same ws list, so the URL is byte-identical and
+        # a driver watching viewport.load cannot tell a navigation happened from
+        # a repeat of the initial load. Stamp each reload with an epoch so the
+        # URL itself says which page generation it is. (Also defeats any
+        # back/forward-cache reuse of the identical URL.)
+        self._viewport_epoch = getattr(self, "_viewport_epoch", 0) + 1
+        params.append(f"v={self._viewport_epoch}")
         self._viewport.load(f"{self._webapp.url}index.html?{'&'.join(params)}")
         # Markers ride the control session, which the reload may have changed (e.g. the
         # dummy on a blank canvas -> a model just loaded), so re-assert them onto it.
@@ -2011,6 +2030,25 @@ class AppCore:
 
     def _apply_model_rep(self, entry) -> None:
         session = entry["session"]
+        # Pane rep changes rebuild the session's representation stack wholesale.
+        # Layers the pane owns are rebuilt below; anything else in the stack was
+        # authored session-side (add_representation/color_by via the API) and the
+        # rebuild silently destroyed it (fig_metfe: a selection's context repaint
+        # wiped a staged layered scene, and a Bond edit then collapsed the display
+        # to a single palette-tinted rep). Session-authored layers are preserved
+        # across the rebuild — they stay on top, same as any later add.
+        reserved = {f"context-{entry['id']}", "measure-anchors"}
+        managed = set(entry.get("_managed_rep_ids") or ()) | reserved
+        preserve = {k: s for k, s in session._representations.items()
+                    if k not in managed}
+        built = self._apply_model_rep_layers(entry, session)
+        entry["_managed_rep_ids"] = set(built) | reserved
+        if preserve:
+            session._representations.update(preserve)
+            session._send_representations()
+
+
+    def _apply_model_rep_layers(self, entry, session) -> list:
         reps = list(entry.get("reps") or [entry["rep"]])
         rep = reps[0]
         on = self._shown_indices(entry)  # restrict to shown structure types
@@ -2039,26 +2077,30 @@ class AppCore:
             # Registered by name rather than passed as a bare array, so the representation
             # says what it is coloring by instead of "values".
             session.set_attribute(attribute["name"], values)
-            session.color_by(attribute["name"], type=rep, palette=attribute["palette"],
-                             domain=attribute["domain"], on=main_on)
+            built = [session.color_by(
+                attribute["name"], type=rep, palette=attribute["palette"],
+                domain=attribute["domain"], on=main_on)]
             # The attribute API replaces the representation list, so the model's other
             # layers are added back — carrying the same coloring. A value coloring is a
             # statement about the atoms, not about one representation of them: drawing a
             # B-factor cartoon threaded with element-colored sticks says two different
             # things about the same atom, and the legend belongs to neither.
             for extra in reps[1:]:
-                session.color_by(attribute["name"], type=extra,
-                                 palette=attribute["palette"],
-                                 domain=attribute["domain"], on=main_on, replace=False)
+                built.append(session.color_by(
+                    attribute["name"], type=extra,
+                    palette=attribute["palette"],
+                    domain=attribute["domain"], on=main_on, replace=False))
             self._add_context_layer(entry, session, on)
-            return
+            return built
+        built = []
         for i, layer in enumerate(reps):
             kwargs = self._model_color_kwargs(entry, layer)
             if main_on is not None:
                 kwargs["on"] = main_on
             method = session.set_representation if i == 0 else session.add_representation
-            method(layer, **kwargs)
+            built.append(method(layer, **kwargs))
         self._add_context_layer(entry, session, on)
+        return built
 
 
     def _add_context_layer(self, entry, session, on) -> None:
@@ -2160,16 +2202,13 @@ class AppCore:
                  # until a selection lands, then it re-fits each one. The retired
                  # Selection-pane checkbox's saved preference seeds the mode once —
                  # after that the Appearance pane's Clip sphere row is the control.
-                 "sphere": self._initial_sphere_mode(),
-                 "interactions": self._default_model_interactions, "edits": None,
+                 "sphere": self._initial_sphere_mode(), "edits": None,
                  # Opening color: a random pick from the session's current palette group
                  # (see palettes.PaletteCycler). Overridden the moment the user sets one by
                  # hand. Read by _model_color_kwargs.
                  "color_default": self._palettes.next_color()}
         self._models.append(entry)
         self._apply_model_rep(entry)
-        if entry["interactions"]:
-            session.set_computed_interactions(True)
         self._active_model_id = mid
         self._rebind_kernel_session()
         # Register this model's pick handler once (tagged with its id); the click
@@ -2318,7 +2357,22 @@ class AppCore:
         already shows atoms (ball-and-stick, spacefill, …). Safe to call from any thread."""
         mid = mid or self._active_model_id
         entry = self._model_entry(mid)
-        if entry is None or entry.get("rep") != "cartoon":
+        if entry is None:
+            return
+        # The session's layer stack is what is actually drawn — entry["rep"] only
+        # tracks pane choices, so session-level styling (add_representation layers,
+        # color_by) can leave it claiming "cartoon" while atoms are already on
+        # screen. Checking it would fire a bogus switch that clears every layer and
+        # re-tints the model with its palette color (fig_metfe: Bond after staged
+        # session reps collapsed the stack and turned the molecule orange). Only a
+        # whole-model atom layer counts: a subset layer (the selection's context
+        # layer) leaves atom markup free to land on ribbon-only atoms.
+        session_reps = getattr(entry["session"], "_representations", None)
+        if session_reps and any(
+                _rep_shows_atoms(spec.get("type")) and spec.get("on") is None
+                for spec in session_reps.values()):
+            return
+        if entry.get("rep") != "cartoon":
             return
         with self._model_fields_transaction(entry, ("rep", "reps")):
             entry["rep"] = "ball-and-stick"
@@ -3295,26 +3349,6 @@ class AppCore:
                 pass
 
 
-    def set_model_interactions(self, mid: str, visible: bool) -> None:
-        """Show/hide the computed non-covalent interactions overlay for a model."""
-        visible = self._boolean(visible, "model interactions visibility")
-        entry = self._model_entry(mid)
-        if entry is None or entry.get("interactions", False) == visible:
-            return
-        try:
-            entry["session"].set_computed_interactions(visible)
-        except Exception as exc:  # pragma: no cover - defensive
-            # "No overlay drawn" must never look identical to "no contacts found" —
-            # report the failure instead of dropping it silently, and leave the
-            # recorded state matching what actually drew.
-            import warnings
-            warnings.warn(
-                f"interactions overlay could not be applied: {exc!r}",
-                RuntimeWarning, stacklevel=2)
-            return
-        entry["interactions"] = visible
-
-
     # -- tools (measure / clashes / display) -----------------------------
 
     _MEASURE_ARITY = {"distance": 2, "angle": 3, "dihedral": 4}
@@ -3412,8 +3446,7 @@ class AppCore:
                     raise ValueError(f"no model loaded with id {target!r}")
             raw = [a[1] if isinstance(a, (tuple, list)) and len(a) == 2
                    and isinstance(a[0], str) else a for a in raw]
-            n_atoms = len(session.model.get_sites_cart())
-            atoms = self._atom_indices(raw, n_atoms)
+            atoms = self._atom_indices(raw, session.n_atoms)
         if len(atoms) != need:
             hint = ("" if atoms else
                     " — session.select()/highlight() only draw; select with "
@@ -3431,12 +3464,67 @@ class AppCore:
         # Compute the value ourselves: it lives only in the viewport's label
         # otherwise — an API measurement no caller could ever read back
         # (figfuzz i04: 'drew angle on 3 atoms' was the whole answer).
-        value = self._measure_value(session.model.get_sites_cart(), kind, atoms)
+        # Read the session's wire frame, not the model's sites: ghost rows
+        # (symmetry mates) are valid vertices, and even for ASU atoms this is
+        # what the drawn label actually measures (figfuzz i04).
+        value = self._measure_value(session._current_coords(), kind, atoms)
         return {"kind": kind, "atoms": atoms, "value": value,
                 "unit": "Å" if kind == "distance" else "°",
                 "summary": f"{kind} {value:.2f}"
                            f"{' Å' if kind == 'distance' else '°'} "
                            f"on {need} atoms"}
+
+
+    def generate_map_from_selection(self, resolution: float = 4.0,
+                                    spacing: Optional[float] = None,
+                                    padding: float = 5.0) -> str:
+        """A generated density map over the selected atoms — one Gaussian per
+        atom (weighted by electrons x occupancy, molmap-style) blurred to
+        ``resolution``. The grid sits on the atoms' own Cartesian frame, so the
+        map lands exactly under the selection. Selections across several models
+        combine into one map. Returns the new volume's id.
+        """
+        with self._scene_lock:
+            scene = {mid: list(indices)
+                     for mid, indices in self._scene_selection.items() if indices}
+        if not scene:
+            raise ValueError(
+                "select some atoms first — the map is generated over the "
+                "selection (click atoms, or select_by_expression)")
+        sites, weights, used = [], [], 0
+        for mid, indices in scene.items():
+            entry = self._model_entry(mid)
+            session = entry["session"] if entry else None
+            model = getattr(session, "model", None) if session else None
+            if model is None:
+                continue
+            # Wire coords, not model sites: ghost rows (symmetry mates) are
+            # real density contributors — the map covers the completed site.
+            xyz = session._current_coords()
+            take = np.asarray(
+                [i for i in indices if 0 <= i < len(xyz)], dtype=np.int64)
+            if take.size == 0:
+                continue
+            atoms = model.get_hierarchy().atoms()
+            w = np.array(
+                [_electron_weight(atoms[session.source_atom_index(i)])
+                 for i in take], dtype=np.float64)
+            sites.append(xyz[take])
+            weights.append(w)
+            used += int(take.size)
+        if not used:
+            raise ValueError("the selection has no atoms on a loaded model")
+
+        from .volume_io import gaussian_grid_from_sites
+        grid, spacing3, origin = gaussian_grid_from_sites(
+            np.concatenate(sites), np.concatenate(weights),
+            resolution=resolution, spacing=spacing, padding=padding)
+        res = float(resolution)
+        name = f"map from selection ({used} atoms, {res:g} Å)"
+        from .volume_io import VolumeData
+        return self._add_volume(
+            VolumeData.from_numpy(grid, spacing=spacing3, origin=origin,
+                                  name=name), name)
 
 
     @staticmethod
@@ -3445,7 +3533,9 @@ class AppCore:
 
         Distance in Angstrom; angle in degrees at the middle vertex; dihedral
         in degrees, signed (the label shows its magnitude)."""
-        xyz = sites_cart.as_numpy_array()[list(atoms)]
+        sites = sites_cart.as_numpy_array() \
+            if hasattr(sites_cart, "as_numpy_array") else np.asarray(sites_cart)
+        xyz = sites[list(atoms)]
         if kind == "distance":
             return float(np.linalg.norm(xyz[1] - xyz[0]))
         b1 = xyz[0] - xyz[1]
@@ -3463,6 +3553,197 @@ class AppCore:
             deg=True)
         return float(value) if value is not None else float("nan")
 
+
+    # -- symmetry mates -------------------------------------------------
+    # See SYMMETRY_MATES.md. Ghost rows live on the session (live.py); the
+    # app verbs here pick which mates to materialize and reload the viewport
+    # so the frontend gets the re-encoded topology.
+
+    _MATE_BOND_MAX = 2.7
+    # The connectivity table also records nonbonded neighbors within
+    # plain_pairs_radius — only near-covalent distances are cross-symmetry bonds.
+
+    @staticmethod
+    def _residue_i_seqs(hierarchy_atoms, i: int) -> list:
+        """The residue's atom i_seqs — ghosts materialize whole residues."""
+        return [a.i_seq for a in hierarchy_atoms[i].parent().parent().atoms()]
+
+    @staticmethod
+    def _cross_symmetry_edges(session, distance_max: float) -> list:
+        """Bonded pairs crossing the ASU boundary, as ``(i, j, rt_mx, distance)``.
+
+        Edge semantics: atom ``j`` under operator ``rt`` sits ``distance`` Å
+        from atom ``i`` — the ASU file is missing that bond (it exists only
+        in the pair table). ``plain_pair_sym_table`` also records nonbonded
+        neighbors inside ``plain_pairs_radius``, so the distance cutoff is
+        what separates bonds from contacts here.
+        """
+        from scitbx.array_family import flex
+        model = session.model
+        rm = model.get_restraints_manager() if model is not None else None
+        if rm is None:
+            return []
+        st = getattr(rm.geometry, "plain_pair_sym_table", None)
+        if st is None:
+            return []
+        uc = model.crystal_symmetry().unit_cell()
+        sites = np.asarray(model.get_sites_cart().as_numpy_array())
+        frac = uc.fractionalize(flex.vec3_double(sites)).as_numpy_array()
+        edges = []
+        for i, j, rt in st.symmetry_edge_list():
+            pos = np.asarray(uc.orthogonalize(flex.vec3_double(
+                [rt * tuple(frac[j])]))[0])
+            d = float(np.linalg.norm(pos - sites[i]))
+            if d <= distance_max:
+                edges.append((int(i), int(j), rt, d))
+        return edges
+
+    def show_symmetry_mates(self, mid: Optional[str] = None, *,
+                            around: Optional[list] = None,
+                            ops: Optional[list] = None,
+                            distance_max: float = _MATE_BOND_MAX) -> dict:
+        """Materialize symmetry-mate ghost atoms on a model.
+
+        Two scopes share the one mechanism:
+
+        * ``ops`` given — expand atoms under those crystallographic operators
+          (``rt_mx`` objects, ``rt_mx``-parseable strings, or ``smx()`` indices).
+          ``around`` (or the scene selection) limits the expansion to those
+          atoms' residues; without either it is a full partner ASU.
+        * ``ops`` left ``None`` — *bonded* scope: the cross-boundary bonds
+          ``plain_pair_sym_table`` records within ``distance_max`` Å. With a
+          selection this is the surgical path — select the Zn and the missing
+          His ligands appear; without one every bonded edge is completed.
+
+        Ghost rows are read-only copies carrying the source atom's chemistry;
+        coincident sites (special positions) fold onto the existing atom.
+        The viewport reloads so the frontend gets the extended topology.
+        Returns ``{"mid", "ghosts", "indices", "ops", "edges"}``.
+        """
+        entry = self._model_entry(mid or self._active_model_id)
+        if entry is None:
+            raise ValueError("load a model first")
+        mid = entry["id"]
+        session = entry["session"]
+        model = session.model
+        symmetry = model.crystal_symmetry() if model is not None else None
+        if symmetry is None or symmetry.unit_cell() is None:
+            raise ValueError(
+                "symmetry mates need a model with crystal symmetry")
+        distance_max = _normalized_finite(distance_max, "mate bond distance max")
+        if distance_max <= 0:
+            raise ValueError(
+                f"mate bond distance max must be positive, got {distance_max!r}")
+        if around is None:
+            with self._scene_lock:
+                around = list(self._scene_selection.get(mid, ()))
+        around = {int(i) for i in (around or ())}
+        h_atoms = list(model.get_hierarchy().atoms())
+        specs: dict = {}   # op key -> {"rt", "label", "sources"}
+        n_edges = 0
+        if ops is not None:
+            parsed = session._normalize_mate_ops(
+                ops, symmetry.space_group())
+            if not parsed:
+                raise ValueError("no symmetry operators to expand")
+            expand = set()
+            for i in (around or range(session.model_atom_count)):
+                expand.update(self._residue_i_seqs(h_atoms, i))
+            for rt, label in parsed:
+                specs[rt.as_xyz()] = {"rt": rt, "label": label,
+                                      "sources": set(expand)}
+        else:
+            if not model.restraints_manager_available():
+                from . import edits as edits_mod
+                edits_mod.build_restraints(model)
+            edges = self._cross_symmetry_edges(session, distance_max)
+            n_edges = len(edges)
+            for i, j, rt, d in edges:
+                if not around or i in around:
+                    for a in self._residue_i_seqs(h_atoms, j):
+                        specs.setdefault(rt.as_xyz(), {
+                            "rt": rt, "label": None, "sources": set()}
+                        )["sources"].add(a)
+                if not around or j in around:
+                    rt_inv = rt.inverse()
+                    for a in self._residue_i_seqs(h_atoms, i):
+                        specs.setdefault(rt_inv.as_xyz(), {
+                            "rt": rt_inv, "label": None, "sources": set()}
+                        )["sources"].add(a)
+            for sp in specs.values():  # labels prefer smx numbering
+                sp["label"] = session._normalize_mate_ops(
+                    [sp["rt"]], symmetry.space_group())[0][1]
+        ghosts = []
+        for sp in specs.values():
+            ghosts.extend(session.add_symmetry_mates(
+                ops=[sp["rt"]], sources=sorted(sp["sources"])))
+        if ghosts:
+            self._reload_viewport()
+        return {"mid": mid, "ghosts": len(ghosts), "indices": ghosts,
+                "ops": sorted({sp["label"] for sp in specs.values()}),
+                "edges": n_edges}
+
+    def set_bond_source(self, source: str, mid: Optional[str] = None) -> dict:
+        """Where drawn connectivity comes from: ``"cctbx"`` (default — the
+        ``_pxviewer_bond`` category) or ``"infer"`` (Mol*'s distance heuristics,
+        for comparison figures). API-only — the GUI never offers inference.
+        Reloads the viewport when the source actually changes."""
+        entry = self._model_entry(mid or self._active_model_id)
+        if entry is None:
+            raise ValueError("load a model first")
+        session = entry["session"]
+        was = session.bond_source
+        applied = session.set_bond_source(source)
+        if applied != was:
+            self._reload_viewport()
+        return {"mid": entry["id"], "bond_source": applied}
+
+    def hide_symmetry_mates(self, mid: Optional[str] = None) -> dict:
+        """Drop a model's ghost rows and reload. Returns the ASU atom count."""
+        entry = self._model_entry(mid or self._active_model_id)
+        if entry is None:
+            raise ValueError("load a model first")
+        session = entry["session"]
+        had = bool(session.mate_indices())
+        n = session.clear_symmetry_mates()
+        if had:
+            self._reload_viewport()
+        return {"mid": entry["id"], "atoms": n}
+
+    def cross_symmetry_bonds(self, mid: Optional[str] = None, *,
+                             distance_max: float = _MATE_BOND_MAX) -> list:
+        """The bonded pairs crossing the ASU boundary — connectivity rows, not
+        restraints: they carry a model distance but no ideal/delta (cctbx knows
+        the bond; nothing scores it).
+
+        Each row: ``i``/``j`` are ASU i_seqs, ``op``/``label`` the operator
+        bringing ``j`` next to ``i``, ``j_ghost``/``i_ghost`` the materialized
+        ghost wire indices (``None`` until :meth:`show_symmetry_mates` adds
+        them, ``-1`` when the candidate folded onto a coincident site).
+        """
+        entry = self._model_entry(mid or self._active_model_id)
+        if entry is None:
+            raise ValueError("load a model first")
+        session = entry["session"]
+        model = session.model
+        symmetry = model.crystal_symmetry() if model is not None else None
+        if symmetry is None:
+            return []
+        if not model.restraints_manager_available():
+            from . import edits as edits_mod
+            edits_mod.build_restraints(model)
+        sg = symmetry.space_group()
+        out = []
+        for i, j, rt, d in self._cross_symmetry_edges(session, distance_max):
+            label = session._normalize_mate_ops([rt], sg)[0][1]
+            gj = session._mate_lookup.get((j, rt.as_xyz()))
+            gi = session._mate_lookup.get((i, rt.inverse().as_xyz()))
+            out.append({"i": i, "j": j, "op": rt.as_xyz(), "label": label,
+                        "distance": round(d, 3),
+                        "j_ghost": gj if gj is not None and gj >= 0 else None,
+                        "i_ghost": gi if gi is not None and gi >= 0 else None,
+                        "j_folded": gj == -1, "i_folded": gi == -1})
+        return out
 
     def clear_measurements(self) -> None:
         session = self.active_model_session()
@@ -3489,6 +3770,9 @@ class AppCore:
         shown = set(entry.get("_measure_anchor_iseqs") or ())
         hierarchy_atoms = list(session.model.get_hierarchy().atoms())
         for i in atoms:
+            if i >= session.model_atom_count:
+                shown.add(i)  # ghost row: no hierarchy residue — anchor it alone
+                continue
             residue = hierarchy_atoms[i].parent().parent()
             shown.update(a.i_seq for a in residue.atoms())
         entry["_measure_anchor_iseqs"] = shown
@@ -5351,6 +5635,10 @@ class AppCore:
             generated[c] for c in sorted(generated))
         edits_mod.build_restraints(model, force=True)
         self.bridge.restraints_changed.emit(mid)
+        # Generated dictionaries add real bonds to the proxy set — refresh the
+        # drawn topology the same way _apply_edits does.
+        entry["session"]._retopologize()
+        self._reload_viewport()
         if failures:
             self._warn("Restraints made for %d ligand(s); %s"
                        % (len(generated), "; ".join(failures)))
@@ -5439,6 +5727,10 @@ class AppCore:
         # The restraints manager was just rebuilt, so anything cached off the old one --
         # the Geometry tables above all -- is describing restraints that no longer exist.
         self.bridge.restraints_changed.emit(entry["id"])
+        # The bond set itself changed: re-encode the topology's _pxviewer_bond
+        # and reload so the new restraints draw, like the mate verbs do.
+        entry["session"]._retopologize()
+        self._reload_viewport()
 
 
     def _edits_scope(self, entry):
@@ -5543,6 +5835,13 @@ class AppCore:
         fetched against cctbx's own master and handed to pdb_interpretation whole, so
         planarity and parallelity restraints -- which an earlier version counted and threw
         away -- are applied like the rest.
+
+        Applying edits rebuilds the restraint manager, so the drawn connectivity
+        changes too: ``_apply_edits`` retopologizes and reloads the viewport (the
+        page re-navigates; drivers observe it via ``session.reloading`` /
+        :meth:`LiveSession.wait_for_client` and the ``v=`` epoch on the viewport
+        URL). Connected clients carry no partial topology state to update — the
+        reload is the update.
         """
         from . import edits as edits_mod
 
@@ -5904,10 +6203,28 @@ class AppCore:
         self._emit_loaded_changed()
 
 
+    def capture_frame(self, *, timeout: float = 60.0) -> "bytes | None":
+        """The current viewport frame as PNG bytes.
+
+        Pixels are a viewport operation: when the attached viewport offers its
+        own compositor capture (the headless ``BrowserViewport``) it is
+        preferred — the in-page readback path (``LiveSession.screenshot``)
+        starves under headless RAF throttling while the compositor still has
+        a complete frame. Viewports without a compositor verb (the Qt window,
+        where the page is visible and RAF runs) keep the in-page round-trip.
+        ``None`` when no frame can be produced."""
+        grab = getattr(self._viewport, "screenshot", None)
+        if callable(grab):
+            return grab(timeout=timeout)
+        session = self._control_session()
+        if session is None:
+            return None
+        return session.screenshot(timeout=timeout)
+
     def save_screenshot(self, path: str) -> None:
         """Render the viewport and write it to ``path`` as a PNG.
 
-        The picture is taken in the browser (see LiveSession.screenshot), so this waits
+        The picture is taken in the browser (see :meth:`capture_frame`), so this waits
         on a round trip and runs on a background thread. Any connected session can take
         it — the scene is the page's, not one model's.
         """
@@ -5919,7 +6236,7 @@ class AppCore:
 
         def work():
             try:
-                png = _validated_png(session.screenshot())
+                png = _validated_png(self.capture_frame())
             except Exception as exc:  # pragma: no cover - viewer-side errors
                 self._status(f"screenshot failed: {exc}")
                 return
@@ -6085,18 +6402,12 @@ class AppCore:
 
 
     def set_default_model_show(self, label: str, shown: bool) -> None:
-        """Persist a structure-type or Mol* interaction default for new models."""
+        """Persist a structure-type default for new models."""
         shown = self._boolean(shown, "default model visibility")
-        if label == "Mol* interactions":
-            self._default_model_interactions = shown
-            self._settings.setValue(
-                "defaults/molstar_interactions", "true" if shown else "false")
-            self._settings.sync()
-            return
         if label not in _STRUCTURE_TYPE_ORDER:
             raise ValueError(
-                "unknown default structure type {!r}; expected one of {} or "
-                "'Mol* interactions'".format(label, ", ".join(_STRUCTURE_TYPE_ORDER)))
+                "unknown default structure type {!r}; expected one of "
+                "{}".format(label, ", ".join(_STRUCTURE_TYPE_ORDER)))
         if shown:
             self._default_shown_types.add(label)
         else:
@@ -6315,6 +6626,10 @@ class AppCore:
         try:
             if (refresh and self._controls._focused == ("model", entry.get("id"))):
                 self._controls._update_appearance("model", entry.get("id"))
+            # The Selection pane's "Clip on selection" checkbox reads the same
+            # state for the active model — its own sync guards the widget.
+            if refresh:
+                self._controls._sync_clip_on_select()
         except Exception:  # pragma: no cover - defensive
             pass
 
@@ -6479,6 +6794,78 @@ class AppCore:
             else None, refresh=refresh)
 
 
+    def model_nonbonded_state(self, mid: str) -> dict:
+        """A model's nonbonded-contact overlay for the Appearance pane's Contacts row."""
+        entry = self._model_entry(mid)
+        if entry is None:
+            return {"mode": "off", "radius": 5.0, "count": 0}
+        state = dict(entry.get("_nonbonded") or {"mode": "off", "radius": 5.0})
+        state["count"] = len(getattr(entry["session"], "_nonbonded_rows", ()))
+        return state
+
+
+    def set_model_nonbonded(self, mid: str, mode: str,
+                            radius: Optional[float] = None, *, refresh=True) -> None:
+        """Toggle a model's nonbonded-contact overlay — the Appearance Contacts row.
+
+        Draws the close contacts cctbx tracks (``nonbonded_proxies`` — proximity,
+        never restraint connectivity) as thin muted lines. "selection" draws the
+        contacts touching the picked atoms and re-arms on each new selection;
+        "view" draws contacts within ``radius`` Å of where the camera target was
+        when armed — radius-bounded, since the whole pair table is huge;
+        "off" lifts the overlay. ``refresh`` is False for the radius spin's own
+        ticks — it is the readout, like the sphere's.
+        """
+        entry = self._model_entry(mid)
+        if entry is None:
+            return
+        if mode not in ("off", "selection", "view"):
+            raise ValueError(
+                "nonbonded mode must be off, selection, or view; "
+                f"got {mode!r}")
+        radius = (self._check_sphere_radius(radius)
+                  if radius is not None else None)
+        if mode == "off":
+            entry.pop("_nonbonded", None)
+        else:
+            entry["_nonbonded"] = {
+                "mode": mode,
+                "radius": (radius if radius is not None
+                           else (entry.get("_nonbonded") or {}).get("radius", 5.0))}
+        self._apply_model_nonbonded(entry)
+        try:
+            if (refresh and self._controls._focused == ("model", entry.get("id"))):
+                self._controls._update_appearance("model", entry.get("id"))
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+
+    def _apply_model_nonbonded(self, entry) -> None:
+        """Draw or lift the overlay from the model's stored Contacts state."""
+        session = entry.get("session")
+        if session is None:
+            return
+        mode = (entry.get("_nonbonded") or {}).get("mode", "off")
+        if mode == "selection":
+            with self._scene_lock:
+                indices = list(self._scene_selection.get(entry.get("id"), ()))
+            if indices:
+                session.set_nonbonded(selection=indices)
+                return
+        elif mode == "view":
+            control = self._control_session()
+            cam = control.camera_state() if control is not None else None
+            center = ([float(c) for c in cam["target"]]
+                      if cam and cam.get("target")
+                      else self._default_sphere_center(entry))
+            if center is not None:
+                session.set_nonbonded(
+                    center=center,
+                    radius=(entry["_nonbonded"].get("radius") or 5.0))
+                return
+        session.clear_nonbonded()
+
+
     def set_volume_sphere(self, vid: str, mode: str, radius: Optional[float] = None,
                           center: Optional[list] = None, *, refresh=True) -> None:
         """Set a volume's clip sphere — "view" is the classic map-around-target bound.
@@ -6599,10 +6986,6 @@ class AppCore:
         mechanisms crashed with one identical Qt backtrace, on software and hardware alike,
         which is the tell that no GPU was involved.
 
-        Still refused on **software** WebGL (silently — an internal caller, add-hydrogens,
-        hides the H-less original, and must not warn or crash); there the tree checkbox is
-        non-checkable and a click flashes why. That restriction predates the real diagnosis
-        and is probably now unnecessary, but it has not been re-tested on software rendering.
         Maps hide the same way."""
         visible = self._boolean(visible, "model visibility")
         entry = self._model_entry(mid)
@@ -6782,7 +7165,7 @@ class AppCore:
         self._write_display_map(vid, data)
         self._volumes.append({
             "id": vid, "name": name, "data": data, "visible": True, "group": group,
-            "ref": vid, "map_url": f"{self._webapp.url}vols/{vid}.map",
+            "ref": vid, "map_url": f"/vols/{vid}.map",
             "iso": data.suggested_iso() if iso is None else float(iso),
             # A given color wins (a difference map's green, or a caller's choice); else the
             # map draws a random default from the session's current palette group.
@@ -7288,7 +7671,7 @@ class AppCore:
             shown = VolumeData.from_map_file(str(vols_dir / f"{stem}.map"))
             name = f"{stem}.d{factor}.map"
             shown.decimated(factor).write_map(str(vols_dir / name))
-            urls[factor] = f"{self._webapp.url}vols/{name}"
+            urls[factor] = f"/vols/{name}"
         return urls[factor]
 
     def _write_boxed_display_map(self, entry: dict) -> None:
@@ -7338,7 +7721,7 @@ class AppCore:
         (VolumeData.from_numpy(sliced, spacing=shown.pixel_sizes,
                                origin=new_origin, name=f"{entry['name']} box")
          .write_map(str(vols_dir / f"{entry['id']}.box.map")))
-        entry["box_url"] = f"{self._webapp.url}vols/{entry['id']}.box.map"
+        entry["box_url"] = f"/vols/{entry['id']}.box.map"
 
     def set_volume_box(self, vid: str, center=None, radius=None) -> None:
         """Carve a volume's display grid to a box around ``center`` (Angstroms)
@@ -7934,6 +8317,11 @@ class AppCore:
         """Publish the scene selection; ``changed`` names the model whose picks moved."""
         with self._scene_lock:
             snapshot = {k: list(v) for k, v in self._scene_selection.items()}
+        # A selection-scoped nonbonded overlay tracks the pick, like the
+        # selection clip sphere — the drawn contacts are the new selection's.
+        for entry in self._models:
+            if (entry.get("_nonbonded") or {}).get("mode") == "selection":
+                self._apply_model_nonbonded(entry)
         self.bridge.scene_selection_changed.emit({"scene": snapshot, "changed": changed})
 
 
@@ -7953,7 +8341,7 @@ class AppCore:
         items = [
             {"kind": "model", "id": m["id"], "name": m["name"], "visible": m["visible"],
              "active": m["id"] == self._active_model_id, "group": m["group"], "rep": m.get("rep"),
-             "color": m.get("color"), "interactions": m.get("interactions", False),
+             "color": m.get("color"),
              "types": list(self._type_groups(m).keys()), "hidden_types": sorted(m.get("hidden_types") or []),
              "conformers": self._conformers_of(m), "conformer": m.get("conformer"),
              "has_restraints_cif": bool(m.get("restraints_cif")),
@@ -8597,7 +8985,6 @@ class AppCore:
     def _load_model_file(self, path: str) -> str:
         """Read a model with cctbx and add it to the viewport (alongside any others)."""
         self.stop_demo()
-        self._reset_interactions()
 
         from .live import LiveSession
 
@@ -8613,7 +9000,6 @@ class AppCore:
     def _load_volume_file(self, path: str) -> str:
         """Read a map with cctbx and add it as a volume (alongside any models/maps)."""
         self.stop_demo()
-        self._reset_interactions()
 
         from .reflections import MAP_STYLE
         from .volume_io import VolumeData
@@ -8637,7 +9023,6 @@ class AppCore:
     def _load_group(self, paths) -> str:
         """Load several files as one cctbx map_model_manager group (model + maps)."""
         self.stop_demo()
-        self._reset_interactions()
 
         from .volume_io import map_model_manager_from_files, split_map_model_manager
 
@@ -8706,7 +9091,6 @@ class AppCore:
             raise ValueError(
                 f"unknown volume demo {name!r}; available: {', '.join(VOLUME_DEMOS)}")
         self.stop_demo()
-        self._reset_interactions()
 
         grids = make_demo_grids(name, shape=(32, 32, 32))
         if len(grids) == 1:
@@ -8730,7 +9114,6 @@ class AppCore:
             raise ValueError(
                 f"demo resolution limit must be positive, got {d_min!r}")
         self.stop_demo()
-        self._reset_interactions()
 
         from iotbx.map_model_manager import map_model_manager
 
@@ -8775,7 +9158,6 @@ class AppCore:
             raise ValueError(
                 f"demo resolution limit must be positive, got {d_min!r}")
         self.stop_demo()
-        self._reset_interactions()
 
         sample = sample_structure_path()
         if sample is None:
@@ -8901,7 +9283,6 @@ class AppCore:
         if d_min <= 0:
             raise ValueError(f"demo resolution limit must be positive, got {d_min!r}")
         self.stop_demo()
-        self._reset_interactions()
 
         from . import ligands
         from .cctbx_io import read_model
@@ -8956,7 +9337,6 @@ class AppCore:
         if shake < 0:
             raise ValueError(f"demo shake distance must be non-negative, got {shake!r}")
         self.stop_demo()
-        self._reset_interactions()
 
         from iotbx.map_model_manager import map_model_manager
 
@@ -9116,7 +9496,6 @@ class AppCore:
             raise ValueError(f"unknown demo '{name}'. Available: {', '.join(DEMOS)}")
 
         self.stop_demo()
-        self._reset_interactions()
 
         from . import cctbx_io
         from .live import LiveSession
@@ -9174,19 +9553,6 @@ class AppCore:
 
     # -- display ---------------------------------------------------------
 
-    def set_computed_interactions(self, visible: bool) -> None:
-        """Show or hide Mol*'s computed interaction overlay on the loaded structure."""
-        visible = self._boolean(visible, "computed interactions visibility")
-        before = self._computed_interactions_visible
-        self._computed_interactions_visible = visible
-        try:
-            if self._session is not None:
-                self._session.set_computed_interactions(visible)
-        except Exception:
-            self._computed_interactions_visible = before
-            raise
-
-
     def set_focus_surroundings(self, enabled: bool) -> None:
         """Toggle Mol*'s native click-focus ball-and-stick neighborhood scene-wide."""
         self._focus_surroundings = self._boolean(enabled, "focus surroundings")
@@ -9200,20 +9566,6 @@ class AppCore:
                 model["session"].set_focus_surroundings(effective)
             except Exception:  # pragma: no cover - defensive
                 pass
-
-
-    def _reset_interactions(self) -> None:
-        """Drop the overlay on load — a freshly loaded structure starts clean."""
-        if not self._computed_interactions_visible:
-            return
-        try:
-            if self._session is not None:
-                self._session.set_computed_interactions(False)
-        except Exception:
-            self._computed_interactions_visible = True   # still drawn: still claimed
-            raise
-        self._computed_interactions_visible = False
-        self.bridge.interactions_changed.emit(False)
 
 
     # -- selection -------------------------------------------------------

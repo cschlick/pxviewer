@@ -101,6 +101,10 @@ gui_tests = [
     "$D/regression/tst_hotspots_gui.py",
     "$D/regression/tst_localres_ui.py",
     "$D/regression/tst_mcp_tools.py",
+    "$D/regression/tst_index_map.py",
+    "$D/regression/tst_volume_display.py",
+    "$D/regression/tst_map_from_selection.py",
+    "$D/regression/tst_symmetry_mates.py",
 ]
 
 #: The separable hotspots/ project. It sits beside python/ in a source checkout and is

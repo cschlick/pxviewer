@@ -48,8 +48,10 @@ _SESSION_CATEGORIES: List[Tuple[str, List[str]]] = [
     ]),
     ("Interactions & clashes", [
         "set_interactions", "clear_interactions",
-        "set_computed_interactions", "show_computed_interactions", "hide_computed_interactions",
         "set_clashes", "clear_clashes",
+    ]),
+    ("Nonbonded contacts (computed)", [
+        "nonbonded_pairs", "set_nonbonded", "nonbonded", "clear_nonbonded",
     ]),
     ("Probe contacts (with hydrogens)", [
         "show_probe_dots", "clear_probe_dots",
@@ -81,6 +83,7 @@ _APP_CATEGORIES: List[Tuple[str, List[str]]] = [
         "set_volume_sphere", "set_volume_clip", "volume_sphere_state",
         "set_volume_box", "set_volume_downsample", "set_volume_mask",
         "set_view_radius",
+        "set_model_nonbonded", "model_nonbonded_state",
     ]),
     ("Volumes", [
         "set_volume_iso", "set_volume_style", "set_volume_color",

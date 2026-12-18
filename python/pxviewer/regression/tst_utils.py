@@ -148,7 +148,6 @@ def qt_application():
 DESKTOP_SETTINGS_KEYS = (
     "defaults/focus_surroundings",
     "defaults/model_representations",
-    "defaults/molstar_interactions",
     "defaults/shown_structure_types",
     "drag/diagnostics",
     "drag/pull_strength",

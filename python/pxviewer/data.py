@@ -291,6 +291,53 @@ def _struct_sheet_range_category(sheets: list):
     ])
 
 
+_BOND_TYPE_IDS = ("covale", "disulf", "metalc", "hydrog", "custm")
+
+
+def _bond_category(bonds, n_atoms):
+    """``_pxviewer_bond`` — cctbx-declared connectivity as ``(atom_1, atom_2, type_id)``.
+
+    The indices are wire indices (atom-site row order), not ``_atom_site.id``
+    values — the frontend feeds them to Mol*'s ``IndexPairBonds``, which is
+    addressed by ``atomSourceIndex``. ``type_id`` reuses the
+    ``_molstar_bond_site`` vocabulary so the flags land on Mol*'s own
+    ``BondType.Flag`` set: ``covale``/``disulf`` are drawn as sticks, ``metalc``,
+    ``hydrog`` and ``custm`` (pxviewer's id for user/misc restraints) as the
+    dashed lines reserved for non-covalent bonds.
+    """
+    atom_1, atom_2, types = [], [], []
+    for i, row in enumerate(_sequence(bonds, "bonds")):
+        if isinstance(row, (str, bytes, Mapping)):
+            raise ValueError(
+                f"bond row {i} must be an (atom_1, atom_2, type_id) tuple")
+        items = _sequence(row, "bond row")
+        if len(items) != 3:
+            raise ValueError(
+                f"bond row {i} must be an (atom_1, atom_2, type_id) tuple")
+        a, b, t = items
+        a = _integer(a, "bond atom index")
+        b = _integer(b, "bond atom index")
+        if a < 0 or b < 0:
+            raise ValueError("bond atom indices must be non-negative")
+        if a >= n_atoms or b >= n_atoms:
+            raise ValueError(
+                f"bond row {i} names atom {max(a, b)} but the topology has "
+                f"{n_atoms} atoms")
+        if a == b:
+            raise ValueError("a bond cannot connect an atom to itself")
+        if not isinstance(t, str) or t not in _BOND_TYPE_IDS:
+            raise ValueError(
+                f"bond type_id must be one of {_BOND_TYPE_IDS}, got {t!r}")
+        atom_1.append(a)
+        atom_2.append(b)
+        types.append(t)
+    return bcif.category("_pxviewer_bond", len(atom_1), [
+        bcif.number_column("atom_1", np.asarray(atom_1, dtype=np.int32), bcif.INT32),
+        bcif.number_column("atom_2", np.asarray(atom_2, dtype=np.int32), bcif.INT32),
+        bcif.string_column("type_id", types),
+    ])
+
+
 def _cell_category():
     """A placeholder P1 unit cell — Mol* expects the category to exist."""
     return bcif.category("_cell", 1, [
@@ -316,6 +363,7 @@ def encode_bcif_arrays(
     block_header: str = "PXVIEWER",
     polymer: bool = False,
     secondary_structure=None,
+    bonds=None,
 ) -> bytes:
     """Encode :class:`AtomArrays` as BinaryCIF, mapping columns straight to CIF fields.
 
@@ -325,6 +373,12 @@ def encode_bcif_arrays(
     Mol* enables cartoon / secondary-structure rendering; ``secondary_structure`` is
     a list of ``(chain, beg_resseq, end_resseq, kind)`` with ``kind`` ``"helix"`` or
     ``"sheet"``.
+
+    ``bonds`` is the cctbx-declared connectivity as ``(atom_1, atom_2, type_id)``
+    rows on wire indices — it becomes the ``_pxviewer_bond`` category the frontend
+    turns into Mol* ``IndexPairBonds``. ``None`` emits no category and Mol* falls
+    back to its own distance inference; an empty sequence emits an empty category,
+    which asserts "cctbx knows no bonds here" and suppresses that inference.
     """
     if not isinstance(arrays, AtomArrays):
         raise ValueError(f"arrays must be an AtomArrays, got {arrays!r}")
@@ -338,6 +392,8 @@ def encode_bcif_arrays(
         polymer = True
     label_asym = _label_asym_ids(arrays.chain)
     cats = [_atom_site_category(arrays, polymer, label_asym)]
+    if bonds is not None:
+        cats.append(_bond_category(bonds, len(arrays)))
     if polymer:
         cats.append(bcif.category("_entity", 1, [
             bcif.string_column("id", ["1"]),

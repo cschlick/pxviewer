@@ -5,7 +5,6 @@ import { useCreatePluginViewModel } from 'molstar/lib/extensions/plugin/hooks/us
 import { PluginCanvas } from 'molstar/lib/extensions/plugin/react';
 import { loadMVSFromUrl, loadPdb } from 'molstar/lib/extensions/plugin/loaders';
 import { PluginSpec } from 'molstar/lib/mol-plugin/spec';
-import { Interactions } from 'molstar/lib/mol-plugin/behavior/dynamic/custom-props/computed/interactions';
 import { DefaultFocusLociBindings } from 'molstar/lib/mol-plugin/behavior/dynamic/camera';
 import { Binding } from 'molstar/lib/mol-util/binding';
 import { connectLive, markVolumeReprsUnpickable } from './live';
@@ -41,17 +40,24 @@ function App() {
                       } } }
                     : b);
             s.behaviors.push(MolViewSpecBehavior);
-            // Registers the 'interactions' representation type and its computed
-            // custom property, so `set_interactions` from Python has something
-            // to add. Not in the minimal default spec we start from.
-            s.behaviors.push(PluginSpec.Behavior(Interactions));
+            // Mol*'s computed `Interactions` behavior is deliberately absent: it would
+            // install the contact-inference custom prop, its 'interactions' repr, and
+            // hover labels that report inferred contact types — content that does not
+            // come out of a cctbx object. Python's `set_interactions` draws through the
+            // `CustomInteractions`/`InteractionsShape` transforms instead, which render
+            // only the pairs supplied.
             // No XYZ axes indicator — off from the start (in the default props, so it never
             // flashes on a fresh page), and there is no toggle for it. Mol*'s own
             // background is a warm off-white (#fcfbf9); pure white reads better in
             // screenshots and saved figures.
+            // Mol*'s marker colors: pink for the hover highlight, green for the
+            // selection — and a clicked atom is always hovered, so with the default
+            // priority (highlight wins) a just-clicked atom renders pink even though
+            // it is selected. Select wins instead: the selection is the meaningful
+            // state; the hover edge still marks unselected atoms.
             s.canvas3d = { ...(s.canvas3d || {}),
                 camera: { helper: { axes: { name: 'off', params: {} } } },
-                renderer: { backgroundColor: 0xffffff } } as any;
+                renderer: { backgroundColor: 0xffffff, markerPriority: 2 } } as any;
             return s;
         },
     });

@@ -1154,7 +1154,7 @@ def corpus(data_dir, seed=0):
         _spec("s01-boolean-controls", "Boolean mode controls",
               f"Load {p('zn_site.pdb')} and staged wheelmap.mrc. Exercise "
               "session.set_tug_mode, set_focus_surroundings, set_marker_mode, "
-              "set_computed_interactions, set_structure_visible, volume "
+              "set_structure_visible, volume "
               "visibility and negative-visibility controls, localres "
               "visibility, and the AppCore booleans for model/volume "
               "visibility and drag/update-map/live-difference modes. Genuine "
@@ -2487,12 +2487,6 @@ def corpus(data_dir, seed=0):
               "Exercise a tug push that fails mid-drag, then a final "
               "resting frame with the same coordinates. The de-dup must "
               "not skip a frame the viewer never got.",
-              expect={"models": 0, "nonblank": False}),
-
-        _spec("ax03-interaction-flag-rollback", "Interaction flag rollback",
-              "Exercise set_computed_interactions and the load-time reset "
-              "against a failing session. The flag must match the overlay "
-              "drawn.",
               expect={"models": 0, "nonblank": False}),
 
         _spec("ax04-reset-view-bookkeeping", "Reset-view bookkeeping",

@@ -923,8 +923,6 @@ def exercise_tools_and_appearance_setters():
 
         app.set_model_color(mid, "chain-id")
         assert app._model_entry(mid)["color"] == "chain-id"
-        app.set_model_interactions(mid, True)
-        assert app._model_entry(mid)["interactions"] is True
 
         # No analysis has run, so toggling a probe channel with no cached dots just
         # clears it. None of these may raise.

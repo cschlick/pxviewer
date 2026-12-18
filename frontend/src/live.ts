@@ -36,6 +36,7 @@ import { ShapeRepresentation3D } from 'molstar/lib/mol-plugin-state/transforms/r
 import { StructureFocusRepresentation } from 'molstar/lib/mol-plugin/behavior/dynamic/selection/structure-focus-representation';
 import { HighlightLoci } from 'molstar/lib/mol-plugin/behavior/dynamic/representation';
 import { Binding } from 'molstar/lib/mol-util/binding';
+import { MarkerAction } from 'molstar/lib/mol-util/marker-action';
 import { StateTransforms } from 'molstar/lib/mol-plugin-state/transforms';
 import { OrderedSet, SortedArray } from 'molstar/lib/mol-data/int';
 import type { Canvas3DProps } from 'molstar/lib/mol-canvas3d/canvas3d';
@@ -51,6 +52,9 @@ import { addSphere } from 'molstar/lib/mol-geo/geometry/mesh/builder/sphere';
 import { addSimpleCylinder } from 'molstar/lib/mol-geo/geometry/mesh/builder/cylinder';
 import { computeMarchingCubesMesh } from 'molstar/lib/mol-geo/util/marching-cubes/algorithm';
 import { BoundaryHelper } from 'molstar/lib/mol-math/geometry/boundary-helper';
+import { IndexPairBonds } from 'molstar/lib/mol-model-formats/structure/property/bonds/index-pair';
+import { MoleculeType } from 'molstar/lib/mol-model/structure/model/types';
+import { Column } from 'molstar/lib/mol-data/db';
 
 // Calibrated against rendered pixels, not against the camera state. Measured with
 // screenshots at known camera distances (2026-08-31, scripts/dev_snap.py): the
@@ -91,6 +95,110 @@ export interface AtomInfo {
      * know whether an "atom" pick was really aimable.
      */
     repr: string;
+}
+
+// -- cctbx-declared connectivity ---------------------------------------------
+// pxviewer serializes its bond graph as a `_pxviewer_bond` category in the
+// topology BinaryCIF: (atom_1, atom_2, type_id) rows on wire indices, typed with
+// the `_molstar_bond_site` vocabulary. Feeding it to `IndexPairBonds` on every
+// frame model is what stops Mol* inferring bonds from coordinates — with the
+// provider set, `computeIntraUnitBonds`/`findPairBonds` consume only these pairs
+// (`trajectoryFromTopologyAndCoordinates` does exactly the same for its own
+// topology format). `maxDistance: Infinity` keeps a declared bond drawn no
+// matter where a drag puts the atoms — connectivity is topology, not geometry.
+// BondType.Flag is a TypeScript const enum — no runtime object exists for the
+// bundler to resolve, so the flag values below are the enum's numbers verbatim
+// (Covalent=1, MetallicCoordination=2, HydrogenBond=4, Disulfide=8).
+const PX_BOND_FLAG: Record<string, number> = {
+    covale: 1,            // Covalent
+    disulf: 1 | 8,        // Covalent | Disulfide
+    metalc: 2,            // MetallicCoordination
+    hydrog: 4,            // HydrogenBond
+    custm: 4,             // user/misc restraint — borrows HydrogenBond's dashes
+};
+// Keyed on sourceData, not the model: every streamed frame produces a new
+// frame model (a shallow copy sharing the same sourceData), and the graph only
+// needs building once per topology.
+const _pxBonds = new WeakMap<object, IndexPairBonds | undefined>();
+
+export function pxviewerBonds(model: Model): IndexPairBonds | undefined {
+    const source = (model.sourceData as any);
+    if (_pxBonds.has(source)) return _pxBonds.get(source);
+    let bonds: IndexPairBonds | undefined;
+    // model.sourceData is the MmcifFormat produced by parseTrajectory: its frame
+    // holds the raw categories the topology block was parsed from.
+    const cat = source?.data?.frame?.categories?.['pxviewer_bond'];
+    const atom1 = cat?.getField('atom_1');
+    const atom2 = cat?.getField('atom_2');
+    if (cat && atom1 && atom2) {
+        const a = atom1.toIntArray();
+        const b = atom2.toIntArray();
+        const type = cat.getField('type_id');
+        const flags = new Int32Array(a.length);
+        const orders = new Int32Array(a.length).fill(1);
+        for (let i = 0; i < a.length; i++) {
+            flags[i] = type ? (PX_BOND_FLAG[type.str(i)] ?? 1) : 1;
+        }
+        bonds = IndexPairBonds.fromData({
+            pairs: {
+                indexA: Column.ofIntArray(a),
+                indexB: Column.ofIntArray(b),
+                flag: Column.ofIntArray(flags),
+                order: Column.ofIntArray(orders),
+            },
+            count: model.atomicHierarchy.atoms._rowCount,
+        }, { maxDistance: Infinity });
+    }
+    _pxBonds.set(source, bonds);
+    return bonds;
+}
+
+/** Do units a and b share at least one declared _pxviewer_bond pair? Mirrors
+ * Mol*'s `hasCommonStructConnRecord`, which is what it falls back to when the
+ * water/ion gate closes — our index-pair graph gets the same courtesy so a
+ * declared bond into an ion or water unit still draws. */
+function pxBondBetween(unitA: Unit, unitB: Unit): boolean {
+    if (unitA.model !== unitB.model || !Unit.isAtomic(unitA) || !Unit.isAtomic(unitB))
+        return false;
+    const indexPairs = IndexPairBonds.Provider.get(unitA.model);
+    if (!indexPairs) return false;
+    const [smaller, bigger] = unitA.elements.length < unitB.elements.length
+        ? [unitA, unitB] : [unitB, unitA];
+    const { offset, b: partners } = indexPairs.bonds;
+    const { atomSourceIndex } = unitA.model.atomicHierarchy;
+    const { invertedIndex } = Model.getInvertedAtomSourceIndex(unitA.model);
+    const xs = smaller.elements, ys = bigger.elements;
+    for (let e = 0, el = xs.length; e < el; ++e) {
+        const srcA = atomSourceIndex.value(xs[e]);
+        for (let i = offset[srcA], il = offset[srcA + 1]; i < il; ++i) {
+            const eI = invertedIndex[partners[i]];
+            if (SortedArray.indexOf(ys, eI) >= 0) return true;
+        }
+    }
+    return false;
+}
+
+/** `interBondsValidUnitPair` for live structures carrying _pxviewer_bond.
+ * A drop-in for the gate Mol* applies in `computeInterUnitBonds` (boundary
+ * sphere check, then water/ion exclusion when dynamicBonds is off) — except
+ * where its fallback only re-admits unit pairs sharing a struct_conn record,
+ * ours re-admits pairs sharing a declared bond. Everything downstream of the
+ * gate is already index-pair-aware, so a coordination bond into a Zn ion unit
+ * or a covalent bond into a water unit is drawn exactly as declared. */
+export function pxBondValidUnitPair(structure: Structure, unitA: Unit, unitB: Unit): boolean {
+    if (!Structure.validUnitPair(structure, unitA, unitB)) return false;
+    const mtA = unitA.model.atomicHierarchy.derived.residue.moleculeType;
+    const mtB = unitB.model.atomicHierarchy.derived.residue.moleculeType;
+    const notWater = (!Unit.isAtomic(unitA)
+        || mtA[unitA.residueIndex[unitA.elements[0]]] !== MoleculeType.Water) &&
+        (!Unit.isAtomic(unitB)
+        || mtB[unitB.residueIndex[unitB.elements[0]]] !== MoleculeType.Water);
+    const notIonA = !Unit.isAtomic(unitA)
+        || mtA[unitA.residueIndex[unitA.elements[0]]] !== MoleculeType.Ion;
+    const notIonB = !Unit.isAtomic(unitB)
+        || mtB[unitB.residueIndex[unitB.elements[0]]] !== MoleculeType.Ion;
+    if (notWater && notIonA && notIonB) return true;
+    return pxBondBetween(unitA, unitB);
 }
 
 interface LiveTrajectoryParams {
@@ -134,6 +242,15 @@ export const LiveTrajectory = PluginStateTransform.BuiltIn({
             };
             const coordinates = Coordinates.create([frame], Time(1, 'step'), Time(0, 'step'));
             const trajectory = Model.trajectoryFromModelAndCoordinates(model, coordinates);
+            // IndexPairBonds is a *dynamic* model property: every frame model
+            // trajectoryFromModelAndCoordinates produces is a fresh object with
+            // empty dynamic data, so the provider must be attached here, per
+            // model — or the first streamed frame would silently revert to
+            // Mol*'s distance inference.
+            const pxBonds = pxviewerBonds(model);
+            if (pxBonds) {
+                IndexPairBonds.Provider.set(trajectory.representative, pxBonds);
+            }
             return new SO.Molecule.Trajectory(trajectory, {
                 label: 'Live Trajectory',
                 description: `frame ${p.version}`,
@@ -142,6 +259,31 @@ export const LiveTrajectory = PluginStateTransform.BuiltIn({
     },
 });
 type LiveTrajectory = typeof LiveTrajectory;
+
+/** Model -> Structure, like `builders.structure.createStructure` except the
+ * inter-bond unit-pair gate is ours when the topology declares _pxviewer_bond —
+ * the predicate is a Structure.create prop, so derived (scoped) structures
+ * inherit it and no per-build patching can lose it on a frame update. */
+const LiveStructure = PluginStateTransform.BuiltIn({
+    name: 'pxviewer-live-structure',
+    display: { name: 'pxviewer Live Structure', description: 'Structure for the live model.' },
+    from: SO.Molecule.Model,
+    to: SO.Molecule.Structure,
+})({
+    apply({ a }) {
+        return Task.create('pxviewer Live Structure', async () => {
+            const props: Structure.Props = { dynamicBonds: false };
+            if (pxviewerBonds(a.data)) {
+                props.interBondsValidUnitPair = pxBondValidUnitPair;
+            }
+            const s = Structure.ofModel(a.data, props);
+            return new SO.Molecule.Structure(s, {
+                label: 'Model', description: Structure.elementDescription(s),
+            });
+        });
+    },
+});
+type LiveStructure = typeof LiveStructure;
 
 // -- live difference-density box -----------------------------------------
 // A small electron-density window streamed as a raw f32 grid + an explicit grid->Cartesian
@@ -691,6 +833,8 @@ export class LiveViewer {
     private liveTraj!: StateObjectSelector<SO.Molecule.Trajectory, LiveTrajectory>;
     private structure!: StateObjectSelector<SO.Molecule.Structure>;
     private version = 0;
+    private _w2e: Int32Array | null = null;
+    private _e2w: Int32Array | null = null;
     private nAtoms = 0;
     // The conformation as it currently stands, held so a frame can arrive as a delta:
     // a drag moves a fixed ~130-atom zone, and patching these is O(zone) where rebuilding
@@ -718,6 +862,7 @@ export class LiveViewer {
     private slabVersion = 0;
     private interactionsNode: StateObjectSelector | undefined;
     private clashesNode: StateObjectSelector | undefined;
+    private nonbondedNode: StateObjectSelector | undefined;
     private probeChannels: Map<number, StateObjectSelector[]> = new Map();
     private markupChannels: Map<number, StateObjectSelector[]> = new Map();
     private mapVolume: StateObjectSelector | undefined;  // the live difference-map density window
@@ -797,14 +942,32 @@ export class LiveViewer {
 
         const model = topologyModel.obj!.data as Model;
         this.nAtoms = model.atomicHierarchy.atoms._rowCount;
+
+        // Mol* re-sorts the atom_site table on parse (sortAtomSite buckets by
+        // entity/asym/seq), so element index !== wire index whenever the file
+        // isn't already in that order. _atom_site.id is our own sequential
+        // 1..n column, so it is the permutation: element -> wire.
+        {
+            const conf0 = model.atomicConformation as any;
+            const { w2e, e2w, moved } = buildWireIndexMap(conf0.atomId, this.nAtoms);
+            this._w2e = w2e; this._e2w = e2w;
+            if (moved) console.log(`[pxviewer] index map: ${moved}/${this.nAtoms} atoms reordered at parse`);
+        }
+
         const conf = model.atomicConformation;
 
         // Seed the live trajectory with the topology's own coordinates so there is
         // something on screen before the first streamed frame arrives. These are also the
         // conformation deltas are patched into, so the first delta has a base to apply to.
-        this.cx = Float32Array.from(conf.x);
-        this.cy = Float32Array.from(conf.y);
-        this.cz = Float32Array.from(conf.z);
+        // conf.x/y/z are ELEMENT-ordered (Mol* sorted the atom_site) but our buffers
+        // are WIRE-ordered — the trajectory frame is passed with xyzOrdering.isIdentity,
+        // under which Mol* applies atomSourceIndex itself. Seeding element-ordered data
+        // into a wire-ordered slot double-permuted every re-sorted atom onto another
+        // atom's coordinates (het atoms drawn on waters; restraint bonds spanning the
+        // molecule). Pull each wire slot's coords through w2e to restore order.
+        this.cx = permuteScalars(conf.x, this._w2e);
+        this.cy = permuteScalars(conf.y, this._w2e);
+        this.cz = permuteScalars(conf.z, this._w2e);
         this.tx = Float32Array.from(this.cx);
         this.ty = Float32Array.from(this.cy);
         this.tz = Float32Array.from(this.cz);
@@ -818,8 +981,12 @@ export class LiveViewer {
         await build.commit();
 
         const liveModel = await plugin.builders.structure.createModel(this.liveTraj);
-        const structure = await plugin.builders.structure.createStructure(liveModel);
+        const structure = await plugin.state.data.build()
+            .to(liveModel).apply(LiveStructure, {}).commit();
         this.structure = structure;
+
+        // wire index <-> mol* element index (see build): identity unless the
+        // parser reordered atoms (altloc-containing files).
         await this.setRepresentations([]); // the default (ball-and-stick / element-symbol)
 
         // Frame the structure once, then stop the camera following the scene.
@@ -852,8 +1019,9 @@ export class LiveViewer {
         const selections = new Map<any, number[]>();
         for (const spec of decoded) {
             if (spec.on !== undefined) {
-                const indices = decodeIndexSet(spec.on, this.nAtoms - 1);
-                if (indices === undefined) return;
+                const rawIndices = decodeIndexSet(spec.on, this.nAtoms - 1);
+                if (rawIndices === undefined) return;
+                const indices = this._mapIndices(rawIndices);
                 if (indices.length) selections.set(spec, indices);
             }
         }
@@ -902,8 +1070,15 @@ export class LiveViewer {
                 // `resolved` (a Float32Array) by the connection before we get here.
                 const a = spec.attribute;
                 if (a.resolved.length !== this.nAtoms) continue;
+                const e2w = this._e2w;
+                let values: ArrayLike<number> = a.resolved;
+                if (e2w) {
+                    const remapped = new Float32Array(this.nAtoms);
+                    for (let e = 0; e < this.nAtoms; e++) remapped[e] = a.resolved[e2w[e]];
+                    values = remapped;
+                }
                 params.color = 'pxviewer-attribute';
-                params.colorParams = { values: a.resolved, domain: a.domain, palette: resolvePalette(a.palette) };
+                params.colorParams = { values, domain: a.domain, palette: resolvePalette(a.palette) };
             } else if (spec.color && spec.color !== 'attribute') {
                 params.color = spec.color;
             }
@@ -1067,7 +1242,11 @@ export class LiveViewer {
         return this.nAtoms;
     }
 
-    /** Swap in a new frame given interleaved [x0,y0,z0,x1,...] coordinates. */
+    /** Swap in a new frame given interleaved [x0,y0,z0,x1,...] coordinates.
+     *  cx/tx are WIRE-ordered: the trajectory frame is handed to Mol* with
+     *  `xyzOrdering.isIdentity`, under which Mol* applies the atomSourceIndex
+     *  permutation itself (Coordinates.getAtomicConformation). Any caller that
+     *  indexes these arrays by element index must go through e2w first. */
     async update(interleaved: ArrayLike<number>) {
         if (interleaved.length !== this.nAtoms * 3 || !finiteArray(interleaved)) return;
         deinterleaveInto(interleaved, this.nAtoms, this.cx, this.cy, this.cz);
@@ -1104,7 +1283,8 @@ export class LiveViewer {
         this.startSmoothing();
     }
 
-    /** A streamed delta: retarget just the atoms it names. */
+    /** A streamed delta: retarget just the atoms it names (wire indices — the
+     *  same space tx is held in). */
     setTargetDelta(indices: Uint32Array, xyz: Float32Array) {
         if (!validDelta(indices, xyz, this.nAtoms)) return;
         const n = indices.length;
@@ -1231,9 +1411,27 @@ export class LiveViewer {
         doneTiming();
     }
 
+    private _mapIndices(indices: number[]): number[] {
+        return mapWireIndices(indices, this._w2e);
+    }
+
+    private _mapIndex(w: number): number {
+        return mapWireIndex(w, this._w2e);
+    }
+
+    private _unmapIndex(e: number): number {
+        return mapWireIndex(e, this._e2w);
+    }
+
+    /** Wire (positional) index -> element index, for callers holding wire ids. */
+    toElementIndex(wire: number): number { return this._mapIndex(wire); }
+
+    /** Element index -> wire index, for messages that must speak wire space. */
+    toWireIndex(element: number): number { return this._unmapIndex(element); }
+
     /** Show the selection overlay on the given positional atom indices (empty clears). */
     setHighlight(indices: number[]) {
-        const decoded = decodeIndexSet({ list: indices }, this.nAtoms - 1);
+        const decoded = decodeIndexSet({ list: this._mapIndices(indices) }, this.nAtoms - 1);
         if (decoded === undefined) return;
         const structure = this.currentStructure();
         this.highlightIndices = decoded;
@@ -1259,6 +1457,16 @@ export class LiveViewer {
         const selection = this.plugin.managers.structure.selection;
         selection.fromLoci('remove', Structure.toStructureElementLoci(structure));
         if (loci) selection.fromLoci('add', loci);
+        if (loci) {
+            // Selection owns the visual: strip the hover-highlight bit on the
+            // selected atoms. The highlight manager only ever holds the loci
+            // under the pointer, and a pointer that left the canvas without a
+            // final hover event leaves that bit set — a stale pink edge on an
+            // atom that is selected now (marker bit 1 takes precedence for the
+            // edge color whenever it is set).
+            const highlights = this.plugin.managers.interactivity.lociHighlights as any;
+            highlights.mark({ loci, repr: undefined }, MarkerAction.RemoveHighlight);
+        }
     }
 
     /**
@@ -1298,7 +1506,7 @@ export class LiveViewer {
      *  viewport. Both keep the current orientation — a dolly, not an orbit.
      */
     focusIndices(indices: number[], opts?: { distance?: number; frame?: boolean }) {
-        const decoded = decodeIndexSet({ list: indices }, this.nAtoms - 1);
+        const decoded = decodeIndexSet({ list: this._mapIndices(indices) }, this.nAtoms - 1);
         if (decoded === undefined || !decoded.length) return;
         if (opts !== undefined) {
             if (!opts || typeof opts !== 'object' || Array.isArray(opts)
@@ -1331,7 +1539,8 @@ export class LiveViewer {
         const positions: Vec3[] = [];
         if (this.cx && this.nAtoms) {
             for (let i = 0; i < decoded.length; i++) {
-                const a = decoded[i];
+                // decoded is element space; cx is wire-ordered — e2w maps back.
+                const a = this._unmapIndex(decoded[i]);
                 if (a < 0 || a >= this.nAtoms) continue;
                 const p = Vec3.create(this.cx[a], this.cy[a], this.cz[a]);
                 boundary.includePosition(p);
@@ -1446,7 +1655,22 @@ export class LiveViewer {
         Vec3.scale(position, direction, distance);
         Vec3.sub(position, center, position);
         snapshot.position = position;
+        this._liftRadiusMax(snapshot);
         camera.setState(snapshot, 250);
+    }
+
+    /** Camera transitions clamp state.radius to state.radiusMax — on a page whose
+     *  fit never ran (a reloaded viewport still waiting on geometry, a saved-view
+     *  restore in flight) radiusMax is its 0.01 bootstrap default and any explicit
+     *  radius passed here collapses to a razor-thin depth slab: near ≈ far at the
+     *  camera distance, and the canvas draws nothing even though the scene exists.
+     *  Lift radiusMax inside the same snapshot, the way the camera-set restore does,
+     *  so the slab the caller asked for actually survives setState. */
+    private _liftRadiusMax(snapshot: any) {
+        snapshot.radiusMax = liftedRadiusMax(
+            snapshot.radius,
+            snapshot.radiusMax,
+            (this.plugin.canvas3d as any).boundingSphere?.radius);
     }
 
     /**
@@ -1514,6 +1738,7 @@ export class LiveViewer {
             Vec3.scale(position, d, distance);
             Vec3.sub(position, t, position);
             snapshot.position = position;
+            this._liftRadiusMax(snapshot);
             camera.setState(snapshot, 250);
             return;
         }
@@ -1521,6 +1746,7 @@ export class LiveViewer {
         // through matchDirection (flips to stay near the current view), which would
         // not honor the requested orientation.
         const snapshot = camera.getInvariantFocus(t, radius, u, d);
+        this._liftRadiusMax(snapshot);
         camera.setState(snapshot, 250);
     }
 
@@ -1557,12 +1783,8 @@ export class LiveViewer {
      *  through the compass so neighboring labels fan out instead of stacking.
      */
     private measureLabelParams() {
-        const ATTACHMENTS = [
-            'top-left', 'top-center', 'top-right', 'middle-right',
-            'bottom-right', 'bottom-center', 'bottom-left', 'middle-left',
-        ] as const;
         return {
-            attachment: ATTACHMENTS[this.measureSeq++ % ATTACHMENTS.length],
+            attachment: LABEL_ATTACHMENTS[this.measureSeq++ % LABEL_ATTACHMENTS.length],
             tether: true,
             tetherLength: 1.4,
         };
@@ -1584,12 +1806,21 @@ export class LiveViewer {
         const structure = this.currentStructure();
         if (decoded?.action !== 'add' || !structure) return;
         await this.removePrimitive(decoded.id); // replace if this id already exists
-        const loci = decoded.groups.map((g) => lociFromElementIndices(structure, g));
+        const loci = decoded.groups.map((g) =>
+            lociFromElementIndices(structure, this._mapIndices(g)));
         const m = this.plugin.managers.structure.measurement;
         const opacity = decoded.options.opacity ?? 0.35;
         const labeled = decoded.options.label !== false;
         const withText = <T extends string>(base: T[]): T[] => (labeled ? ([...base, 'text'] as T[]) : base);
-        const labelParams = labeled ? this.measureLabelParams() : {};
+        // An explicit attachment (Python's arrange_labels) wins over the
+        // round-robin; it was chosen against this exact camera view.
+        const labelParams = labeled
+            ? (decoded.options.attachment
+                ? { attachment: decoded.options.attachment as any,
+                    tether: decoded.options.tether ?? true,
+                    tetherLength: decoded.options.tetherLength ?? 1.4 }
+                : this.measureLabelParams())
+            : {};
         let res: any;
         if (decoded.kind === 'distance') {
             res = await m.addDistance(loci[0], loci[1], {
@@ -1657,9 +1888,9 @@ export class LiveViewer {
         const interactions = decoded.map((c) => ({
             kind: c.kind,
             aStructureRef: ref,
-            a: { atom_index: c.a },
+            a: { atom_index: this._mapIndex(c.a) },
             bStructureRef: ref,
-            b: { atom_index: c.b },
+            b: { atom_index: this._mapIndex(c.b) },
             description: c.description,
         }));
         if (this.interactionsNode?.ref) {
@@ -1709,9 +1940,9 @@ export class LiveViewer {
         const interactions = decoded.map((p) => ({
             kind: 'unknown',
             aStructureRef: ref,
-            a: { atom_index: p.a },
+            a: { atom_index: this._mapIndex(p.a) },
             bStructureRef: ref,
-            b: { atom_index: p.b },
+            b: { atom_index: this._mapIndex(p.b) },
         }));
         if (this.clashesNode?.ref) {
             await this.plugin.state.data
@@ -1737,6 +1968,55 @@ export class LiveViewer {
     async clearClashes() {
         const node = this.clashesNode;
         this.clashesNode = undefined;
+        if (node?.ref) await this.plugin.state.data.build().delete(node.ref).commit();
+    }
+
+    /**
+     * Draw the nonbonded contact pairs Python enumerated from the restraints
+     * manager — cctbx's close-neighbor bookkeeping, NOT restraints. They ride
+     * their own CustomInteractions node styled as thin muted hairlines, so a
+     * contact never reads as restraint connectivity (dashed, colored) or a
+     * clash (red). An empty list clears them.
+     */
+    async setNonbonded(pairs: { a: number; b: number }[]) {
+        const decoded = decodeClashPairs(pairs, this.nAtoms);
+        if (!decoded) return;
+        if (!decoded.length) {
+            await this.clearNonbonded();
+            return;
+        }
+        const ref = this.structure.ref;
+        const interactions = decoded.map((p) => ({
+            kind: 'unknown',
+            aStructureRef: ref,
+            a: { atom_index: this._mapIndex(p.a) },
+            bStructureRef: ref,
+            b: { atom_index: this._mapIndex(p.b) },
+        }));
+        if (this.nonbondedNode?.ref) {
+            await this.plugin.state.data
+                .build()
+                .to(this.nonbondedNode)
+                .update((old: any) => ({ ...old, interactions }))
+                .commit();
+            return;
+        }
+        const node = this.plugin.state.data
+            .build()
+            .toRoot()
+            .apply(CustomInteractions, { interactions } as any, { dependsOn: [ref] });
+        node.apply(InteractionsShape, {
+            kinds: ['unknown'],
+            styles: { unknown: { color: NONBONDED_COLOR, style: 'solid', radius: 0.05 } },
+        } as any).apply(ShapeRepresentation3D);
+        this.nonbondedNode = node.selector;
+        await node.commit();
+    }
+
+    /** Remove the nonbonded contact overlay, if any. */
+    async clearNonbonded() {
+        const node = this.nonbondedNode;
+        this.nonbondedNode = undefined;
         if (node?.ref) await this.plugin.state.data.build().delete(node.ref).commit();
     }
 
@@ -2218,7 +2498,7 @@ export class LiveViewer {
             setSubtreeVisibility(this.plugin.state.data, this.structure.ref, !visible);
         }
         const roots: (StateObjectSelector | undefined)[] = [
-            this.interactionsNode, this.clashesNode, this.mapVolume,
+            this.interactionsNode, this.clashesNode, this.nonbondedNode, this.mapVolume,
             this.hotspotVolume, this.hotspotRepr, this.localresSurface,
             ...this.primitives.values(),
         ];
@@ -2374,7 +2654,8 @@ export class LiveViewer {
         const ry = ((proj[1] - vp.y) / vp.height - by) * rect.height;
         const apparent = Math.sqrt(rx * rx + ry * ry);
         const accept = Math.max(10, 1.3 * apparent);
-        return bestD2 <= accept * accept ? best : undefined;
+        // `best` is a wire slot (cx is wire-ordered); callers work in element space.
+        return bestD2 <= accept * accept ? this._mapIndex(best) : undefined;
     }
 
     /** Where an atom is right now — the anchor for the plane a drag happens on. */
@@ -2416,7 +2697,7 @@ export class LiveViewer {
                     resseq: StructureProperties.residue.label_seq_id(location),
                     chain: StructureProperties.chain.label_asym_id(location),
                     altloc: StructureProperties.atom.label_alt_id(location),
-                    index: location.element as unknown as number,
+                    index: this._unmapIndex(location.element as unknown as number),
                     repr: (e.current.repr as unknown as { type?: { name: string } } | undefined)?.type?.name ?? '',
                 } : null, !!e.modifiers?.shift);
             }
@@ -2461,9 +2742,13 @@ export class LiveViewer {
                 for (const element of elements) this.mouseSelectionSet.add(element);
             }
         }
-        const indices = Array.from(this.mouseSelectionSet).sort((a, b) => a - b);
-        this.setHighlight(indices);
-        this.onSelectionChange?.(indices);
+        const elements = Array.from(this.mouseSelectionSet).sort((a, b) => a - b);
+        const structure = this.currentStructure();
+        this.highlightIndices = elements;
+        this.highlightLoci = structure && elements.length
+            ? lociFromElementIndices(structure, elements) : undefined;
+        this.applyOwnSelection(this.highlightLoci);
+        this.onSelectionChange?.(elements.map((e) => this._unmapIndex(e)));
     }
 
     // Collect clicks (in order) until we have the arity for `kind`, highlighting
@@ -2922,6 +3207,97 @@ function lociFromElementIndices(structure: Structure, indices: number[]): Struct
 }
 
 /** Decode a wire index-set: either explicit `{list}` or run-length `{runs}`. */
+// -- wire index <-> mol* element index -----------------------------------
+//
+// The wire protocol addresses atoms positionally (row i of the topology's
+// _atom_site == i_seq on the session). Mol* is free to reorder that table at
+// parse — sortAtomSite buckets rows by (entity, asym, seq) — so element index
+// is NOT the wire index on files that aren't already in that order (het
+// blocks, out-of-order resseqs; 185 atoms moved on 1LNF). The topology writes
+// _atom_site.id sequential in wire order (1..n), which Mol* preserves on
+// atomicConformation.atomId, making the permutation recoverable.
+
+interface AtomIdColumn {
+    value(index: number): number;
+}
+
+/** Build the wire<->element permutation from the _atom_site.id column.
+ *  A missing/duplicated/out-of-range id degrades to identity on the affected
+ *  entries rather than silently folding atoms onto element 0. */
+export function buildWireIndexMap(atomId: AtomIdColumn | null | undefined, nAtoms: number):
+        { w2e: Int32Array; e2w: Int32Array; moved: number } {
+    const w2e = new Int32Array(nAtoms).fill(-1);
+    const e2w = new Int32Array(nAtoms).fill(-1);
+    if (atomId) {
+        for (let e = 0; e < nAtoms; e++) {
+            const w = Number(atomId.value(e)) - 1;
+            if (Number.isSafeInteger(w) && w >= 0 && w < nAtoms && w2e[w] === -1) {
+                w2e[w] = e;
+                e2w[e] = w;
+            } else {
+                e2w[e] = e;   // unresolvable entry: leave as identity
+            }
+        }
+    }
+    let moved = 0;
+    for (let i = 0; i < nAtoms; i++) {
+        if (w2e[i] === -1) w2e[i] = i;
+        if (e2w[i] === -1) e2w[i] = i;
+        if (e2w[i] !== i) moved++;
+    }
+    return { w2e, e2w, moved };
+}
+
+/** Map wire (positional / i_seq) indices through the permutation. Entries
+ *  outside the map pass through unchanged — downstream bounds checks still
+ *  see and reject them. */
+export function mapWireIndex(index: number, map: Int32Array | null | undefined): number {
+    return (map && index >= 0 && index < map.length && map[index] >= 0) ? map[index] : index;
+}
+
+export function mapWireIndices(indices: number[], map: Int32Array | null | undefined): number[] {
+    if (!map) return indices;
+    return indices.map((i) => mapWireIndex(i, map));
+}
+
+/** Reorder a per-atom scalar column by an index permutation: out[i] = src[perm[i]].
+ *  Used to turn Mol*'s element-ordered conformation into wire order (perm = w2e)
+ *  or wire-ordered streamed data into element order (perm = e2w). A null map
+ *  passes the column through unchanged. */
+export function permuteScalars(src: ArrayLike<number>, perm: Int32Array | null | undefined): Float32Array {
+    if (!perm) return src instanceof Float32Array ? src : Float32Array.from(src);
+    const out = new Float32Array(src.length);
+    for (let i = 0, il = perm.length; i < il; i++) out[i] = src[perm[i]];
+    return out;
+}
+
+/** The radiusMax a camera snapshot needs so its `radius` survives setState's
+ *  clamp (radius is floored to radiusMax in the transition). A page that never
+ *  fitted — bootstrap state, a saved-view restore still waiting on geometry —
+ *  holds the 0.01 default, and any explicit radius collapses to a razor slab.
+ *  Wanted radius wins the floor; a real fitted bound and the scene bound keep
+ *  their claim, never shrink below 0.01. */
+export function liftedRadiusMax(
+    radius: number, currentRadiusMax: number, sceneRadius: number): number {
+    return Math.max(
+        Number.isFinite(radius) ? radius : 0,
+        Number.isFinite(currentRadiusMax) ? currentRadiusMax : 0,
+        Number.isFinite(sceneRadius) ? sceneRadius : 0,
+        0.01);
+}
+
+/** "Geometry exists" gate for deferred camera restores. boundingSphere is only
+ *  computed on a canvas commit/draw, which headless RAF throttling can delay
+ *  indefinitely — while the representation nodes are already committed in the
+ *  state tree. Gating on boundingSphere alone holds the restore for the whole
+ *  15 s bound and lets a queued first-frame reset (fit to the still-empty
+ *  bound, radius -> 0) stomp the replayed camera-set meanwhile. Either signal
+ *  is enough to say the scene is real. */
+export function sceneHasGeometry(boundingRadius: number | null | undefined,
+                                 reprCount: number | null | undefined): boolean {
+    return (boundingRadius ?? 0) > 0 || (reprCount ?? 0) > 0;
+}
+
 export function decodeIndexSet(enc: any, maxIndex: number): number[] | undefined {
     if (!enc || typeof enc !== 'object' || Array.isArray(enc)
             || !Number.isSafeInteger(maxIndex) || maxIndex < -1) return undefined;
@@ -3103,11 +3479,17 @@ export function decodeClashPairs(pairs: any, atomCount: number):
     return out;
 }
 
+export const LABEL_ATTACHMENTS = [
+    'top-left', 'top-center', 'top-right', 'middle-right',
+    'bottom-right', 'bottom-center', 'bottom-left', 'middle-left',
+] as const;
+
 export function decodePrimitiveCommand(msg: any, atomCount: number):
     { action: 'clear' } |
     { action: 'remove'; id: string } |
     { action: 'add'; id: string; kind: string; groups: number[][];
-      options: { opacity?: number; label?: boolean; text?: string; size?: number } } | undefined {
+      options: { opacity?: number; label?: boolean; text?: string; size?: number;
+                 attachment?: string; tether?: boolean; tetherLength?: number } } | undefined {
     if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return undefined;
     if (msg.action === 'clear') return { action: 'clear' };
     if (msg.action === 'remove') {
@@ -3125,11 +3507,13 @@ export function decodePrimitiveCommand(msg: any, atomCount: number):
                 || !group.every((i) => atomIndex(i, atomCount))) return undefined;
         groups.push(group.slice());
     }
-    const options: { opacity?: number; label?: boolean; text?: string; size?: number } = {};
+    const options: { opacity?: number; label?: boolean; text?: string; size?: number;
+                     attachment?: string; tether?: boolean; tetherLength?: number } = {};
     const raw = msg.options;
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)
             || Object.keys(raw).some((key) =>
-                !['opacity', 'label', 'text', 'size'].includes(key))) return undefined;
+                !['opacity', 'label', 'text', 'size', 'attachment', 'tether', 'tetherLength']
+                    .includes(key))) return undefined;
     if (raw.opacity !== undefined) {
         const opacity = decodeOpacity(raw.opacity);
         if (opacity === undefined) return undefined;
@@ -3147,6 +3531,21 @@ export function decodePrimitiveCommand(msg: any, atomCount: number):
         if (typeof raw.size !== 'number' || !Number.isFinite(raw.size)
                 || raw.size <= 0) return undefined;
         options.size = raw.size;
+    }
+    if (raw.attachment !== undefined) {
+        if (typeof raw.attachment !== 'string'
+                || !(LABEL_ATTACHMENTS as readonly string[]).includes(raw.attachment))
+            return undefined;
+        options.attachment = raw.attachment;
+    }
+    if (raw.tether !== undefined) {
+        if (typeof raw.tether !== 'boolean') return undefined;
+        options.tether = raw.tether;
+    }
+    if (raw.tetherLength !== undefined) {
+        if (typeof raw.tetherLength !== 'number' || !Number.isFinite(raw.tetherLength)
+                || raw.tetherLength <= 0) return undefined;
+        options.tetherLength = raw.tetherLength;
     }
     if (msg.kind === 'label' && options.text === undefined) return undefined;
     return { action: 'add', id: msg.id, kind: msg.kind, groups, options };
@@ -3602,37 +4001,8 @@ export function decodeLocalresPayload(buffer: ArrayBuffer, offset: number) {
 // pxviewer.validation.CHANNEL_BASE.
 const VALIDATION_CHANNEL_BASE = 10;
 
-const INTERACTIONS_TAG = 'pxviewer-interactions';
 const CLASH_COLOR = 0xee2222; // red — reads as "bad contact"
-
-/**
- * Show or hide computed interactions for this live model only. Each model connection
- * owns its own visibility state even though all connections share one Mol* plugin.
- */
-async function setComputedInteractions(
-    plugin: PluginContext, viewer: LiveViewer, visible: boolean,
-) {
-    const structure = viewer.structureForPicking();
-    if (!structure) return;
-    const parent = plugin.helpers.substructureParent.get(structure);
-    if (!parent) return;
-    const ref = parent.transform.ref;
-    const existing = plugin.state.data.selectQ(
-        (q: any) => q.byRef(ref).subtree().withTag(INTERACTIONS_TAG));
-    if (visible) {
-        if (existing.length) return;
-        await plugin.builders.structure.representation.addRepresentation(
-            ref,
-            { type: 'interactions' } as any,
-            { tag: INTERACTIONS_TAG },
-        );
-    } else {
-        if (!existing.length) return;
-        const b = plugin.state.data.build();
-        for (const cell of existing) b.delete(cell.transform.ref);
-        await b.commit();
-    }
-}
+const NONBONDED_COLOR = 0x8fa8bd; // muted steel — "near", never "bond"
 
 /** Smallest gap between tug targets sent upstream. cctbx needs ~10 ms a frame, and
  *  asking faster only queues stale pointer positions. */
@@ -4358,6 +4728,34 @@ let applyChain: Promise<void> = Promise.resolve();
  * Connect to a pxviewer `LiveSession` WebSocket, build the viewer from the
  * topology message, and drive it from streamed frames. Pick events are sent back.
  */
+// Control messages that act on the LiveViewer. On connect the server replays
+// state (representations, highlight, …) right after the topology, which can
+// arrive while the viewer is still building asynchronously — so these are
+// queued until the viewer exists, then flushed in order. The invariant: every
+// text message the handler gates on `viewer` belongs here — anything missing
+// is dropped silently mid-build (the clip bug class).
+export const VIEWER_MSG_TYPES = new Set([
+    'interactions', 'clashes', 'highlight', 'focus', 'orient', 'representations',
+    'click-mode', 'tug-mode', 'primitive', 'dots', 'markup', 'map_box',
+    'localres', 'structure_visible', 'focus-surroundings',
+    // A model clip that beats the build is replayed into a void: the
+    // handler's model branch guards on `viewer`, so without queueing the
+    // message is dropped silently — a reloaded page (load_edits) renders
+    // the whole unclipped model. Volume-ref clips don't need the viewer,
+    // but deferring them costs nothing and keeps the type uniform.
+    'clip',
+    // Same class: nonbonded endpoints address viewer atoms; the map-box style
+    // and hotspot opacity/ordering setters must land before their payloads.
+    'nonbonded', 'map_box_style', 'hotspot_opacity', 'hotspot_volume',
+    // Queued so a restored view's camera lands AFTER the build's own first
+    // frame rather than being overwritten by it (saved views).
+    'camera-set',
+    // Queued so it lands before the cloud it describes: queued control messages are
+    // flushed ahead of pendingHotspotVolume, so the grid is built on the right scale
+    // rather than painted once on the default ramp and corrected afterwards.
+    'hotspot_anchors',
+]);
+
 export function connectLive(plugin: PluginContext, url: string): LiveConnectionHandle {
     registerAttributeColorTheme(plugin);
     // A promise-chain rejection silently stops the draw loop — the page stays
@@ -4627,7 +5025,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                 const target = tugPending;
                 tugPending = null;
                 ws.send(JSON.stringify({
-                    type: 'tug', action: 'move', atom: tugging.atom,
+                    type: 'tug', action: 'move', atom: viewer!.toWireIndex(tugging.atom),
                     target: [target[0], target[1], target[2]],
                 }));
                 // One in flight at a time: the model that comes back is the answer to
@@ -4650,7 +5048,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
             markerArmed = false;  // one-shot
             ev.preventDefault();
             ev.stopPropagation();
-            ws.send(JSON.stringify({ type: 'marker', position: [pos[0], pos[1], pos[2]], atom: atom ?? null }));
+            ws.send(JSON.stringify({ type: 'marker', position: [pos[0], pos[1], pos[2]], atom: atom !== undefined ? viewer.toWireIndex(atom) : null }));
             return;
         }
         if (ev.button !== 0 || !plugin.canvas3d) return;
@@ -4684,7 +5082,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
         // model's restraints before the first atom can move, and an unmarked click in that
         // gap reads as a click that did not land.
         viewer.markGrabbed(atom);
-        ws.send(JSON.stringify({ type: 'tug', action: 'begin', atom }));
+        ws.send(JSON.stringify({ type: 'tug', action: 'begin', atom: viewer.toWireIndex(atom) }));
     };
 
     const onMouseMove = (ev: MouseEvent) => {
@@ -4707,7 +5105,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
 
     const endTug = () => {
         if (!tugging) return;
-        ws.send(JSON.stringify({ type: 'tug', action: 'end', atom: tugging.atom }));
+        ws.send(JSON.stringify({ type: 'tug', action: 'end', atom: viewer!.toWireIndex(tugging.atom) }));
         viewer?.clearGrabbed();
         tugging = null;
         tugPending = null;
@@ -4794,18 +5192,6 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
     // state (representations, highlight, …) right after the topology, which can
     // arrive while the viewer is still building asynchronously — so these are
     // queued until the viewer exists, then flushed in order.
-    const VIEWER_MSG_TYPES = new Set([
-        'interactions', 'clashes', 'highlight', 'focus', 'orient', 'representations',
-        'click-mode', 'tug-mode', 'primitive', 'dots', 'markup', 'map_box',
-        'localres', 'structure_visible', 'focus-surroundings',
-        // Queued so a restored view's camera lands AFTER the build's own first
-        // frame rather than being overwritten by it (saved views).
-        'camera-set',
-        // Queued so it lands before the cloud it describes: queued control messages are
-        // flushed ahead of pendingHotspotVolume, so the grid is built on the right scale
-        // rather than painted once on the default ramp and corrected afterwards.
-        'hotspot_anchors',
-    ]);
     const pendingControl: any[] = [];
     let pendingDots: ArrayBuffer[] = [];  // dot buffers (per channel) that beat the viewer build
     let pendingMapBox: ArrayBuffer | null = null;  // a density window that beat the viewer build (latest only)
@@ -5019,8 +5405,6 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
             } else if (msg.type === 'marker-mode') {
                 if (typeof msg.on !== 'boolean') return;
                 markerArmed = msg.on;  // arm/disarm the next-click place-marker (see onMouseDown)
-            } else if (msg.type === 'computed-interactions' && typeof msg.visible === 'boolean' && viewer) {
-                await setComputedInteractions(plugin, viewer, msg.visible);
             } else if (msg.type === 'interactions' && viewer) {
                 if (msg.action === 'clear') await viewer.clearInteractions();
                 else if (msg.action === 'set') {
@@ -5034,6 +5418,13 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                     const pairs = decodeClashPairs(msg.pairs, viewer.atomCount());
                     if (pairs === undefined) return;
                     await viewer.setClashes(pairs);
+                }
+            } else if (msg.type === 'nonbonded' && viewer) {
+                if (msg.action === 'clear') await viewer.clearNonbonded();
+                else if (msg.action === 'set') {
+                    const pairs = decodeClashPairs(msg.pairs, viewer.atomCount());
+                    if (pairs === undefined) return;
+                    await viewer.setNonbonded(pairs);
                 }
             } else if (msg.type === 'dots' && viewer) {
                 if (msg.action === 'clear') {
@@ -5161,48 +5552,62 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                     // when the first-frame auto-fit would otherwise run.
                     plugin.canvas3d!.setProps(manualCameraResetProps());
                 }
-                if (valid && (plugin.canvas3d?.boundingSphere?.radius ?? 0) <= 0) {
-                    // The replay of a stored camera lands before the rebuilt scene has
-                    // geometry — and the first-frame auto-fit that follows would stomp
-                    // a restore applied now. Hold for the fit, then take it back.
-                    let tries = 0;
-                    const wait = () => {
-                        if ((plugin.canvas3d?.boundingSphere?.radius ?? 0) > 0 || tries++ > 200) {
-                            if (cam) handleControlMessage({ type: 'camera-set', state: s });
-                        } else {
-                            setTimeout(wait, 50);
-                        }
+                if (valid && cam) {
+                    const applySnapshot = () => {
+                        const snapshot: any = {
+                            target: Vec3.create(s.target[0], s.target[1], s.target[2]),
+                            position: Vec3.create(s.position[0], s.position[1], s.position[2]),
+                            up: Vec3.create(s.up[0], s.up[1], s.up[2]),
+                            radius: s.radius,
+                            fov: s.fov,
+                        };
+                        // The transition clamps radius to radiusMax — apply a restore
+                        // while radiusMax is still its 0 default and the saved radius
+                        // collapses to the 0.01 floor. It is also how commits tell
+                        // "framed at least once". Saved value wins; the current scene
+                        // bound is the fallback, the saved radius its floor.
+                        const sceneR = (plugin.canvas3d as any).boundingSphere?.radius;
+                        snapshot.radiusMax = Math.max(
+                            liftedRadiusMax(s.radius, 0, sceneR),
+                            Number.isFinite(s.radiusMax) ? s.radiusMax : 0);
+                        cam.setState(snapshot, 0);
+                        // A reset requested before this message can still resolve on
+                        // a later frame — a queued reset runs resolveCameraReset off
+                        // the animation loop regardless of the manualReset gate, and
+                        // slow first frames (shader compiles, async volume builds)
+                        // can put that resolve hundreds of ms out — under heavy
+                        // throttling, seconds. Re-assert past the next frame, past
+                        // any reset tween already running (cameraResetDurationMs)
+                        // and the build's own 400 ms camera lock, and once more for
+                        // a resolve that only lands after both.
+                        setTimeout(() => cam.setState(snapshot, 0), 150);
+                        setTimeout(() => cam.setState(snapshot, 0), 600);
+                        setTimeout(() => cam.setState(snapshot, 0), 2000);
                     };
-                    setTimeout(wait, 50);
-                } else if (valid) {
-                    const snapshot: any = {
-                        target: Vec3.create(s.target[0], s.target[1], s.target[2]),
-                        position: Vec3.create(s.position[0], s.position[1], s.position[2]),
-                        up: Vec3.create(s.up[0], s.up[1], s.up[2]),
-                        radius: s.radius,
-                        fov: s.fov,
-                    };
-                    // The transition clamps radius to radiusMax — apply a restore
-                    // while radiusMax is still its 0 default and the saved radius
-                    // collapses to the 0.01 floor. It is also how commits tell
-                    // "framed at least once". Saved value wins; the current scene
-                    // bound is the fallback, the saved radius its floor.
-                    const sceneR = (plugin.canvas3d as any).boundingSphere?.radius;
-                    snapshot.radiusMax = Math.max(
-                        Number.isFinite(s.radiusMax) ? s.radiusMax : 0,
-                        Number.isFinite(sceneR) ? sceneR : 0,
-                        s.radius, 0.01);
-                    cam.setState(snapshot, 0);
-                    // A reset requested before this message can still resolve on
-                    // a later frame — a queued reset runs resolveCameraReset off
-                    // the animation loop regardless of the manualReset gate, and
-                    // slow first frames (shader compiles, async volume builds)
-                    // can put that resolve hundreds of ms out. Re-assert twice:
-                    // once past the next frame, once past any reset tween that
-                    // was already running (cameraResetDurationMs) and the build's
-                    // own 400 ms camera lock.
-                    setTimeout(() => cam.setState(snapshot, 0), 150);
-                    setTimeout(() => cam.setState(snapshot, 0), 600);
+                    const hasGeometry = () => sceneHasGeometry(
+                        plugin.canvas3d?.boundingSphere?.radius,
+                        (viewer as any)?.reprNodes?.length);
+                    if (!hasGeometry()) {
+                        // The replay of a stored camera lands before the rebuilt scene
+                        // has geometry — and the first-frame auto-fit that follows
+                        // would stomp a restore applied now. Hold for the fit, then
+                        // take it back. Bounded: ~15 s with no geometry applies the
+                        // saved view to the empty scene rather than polling forever —
+                        // a restore that never lands leaves the bootstrap camera
+                        // (radiusMax 0.01) in charge, and every later camera move
+                        // with an explicit radius clamps to that floor.
+                        let tries = 0;
+                        const wait = () => {
+                            if (hasGeometry() || tries++ > 300) {
+                                applySnapshot();
+                            } else {
+                                setTimeout(wait, 50);
+                            }
+                        };
+                        setTimeout(wait, 50);
+                    } else {
+                        applySnapshot();
+                    }
                 }
             } else if (msg.type === 'screenshot') {
                 // The scene only exists here, so the picture is taken here and sent
@@ -5421,7 +5826,7 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
             (window as any).__projectAtom = (i: number) => {
                 const cam = plugin.canvas3d?.camera; const v: any = viewer;
                 if (!cam || !v) return null;
-                const pr = cam.project(Vec4(), Vec3.create(v.cx[i], v.cy[i], v.cz[i]));
+                const pr = cam.project(Vec4(), Vec3.create(v.cx[i], v.cy[i], v.cz[i]));  // i is wire; cx is wire-ordered
                 const vp = cam.viewport;
                 return { sx: (pr[0] - vp.x) / vp.width, sy: 1 - (pr[1] - vp.y) / vp.height };
             };
@@ -5439,6 +5844,20 @@ export function connectLive(plugin: PluginContext, url: string): LiveConnectionH
                     minNear: cam.state.minNear,
                     fog: cam.state.fog,
                     sceneRadius: scene?.radius,
+                });
+            };
+            // What the scene actually contains — the diagnostic for "the page is
+            // alive but nothing drew": which cells the build committed and
+            // whether the live viewer's representation nodes survived.
+            (window as any).__sceneDump = () => {
+                const cells: any[] = [];
+                plugin.state.data.cells.forEach(c => cells.push({
+                    ref: c.transform.ref, label: c.obj?.label,
+                    status: c.status, hidden: c.state?.isHidden === true,
+                }));
+                return JSON.stringify({
+                    cells, nRepr: (viewer as any)?.reprNodes?.length ?? -1,
+                    hasSlab: viewer?.hasSlab?.() ?? null,
                 });
             };
             building = false;

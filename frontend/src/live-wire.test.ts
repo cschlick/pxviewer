@@ -1,4 +1,8 @@
 import {
+    buildWireIndexMap,
+    mapWireIndex,
+    mapWireIndices,
+    permuteScalars,
     decodeAffineGrid,
     decodeClashPairs,
     decodeClipSlab,
@@ -19,7 +23,16 @@ import {
     decodeProbeDots,
     decodeRepresentationSpecs,
     decodeVolumeRef,
+    liftedRadiusMax,
+    sceneHasGeometry,
+    VIEWER_MSG_TYPES,
+    pxviewerBonds,
+    pxBondValidUnitPair,
 } from './live';
+import { parseCifText } from 'molstar/lib/mol-io/reader/cif/text/parser';
+import { trajectoryFromMmCIF } from 'molstar/lib/mol-model-formats/structure/mmcif';
+import { IndexPairBonds } from 'molstar/lib/mol-model-formats/structure/property/bonds/index-pair';
+import { Structure, Unit } from 'molstar/lib/mol-model/structure';
 
 let failures = 0;
 const check = (ok: boolean, what: string) => {
@@ -232,6 +245,9 @@ for (const bad of [
     for (const bad of [
         [{ a: 1, b: 1 }], [{ a: -1, b: 2 }], [{ a: '0', b: 2 }],
     ]) rejected('clash pairs', decodeClashPairs(bad, 3));
+    // nonbonded pairs share the clash decoder: same payload shape, own channel.
+    check(decodeClashPairs([{ a: 0, b: 2 }], 3)?.length === 1,
+          'valid nonbonded pair rejected');
 
     const anchors = decodeHotspotAnchors({
         anchors: { yellow: 0.2, orange: 0.5, red: 0.9 },
@@ -246,6 +262,18 @@ for (const bad of [
         { colors: [[0x1000000, 0.5]] },
         { colors: [['red', 0.5]] },
     ]) rejected('hotspot anchors', decodeHotspotAnchors(bad));
+}
+
+// The deferral invariant: every text message the handler gates on `viewer` must
+// be in VIEWER_MSG_TYPES — anything missing is dropped silently when replayed
+// mid-build (a reloaded page rendered unclipped until 'clip' was queued).
+{
+    for (const t of [
+        'clashes', 'click-mode', 'dots', 'focus', 'highlight', 'hotspot_anchors',
+        'hotspot_opacity', 'hotspot_volume', 'interactions', 'localres',
+        'map_box', 'map_box_style', 'markup', 'nonbonded', 'orient', 'primitive',
+        'representations', 'structure_visible',
+    ]) check(VIEWER_MSG_TYPES.has(t), `'${t}' not deferred — replayed state drops mid-build`);
 }
 
 // Primitive commands and markup are decoded before existing nodes can be removed.
@@ -264,6 +292,14 @@ for (const bad of [
     }, 3);
     check(label?.action === 'add' && label.options.size === 0.6,
           'label size option dropped');
+    const placed = decodePrimitiveCommand({
+        type: 'primitive', action: 'add', id: 'l2', kind: 'label',
+        groups: [[0]],
+        options: { text: 'site', attachment: 'bottom-left', tetherLength: 2.0 },
+    }, 3);
+    check(placed?.action === 'add' && placed.options.attachment === 'bottom-left'
+          && placed.options.tetherLength === 2.0,
+          'label attachment/tetherLength dropped');
     for (const bad of [
         { action: 'remove' },
         { action: 'add', id: '', kind: 'distance', groups: [[0], [1]] },
@@ -282,6 +318,12 @@ for (const bad of [
           options: { text: 't', size: 'big' } },
         { action: 'add', id: 'x', kind: 'label', groups: [[0]],
           options: { text: 't', size: Number.NaN } },
+        { action: 'add', id: 'x', kind: 'label', groups: [[0]],
+          options: { text: 't', attachment: 'over-there' } },
+        { action: 'add', id: 'x', kind: 'label', groups: [[0]],
+          options: { text: 't', tetherLength: -1 } },
+        { action: 'add', id: 'x', kind: 'label', groups: [[0]],
+          options: { text: 't', tether: 'yes' } },
     ]) rejected('primitive command', decodePrimitiveCommand(bad, 3));
 
     const markup = decodeMarkupPrimitives([
@@ -374,5 +416,298 @@ for (const bad of [
         '{"id":"r","type":"cartoon","params":{"__proto__":{"x":1}}}')], 3));
 }
 
-if (failures > 0) throw new Error(`${failures} live-wire decoder failures`);
-console.log('OK (live wire boundaries)');
+// -- wire index <-> element index map --------------------------------------
+//
+// Mol* re-sorts atom_site on parse (sortAtomSite), so element index !== wire
+// index on files not already in (entity, asym, seq) order. _atom_site.id is
+// our own sequential column, which makes the permutation recoverable — these
+// pin the map's behavior on every shape of column it can see.
+
+{
+    const col = (ids: number[]) => ({ value: (i: number) => ids[i] });
+
+    // identity: ids already sequential — every index stays put
+    {
+        const { w2e, e2w, moved } = buildWireIndexMap(col([1, 2, 3, 4]), 4);
+        check(moved === 0, 'identity map reports no movement');
+        for (let i = 0; i < 4; i++) {
+            check(w2e[i] === i && e2w[i] === i, `identity maps index ${i}`);
+        }
+    }
+
+    // shuffled: the 1LNF pattern — a tail block sorts ahead of wire order
+    {
+        const { w2e, e2w, moved } = buildWireIndexMap(col([5, 6, 1, 2, 3, 4]), 6);
+        check(moved === 6, `shuffled map moved ${moved}/6, expected 6`);
+        check(w2e[4] === 0 && w2e[5] === 1, 'w2e places late-id elements first');
+        check(e2w[0] === 4 && e2w[2] === 0, 'e2w recovers wire order');
+        for (let i = 0; i < 6; i++) {
+            check(w2e[e2w[i]] === i, `w2e∘e2w round-trips element ${i}`);
+            check(e2w[w2e[i]] === i, `e2w∘w2e round-trips wire index ${i}`);
+        }
+    }
+
+    // missing column: no atomId at all -> identity
+    {
+        const { w2e, e2w, moved } = buildWireIndexMap(undefined, 3);
+        check(moved === 0, 'absent atomId -> no movement');
+        for (let i = 0; i < 3; i++) check(w2e[i] === i && e2w[i] === i,
+            `absent atomId maps index ${i} to itself`);
+    }
+
+    // duplicate / out-of-range ids must degrade per-entry, never fold
+    // everything onto element 0 (the silent-misrender the map exists to kill)
+    {
+        const { w2e, e2w } = buildWireIndexMap(col([1, 1, 3]), 3);
+        check(w2e[0] === 0, 'first claim of wire 0 wins');
+        check(e2w[1] === 1, 'duplicate id falls back to identity');
+        check(w2e[2] === 2 && e2w[2] === 2, 'unclaimed wire slot stays identity');
+    }
+    {
+        const { w2e, e2w, moved } = buildWireIndexMap(col([7, -2, 3]), 3);
+        check(moved === 0, 'out-of-range ids -> no claimed moves');
+        for (let i = 0; i < 3; i++) check(w2e[i] === i && e2w[i] === i,
+            `out-of-range id leaves index ${i} identity`);
+    }
+
+    // mapWireIndex: passthrough when out of map bounds so downstream
+    // bounds-checks still reject bad indices (never silently clamped)
+    {
+        const { w2e } = buildWireIndexMap(col([3, 1, 2]), 3);
+        check(mapWireIndex(0, w2e) === 1, 'wire 0 -> element 1');
+        check(mapWireIndex(9, w2e) === 9, 'out-of-range index passes through');
+        check(mapWireIndex(-1, w2e) === -1, 'negative index passes through');
+        check(mapWireIndex(0, null) === 0, 'null map is identity');
+        check(mapWireIndex(0, undefined) === 0, 'undefined map is identity');
+    }
+
+    // mapWireIndices on a whole set
+    {
+        const { w2e } = buildWireIndexMap(col([4, 3, 2, 1]), 4);
+        check(JSON.stringify(mapWireIndices([0, 1, 2, 3], w2e)) === '[3,2,1,0]',
+            'reversed map applied to all indices');
+        check(JSON.stringify(mapWireIndices([0, 3], null)) === '[0,3]',
+            'null map leaves index sets alone');
+    }
+
+    // permuteScalars: the seed-order bug — Mol*'s element-ordered conformation
+    // must be re-laid into wire order before it seeds cx/tx, or every re-sorted
+    // atom displays another atom's coordinates
+    {
+        const { w2e } = buildWireIndexMap(col([3, 1, 2]), 3);
+        // element-order coords: element0=(0,0,0) element1=(10,10,10) element2=(20,20,20)
+        const elementOrder = Float32Array.from([0, 10, 20]);
+        const wire = permuteScalars(elementOrder, w2e);
+        // atomId [3,1,2]: element0 is wire 2, element1 is wire 0, element2 is wire 1
+        // -> wire0 carries element1's value (10), wire1 carries element2's (20),
+        //    wire2 carries element0's (0)
+        check(wire[0] === 10 && wire[1] === 20 && wire[2] === 0,
+            `wire slots must pull each element's value, got ${wire[0]},${wire[1]},${wire[2]}`);
+        const identity = permuteScalars(elementOrder, null);
+        check(identity[2] === 20, 'null map passes the column through');
+    }
+}
+
+// cctbx-declared bond topology end to end: a _pxviewer_bond category must land
+// in IndexPairBonds, and Mol* must then draw *only* the declared edges — the
+// pair at 1.2 A that is NOT declared must not appear, even though Mol*'s
+// distance inference would bond two carbons that close.
+const _BOND_CIF = `data_PXVIEWER
+#
+loop_
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_seq_id
+_atom_site.label_asym_id
+_atom_site.auth_asym_id
+_atom_site.auth_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.label_entity_id
+1 C CA ALA 1 A A 1 0.0 0.0 0.0 1
+2 C CA ALA 1 A A 1 1.2 0.0 0.0 1
+3 C CA ALA 2 A A 2 2.4 0.0 0.0 1
+4 ZN ZN ZN . B B 1 0.0 1.1 0.0 2
+#
+loop_
+_entity.id
+_entity.type
+1 polymer
+2 non-polymer
+#
+_entity_poly.entity_id 1
+_entity_poly.type 'polypeptide(L)'
+_cell.length_a 1
+_cell.length_b 1
+_cell.length_c 1
+_cell.angle_alpha 90
+_cell.angle_beta 90
+_cell.angle_gamma 90
+_cell.Z_PDB 1
+_symmetry.space_group_name_H-M 'P 1'
+#
+loop_
+_pxviewer_bond.atom_1
+_pxviewer_bond.atom_2
+_pxviewer_bond.type_id
+0 1 covale
+0 3 metalc
+#
+`;
+
+async function checkBondTopology() {
+    const file = await parseCifText(_BOND_CIF).run();
+    check(!file.isError, 'bond fixture did not parse');
+    if (file.isError) { console.error(file.message); return; }
+    const traj = await trajectoryFromMmCIF(file.result.blocks[0]).run();
+    const model = traj.representative;
+    const bonds = pxviewerBonds(model);
+    check(!!bonds, '_pxviewer_bond produced no IndexPairBonds');
+    check(bonds?.maxDistance === Infinity,
+          'declared bonds must not carry a distance test');
+    if (!bonds) return;
+    IndexPairBonds.Provider.set(model, bonds);  // what LiveTrajectory.apply does
+    const structure = Structure.ofModel(model, {
+        interBondsValidUnitPair: pxBondValidUnitPair,  // what LiveStructure does
+    });
+    const pairs: [number, number][] = [];
+    const flags: number[] = [];
+    for (const u of structure.units) {
+        if (!Unit.isAtomic(u)) continue;
+        const ub = u.bonds;
+        for (let e = 0; e < ub.edgeCount; e++) {
+            pairs.push([u.elements[ub.a[e]], u.elements[ub.b[e]]]);
+            flags.push((ub.edgeProps as any).flags[e]);
+        }
+    }
+    // Inter-unit edges (the declared metal bond into the Zn ion unit — the
+    // pxBondValidUnitPair gate re-admits the pair, where Mol*'s ion skip would
+    // drop it).
+    for (const e of structure.interUnitBonds.edges) {
+        const ua = structure.unitMap.get(e.unitA);
+        const ub = structure.unitMap.get(e.unitB);
+        pairs.push([ua.elements[e.indexA], ub.elements[e.indexB]]);
+        flags.push(e.props.flag);
+    }
+    const key = (p: [number, number]) => p[0] < p[1] ? `${p[0]}-${p[1]}` : `${p[1]}-${p[0]}`;
+    const seen = new Set<string>();
+    const keys: string[] = [];
+    const dflags: number[] = [];
+    pairs.forEach((p, k) => {
+        const pk = key(p);
+        if (seen.has(pk)) return;  // inter-unit edges iterate both directions
+        seen.add(pk);
+        keys.push(pk);
+        dflags.push(flags[k]);
+    });
+    check(keys.length === 2, `declared-only bonds drawn, got ${JSON.stringify(pairs)}`);
+    check(keys.includes('0-1'), `declared covalent pair missing, got ${JSON.stringify(pairs)}`);
+    check(keys.includes('0-3'), `declared metal pair missing, got ${JSON.stringify(pairs)}`);
+    check(!keys.includes('1-2'),
+          'a close but undeclared pair must NOT be inferred as a bond');
+    const metalFlag = dflags[keys.indexOf('0-3')];
+    check(metalFlag === 2, `metalc maps to MetallicCoordination flag, got ${metalFlag}`);
+
+    // Same parsed model but the provider never attached — the control showing
+    // the suppression is the provider, not the category's mere presence. The
+    // pxBondValidUnitPair gate also isn't set here, matching a provider-less
+    // structure.
+    const infer = await trajectoryFromMmCIF(file.result.blocks[0], undefined)
+        .run().then(t => t.representative);
+    const inferStructure = Structure.ofModel(infer);
+    let inferred = 0;
+    for (const u of inferStructure.units) {
+        if (Unit.isAtomic(u)) inferred += u.bonds.edgeCount;
+    }
+    check(inferred >= 2, `inference control should draw >=2 bonds, got ${inferred}`);
+}
+
+// liftedRadiusMax: the radiusMax a camera snapshot needs so an explicit radius
+// survives setState's clamp-to-radiusMax. Bootstrap radiusMax is 0.01 — a page
+// whose fit never ran (reloaded viewport, restore still waiting on geometry)
+// would clamp a caller's radius=15 to a razor slab and draw nothing.
+check(liftedRadiusMax(15, 0.01, 0) === 15,
+      'wanted radius must win over the bootstrap radiusMax floor');
+check(liftedRadiusMax(15, 38, 30) === 38,
+      'a real fitted bound keeps its claim over the wanted radius');
+check(liftedRadiusMax(5, 0.01, 38) === 38,
+      'the scene bound keeps its claim too');
+check(liftedRadiusMax(0, 0, 0) === 0.01,
+      'the floor is 0.01 even with no sane inputs');
+check(liftedRadiusMax(15, NaN, NaN) === 15,
+      'non-finite current/scene values fall through to the wanted radius');
+
+// sceneHasGeometry: the camera-restore gate. boundingSphere stays 0 until a
+// canvas draw computes it — a delay headless RAF throttling can stretch
+// indefinitely — so a committed representation node must count as geometry
+// on its own, or a queued first-frame reset stomps the restore to radius 0.
+check(sceneHasGeometry(8.4, 0) === true, 'a real scene bound is geometry');
+check(sceneHasGeometry(0, 1) === true,
+      'a committed rep node is geometry even before any draw');
+check(sceneHasGeometry(0, 0) === false, 'empty scene is not geometry');
+check(sceneHasGeometry(undefined, null) === false,
+      'missing values read as empty, not as geometry');
+
+// Index-space invariant end to end: Mol* re-sorts the atom_site table on parse,
+// so element index !== wire index. _atom_site.id is our sequential wire column;
+// the seed-order bug put element-ordered coordinates into wire slots, drawing
+// every re-sorted atom at another atom's position. Here the x coordinate IS the
+// wire id, so wire_x[i] must recover i+1 whatever order Mol* picked.
+const _ORDER_CIF = `data_PXVIEWER
+#
+loop_
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_seq_id
+_atom_site.label_asym_id
+_atom_site.auth_asym_id
+_atom_site.auth_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.label_entity_id
+3 C CB ALA 1 A A 1 3.0 0.0 0.0 1
+1 C CA ALA 1 A A 1 1.0 0.0 0.0 1
+4 C CG ALA 1 A A 1 4.0 0.0 0.0 1
+2 C N ALA 1 A A 1 2.0 0.0 0.0 1
+#
+loop_
+_entity.id
+_entity.type
+1 polymer
+#
+_entity_poly.entity_id 1
+_entity_poly.type 'polypeptide(L)'
+_cell.length_a 1
+_cell.length_b 1
+_cell.length_c 1
+_cell.angle_alpha 90
+_cell.angle_beta 90
+_cell.angle_gamma 90
+_cell.Z_PDB 1
+_symmetry.space_group_name_H-M 'P 1'
+#
+`;
+
+async function checkIndexSpace() {
+    const file = await parseCifText(_ORDER_CIF).run();
+    check(!file.isError, 'index-space fixture did not parse');
+    if (file.isError) { console.error(file.message); return; }
+    const traj = await trajectoryFromMmCIF(file.result.blocks[0]).run();
+    const conf = traj.representative.atomicConformation as any;
+    const { w2e } = buildWireIndexMap(conf.atomId, 4);
+    const wireX = permuteScalars(conf.x, w2e);
+    for (let i = 0; i < 4; i++)
+        check(Math.abs(wireX[i] - (i + 1)) < 1e-6,
+              `wire atom ${i} must carry its own position, got ${wireX[i]}`);
+}
+
+Promise.all([checkBondTopology(), checkIndexSpace()]).then(() => {
+    if (failures > 0) throw new Error(`${failures} live-wire decoder failures`);
+    console.log('OK (live wire boundaries)');
+}).catch(e => { console.error(e); throw e; });

@@ -509,14 +509,12 @@ def exercise_new_model_show_and_representation_defaults_persist():
     settings.setValue(
         "defaults/shown_structure_types",
         '["Protein", "Nucleic acid", "Sugar", "Ion", "Water", "Ligand / other"]')
-    settings.setValue("defaults/molstar_interactions", "false")
     settings.sync()
 
     first = DesktopApp(port=0)
     try:
         first.set_default_model_representation("ball-and-stick", True)
         first.set_default_model_show("Water", False)
-        first.set_default_model_show("Mol* interactions", True)
     finally:
         first.stop()
 
@@ -524,15 +522,12 @@ def exercise_new_model_show_and_representation_defaults_persist():
     try:
         assert second._default_model_reps == ["cartoon", "ball-and-stick"]
         assert "Water" not in second._default_shown_types
-        assert second._default_model_interactions
 
         mid = ubiquitin(second)
         entry = second._model_entry(mid)
         assert entry["reps"] == ["cartoon", "ball-and-stick"]
         assert len(entry["session"]._representations) == 2
         assert entry["hidden_types"] == {"Water"}
-        assert entry["interactions"]
-        assert entry["session"]._computed_interactions_visible
     finally:
         second.stop()
 
@@ -1189,6 +1184,59 @@ def exercise_the_clip_sphere_mode_lifts_a_standing_selection_clip():
         assert None not in entry["session"]._clips
 
 
+def exercise_the_clip_on_selection_checkbox_aliased_the_sphere_mode():
+    """The Selection pane's "Clip on selection" checkbox is a second face of the
+    model's Clip sphere mode: toggling it flips the mode exactly like the
+    Appearance dropdown's Off/"On selection" picks, the box reads whatever mode
+    the active model is in (a dropdown pick to "view" unchecks it), and the
+    toggle's choice persists as the selection/clip_on_apply default a later
+    session seeds new models from."""
+    with desktop() as app:
+        mid = ubiquitin(app)
+        controls = app._controls
+        entry = app._model_entry(mid)
+        box = controls._clip_on_select
+
+        assert box.isChecked()                          # "selection" is the default
+        assert app._sphere_state(entry)["mode"] == "selection"
+
+        box.setChecked(False)                           # the write path
+        assert app._sphere_state(entry)["mode"] == "off"
+        assert str(app._settings.value("selection/clip_on_apply")) == "false"
+
+        box.setChecked(True)
+        assert app._sphere_state(entry)["mode"] == "selection"
+        assert str(app._settings.value("selection/clip_on_apply")) == "true"
+
+        # A mode the checkbox cannot express still reads through it — the
+        # sphere change syncs the box without rewriting the stored default.
+        app.set_model_sphere(mid, "view", radius=10.0)
+        assert app._sphere_state(entry)["mode"] == "view"
+        assert not box.isChecked()
+        assert str(app._settings.value("selection/clip_on_apply")) == "true"
+
+        # Re-checking re-arms "selection" — and, a selection standing, clips it
+        # immediately, the same as the dropdown's own pick.
+        app.select_by_expression("resseq 5")
+        box.setChecked(True)
+        assert app._sphere_state(entry)["mode"] == "selection"
+        assert None in entry["session"]._clips
+
+    # "Across restarts" is the same ini a new AppCore opens: written and flushed
+    # to disk first, the stored preference seeds a fresh session's first model.
+    st = desktop_settings()
+    st.setValue("selection/clip_on_apply", "false")
+    st.sync()
+    try:
+        with desktop() as app2:
+            mid2 = ubiquitin(app2, "1ubq-again")
+            assert app2._sphere_state(app2._model_entry(mid2))["mode"] == "off"
+            assert not app2._controls._clip_on_select.isChecked()
+    finally:
+        st.setValue("selection/clip_on_apply", "true")
+        st.sync()
+
+
 def exercise_a_worker_thread_load_is_marshalled():
     """load()/run_javascript() on the viewport from a non-GUI thread reach the
     webengine on the Qt thread. Before the marshal this was a process-killing
@@ -1251,7 +1299,6 @@ def exercise_a_saved_view_round_trips():
         entry["hidden_atoms"].update({1, 2, 3})
         app._apply_model_rep(entry)
         app.set_model_clip(mid, 0.1, 0.9)
-        entry["interactions"] = True
         grid = np.zeros((8, 8, 8), dtype=float)
         grid[3:5, 3:5, 3:5] = 2.0
         vid = app._add_volume(VolumeData.from_numpy(grid, name="fake"),
@@ -1369,7 +1416,6 @@ def exercise_a_saved_view_round_trips():
         if type_labels:
             assert type_labels[-1] in nentry["hidden_types"]
         assert nentry["color_default"] == expected_color_default
-        assert nentry["interactions"] is True
         assert nentry["visible"] is False
         assert nentry["_auto_clip_depth"] == 12.5
         sphere = restored._sphere_state(nentry)
@@ -1930,11 +1976,33 @@ def exercise_atom_precision_actions_switch_a_ribbon_to_ball_and_stick():
         app.ensure_atoms_shown(mid)
         assert app._model_entry(mid)["rep"] == "spacefill"      # already shows atoms
 
-        # Measuring switches a ribbon too. Select and color do not, being unhooked.
+        # Measuring deliberately does NOT undress the ribbon — it adds a
+        # ball-and-stick anchor layer over just the marked residues instead
+        # (_show_measure_anchors; figfuzz fig2). Select and color do nothing
+        # either, being unhooked.
         app.set_model_representation(mid, "cartoon")
         app._scene_selection[mid] = [0, 1]
         app.measure_selection("distance")
-        assert app._model_entry(mid)["rep"] == "ball-and-stick"
+        assert app._model_entry(mid)["rep"] == "cartoon"
+        assert "measure-anchors" in app._model_entry(mid)["session"]._representations
+
+        # Session-level layering puts atoms on screen without touching pane state:
+        # the session stack is what is drawn, so the courtesy switch must not fire
+        # and clobber the layers with a recolored single rep (fig_metfe: a Bond
+        # edit after staged session reps collapsed the stack and tinted the whole
+        # model with its palette color).
+        app.set_model_representation(mid, "cartoon")
+        session = app._model_entry(mid)["session"]
+        session.add_representation("ball-and-stick")
+        app.ensure_atoms_shown(mid)
+        assert app._model_entry(mid)["rep"] == "cartoon"
+        assert any(s.get("type") == "ball-and-stick" and s.get("on") is None
+                   for s in session._representations.values())
+        # A pane-driven rebuild preserves session-authored layers too — only
+        # pane-managed ids (and the reserved context/anchor layers) get rebuilt.
+        app.set_model_representation(mid, "spacefill")
+        assert any(s.get("type") == "ball-and-stick" and s.get("on") is None
+                   for s in session._representations.values())
 
 
 def exercise_residue_orientation_and_space_navigation():
@@ -2202,7 +2270,7 @@ def exercise_hide_structure_types():
         assert checkable, "expected a checkable structure-type combo"
         labels = [checkable[0].model().item(i).text()
                   for i in range(checkable[0].model().rowCount())]
-        assert "Mol* interactions" in labels
+        assert "Mol* interactions" not in labels
         assert not any(box.text() == "Computed interactions"
                        for box in controls._appearance_box.findChildren(QCheckBox))
 

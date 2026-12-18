@@ -191,6 +191,43 @@ def exercise_repr_subset_rejects_prose():
         session().add_representation("spacefill", on="chain A")
 
 
+def exercise_repr_added_layer_inherits_base_coloring():
+    """A colorless add_representation keeps the model's coloring instead of
+    reverting to the renderer's element-symbol default on top of it."""
+    s = session()
+    s.set_representation("cartoon", color_value="#d8d8d8")
+    spec = s._representations[s.add_representation("ball_and_stick")]
+    assert spec["color"] == "uniform" and spec["colorValue"] == "#d8d8d8"
+
+    # An explicit color is an opinion and is never overridden.
+    spec = s._representations[
+        s.add_representation("spacefill", color="element-symbol")]
+    assert spec["color"] == "element-symbol"
+
+
+def exercise_repr_added_layer_inherits_attribute_coloring():
+    """The inherited attribute spec shares the base rep's value payload — the
+    layer reads the same numbers the base rep does, no second channel."""
+    s = session()
+    s.color_by(np.arange(12, dtype=float))
+    base = next(iter(s._representations.values()))
+    assert base["color"] == "attribute"
+    spec = s._representations[
+        s.add_representation("ball_and_stick",
+                             on=s.select_by(selection="chain A"))]
+    assert spec["color"] == "attribute"
+    assert spec["attribute"]["key"] == base["attribute"]["key"]
+    assert spec["attribute"]["key"] in s._attribute_payloads
+
+
+def exercise_repr_added_layer_nothing_to_inherit():
+    """A colorless base leaves the added layer at the renderer default."""
+    s = session()
+    s.add_representation("cartoon")
+    spec = s._representations[s.add_representation("ball_and_stick")]
+    assert "color" not in spec and "attribute" not in spec
+
+
 def run():
     for name, fn in sorted(globals().items()):
         if name.startswith("exercise") and _exercise_selected(name):

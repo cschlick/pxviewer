@@ -78,7 +78,10 @@ _COMMON_OBJECT_FIELDS = frozenset({
     "camera_ref", "map_source", "resolutions"})
 _MODEL_OBJECT_FIELDS = _COMMON_OBJECT_FIELDS | frozenset({
     "rep", "reps", "reprs", "color", "color_default", "attribute", "hidden_types",
-    "hidden_atoms", "clip_depth", "conformer", "interactions", "edits",
+    "hidden_atoms", "clip_depth", "conformer", "edits",
+    # "interactions" is no longer written or applied (the Mol*-computed overlay
+    # was removed); the key stays accepted so old saved scenes still validate.
+    "interactions",
     "edits_phil",
     "selection", "context", "primitives"})
 _VOLUME_OBJECT_FIELDS = _COMMON_OBJECT_FIELDS | frozenset({
@@ -349,7 +352,6 @@ def _model_spec(app, entry) -> dict:
         "sphere": dict(app._sphere_state(entry)),
         "clip_depth": entry.get("_auto_clip_depth"),
         "conformer": entry.get("conformer"),
-        "interactions": entry.get("interactions"),
         # Summaries for the Objects table, plus the PHIL scope itself so the
         # same custom restraints apply to a restore — not just their old
         # coordinates.
@@ -2168,9 +2170,8 @@ def _apply_model_state(app, spec, mid) -> None:
         entry["_auto_clip_depth"] = spec["clip_depth"]
     if spec.get("visible") is not None:
         app.set_model_visible(mid, spec["visible"])
-    if spec.get("interactions") is not None:
-        entry["interactions"] = spec["interactions"]
-        entry["session"].set_computed_interactions(entry["interactions"])
+    # Saved "interactions" flags are ignored — the Mol*-computed overlay they
+    # toggled no longer exists; explicit contacts ride the primitives channel.
 
     # Annotation layers: the saved "add" messages go back into the session's
     # primitive table (where a reconnecting page finds them) and onto the wire

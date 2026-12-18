@@ -76,7 +76,7 @@ import time
 import warnings
 from http import HTTPStatus
 from collections.abc import Mapping
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, get_args
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, get_args
 
 import numpy as np
 from molviewspec.nodes import ColorNamesT, ComponentExpression, RepresentationTypeT
@@ -217,6 +217,14 @@ def _normalized_postprocessing(post: Any) -> Dict[str, Any]:
 _MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 
 _TAG_TOPOLOGY = 0
+# ``symmetry_mate`` is a pxviewer predicate, not cctbx grammar — select_by
+# splits it off before delegating to model.selection. One occurrence, joined
+# to the rest of the expression by a single top-level and/or, is supported.
+_MATE_PREDICATE = "symmetry_mate"
+_MATE_HEAD_RE = re.compile(
+    r"^(?P<neg>not\s+)?symmetry_mate\s+(?P<conj>and|or)\s+(?P<rest>.*)$", re.S)
+_MATE_TAIL_RE = re.compile(
+    r"^(?P<rest>.*?)\s+(?P<conj>and|or)\s+(?P<neg>not\s+)?symmetry_mate\s*$", re.S)
 _TAG_FRAME = 1
 _TAG_ATTRIBUTE = 2  # per-atom scalar values for color-by-attribute
 _TAG_DOTS = 3       # probe2 contact-dot surface (positions + spikes + colors)
@@ -229,6 +237,24 @@ _TAG_LOCALRES = 7  # a second grid that colors the primary map's surface; see vo
 PROBE_CONTACTS = 0
 PROBE_CLASHES = 1
 _PROBE_CHANNELS = (PROBE_CONTACTS, PROBE_CLASHES)
+
+# cctbx bond-proxy origin_id -> _pxviewer_bond type_id (the _molstar_bond_site
+# vocabulary, plus 'custm' for user-typed restraints). The mapping is also the
+# draw style: covale/disulf render solid, metalc/hydrog/custm render dashed —
+# so anything outside monomer-library covalent geometry and link_* origins
+# (>=10, which fall to 'covale') is visually a non-standard restraint. See
+# linking_class().get_bond_origin_id_labels().
+_BOND_TYPE_BY_ORIGIN = {
+    1: "disulf",   # SS BOND
+    2: "hydrog",   # hydrogen bonds
+    3: "metalc",   # metal coordination
+    4: "custm",    # edits — user-supplied restraints
+    5: "custm",    # glycosidic custom
+    6: "custm",    # Misc. bond
+    7: "custm",    # User supplied cif_link
+    8: "hydrog",   # solvent network — soft distance restraints, drawn dashed
+    9: "hydrog",   # reference hydrogen bonds
+}
 
 
 def _finite_vec3(value: Any, label: str) -> List[float]:
@@ -997,10 +1023,34 @@ class LiveSession:
         self._data = data
         if self._data.n_atoms == 0:
             raise ValueError("LiveSession requires at least one atom")
-        self._topology: bytes = topology if topology is not None else encode_bcif_arrays(
-            data.arrays, polymer=data.polymer, secondary_structure=data.secondary_structure
-        )
         self._n_atoms = self._data.n_atoms
+        # Symmetry-mate ghost rows (SYMMETRY_MATES.md). Rows [0, _n_model_atoms)
+        # are the real ASU; ghosts are read-only rows appended past it, each the
+        # copy of a source atom under a crystallographic operator. Being real
+        # wire rows, every index-addressed verb (select, focus, measure,
+        # interactions) accepts them for free; their coordinates are derived, so
+        # push() recomputes them from the pushed frame and drags/minimization
+        # move mates automatically. Topology changes reach the frontend on the
+        # next client connect — a live scene needs a viewport reload.
+        self._n_model_atoms = self._data.n_atoms
+        self._mates: List[dict] = []            # {ghost, source, op, label}
+        self._mate_by_ghost: Dict[int, dict] = {}
+        self._mate_lookup: Dict[tuple, int] = {}  # (source, op) -> ghost, or -1 when folded
+        self._mate_folded: Dict[tuple, int] = {}  # (source, op) -> site it folded onto
+        self._ghosts_of_source: Dict[int, List[int]] = {}
+        self._mate_R = np.zeros((0, 3, 3))      # per-ghost fractional rotation
+        self._mate_T = np.zeros((0, 3))         # per-ghost fractional translation
+        self._mate_src = np.zeros(0, dtype=np.int64)
+        self._mate_unit_cell: Any = None
+        # Where drawn connectivity comes from: "cctbx" serializes the
+        # restraints/pair-table into _pxviewer_bond; "infer" omits the
+        # category and Mol* falls back to distance inference — kept for
+        # comparison figures and debugging, never the default.
+        self._bond_source = "cctbx"
+        self._topology: bytes = topology if topology is not None else encode_bcif_arrays(
+            data.arrays, polymer=data.polymer, secondary_structure=data.secondary_structure,
+            bonds=self._wire_bonds(),
+        )
 
         self._frame_index = 0
         self._last_frame: Optional[bytes] = None
@@ -1115,15 +1165,20 @@ class LiveSession:
         self._attribute_payloads: dict = {}
         self._attribute_counter = 0
         # Explicit, Python-supplied interaction contacts (list of dicts); replayed.
+        # There is no computed-inference path: only contacts the caller supplies
+        # (extracted from cctbx objects) are ever drawn.
         self._interactions_contacts: List[dict] = []
-        # Whether Mol*'s *computed* interaction overlay is on; replayed to late clients.
-        self._computed_interactions_visible = False
         # probe2 dot overlays, keyed by channel (contacts / clashes) so they toggle
         # independently; each value is a binary payload replayed to late clients.
         self._probe_dots_payloads: Dict[int, bytes] = {}
         # Explicit clash-marker pairs drawn by set_clashes (list of {a, b} dicts);
         # replayed to late clients. Used by the synthetic streaming demo.
         self._clashes: List[dict] = []
+        # Nonbonded contact pairs drawn by set_nonbonded ({a, b} wire rows).
+        # _nonbonded_rows keeps the richer {a, b, distance, vdw, op} rows for
+        # the contacts table; both replay to late clients.
+        self._nonbonded: List[dict] = []
+        self._nonbonded_rows: List[dict] = []
 
         # Click interaction mode: 'off' | 'select' | 'distance' | 'angle' | 'dihedral'
         # | 'label'. In 'select' the user builds a selection streamed back here; in a
@@ -1303,7 +1358,21 @@ class LiveSession:
         The full frame is always kept for replay: a client connecting mid-drag has no
         conformation to patch, so it is sent the complete one (see ``_handler``).
         """
-        arr = _coords_to_f32(coords, self._n_atoms)
+        if self._mates:
+            # Ghost rows are derived, never caller-supplied: a model-atom frame
+            # gets its mate rows recomputed here; a wire-length frame is taken
+            # as-is (the escape hatch for callers managing ghosts themselves).
+            try:
+                n_in = np.asarray(coords, dtype=object).size
+            except (TypeError, ValueError):
+                n_in = -1
+            if n_in == self._n_model_atoms * 3:
+                arr = _coords_to_f32(coords, self._n_model_atoms)
+                arr = np.vstack([arr, self._mate_cart(arr).astype("<f4")])
+            else:
+                arr = _coords_to_f32(coords, self._n_atoms)
+        else:
+            arr = _coords_to_f32(coords, self._n_atoms)
         idx = None
         if changed is not None:
             if isinstance(changed, (str, bytes, Mapping)):
@@ -1314,9 +1383,22 @@ class LiveSession:
             except TypeError as exc:
                 raise ValueError(
                     "changed atoms must be a sequence of atom indices") from exc
-            idx = np.asarray([
+            changed_idx = [
                 _wire_atom_index(i, self._n_atoms, "changed atom index")
-                for i in raw_changed], dtype=np.uint32)
+                for i in raw_changed]
+            if self._mates:
+                ghosts_named = [i for i in changed_idx if i >= self._n_model_atoms]
+                if ghosts_named:
+                    g = ghosts_named[0]
+                    raise ValueError(
+                        "symmetry-mate atoms are derived — pass the source atom "
+                        f"index in changed (ghost {g} derives from atom "
+                        f"{self._mate_by_ghost[g]['source']})")
+                moved = set(changed_idx)
+                for i in changed_idx:
+                    moved.update(self._ghosts_of_source.get(i, ()))
+                changed_idx = sorted(moved)
+            idx = np.asarray(changed_idx, dtype=np.uint32)
         index = self._frame_index
         self._frame_index += 1
         self._last_frame = struct.pack("<II", _TAG_FRAME, index) + arr.tobytes()
@@ -1475,30 +1557,6 @@ class LiveSession:
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
 
-    def set_computed_interactions(self, visible: bool) -> None:
-        """Show or hide Mol*'s *computed* non-covalent interaction overlay.
-
-        Unlike :meth:`set_interactions`, the contacts are inferred by Mol* from
-        the geometry, on every structure in the scene (file/MVSJ or live). Useful
-        when Python doesn't have an explicit contact table — e.g. a structure
-        loaded and parsed entirely in the browser. Thread-safe; replayed to late
-        viewers.
-        """
-        visible = _strict_bool(visible, "computed interactions visibility")
-        self._computed_interactions_visible = visible
-        message = json.dumps({"type": "computed-interactions", "visible": visible})
-        loop = self._send_loop()
-        if loop is not None:
-            loop.call_soon_threadsafe(self._broadcast_text, message)
-
-    def show_computed_interactions(self) -> None:
-        """Show the computed overlay. See :meth:`set_computed_interactions`."""
-        self.set_computed_interactions(True)
-
-    def hide_computed_interactions(self) -> None:
-        """Hide the computed overlay. See :meth:`set_computed_interactions`."""
-        self.set_computed_interactions(False)
-
     def set_clashes(self, pairs: Any) -> List[tuple]:
         """Draw red clash markers between the given atom-index pairs.
 
@@ -1527,6 +1585,136 @@ class LiveSession:
         """Remove all clash markers. See :meth:`set_clashes`."""
         self._clashes = []
         message = json.dumps({"type": "clashes", "action": "clear"})
+        loop = self._send_loop()
+        if loop is not None:
+            loop.call_soon_threadsafe(self._broadcast_text, message)
+
+    def nonbonded_pairs(self, *, center: Any = None, radius: Optional[float] = None,
+                        selection: Any = None,
+                        cross_only: bool = False) -> List[dict]:
+        """The nonbonded contact pairs cctbx tracks, as drawable wire rows.
+
+        These are ``nonbonded_proxies`` — the close-neighbor bookkeeping the
+        restraints manager keeps for energy evaluation — NOT restraints, so they
+        never appear in :meth:`bonds` or the drawn connectivity. Each row is
+        ``{"a", "b", "distance", "vdw", "op"}``: ``a``/``b`` wire atom indices
+        (``b`` may be a symmetry-mate ghost row), ``distance`` the current
+        atom–atom distance, ``vdw`` the pair's contact reference distance, and
+        ``op`` the symmetry operator (xyz string) for a cross-boundary pair —
+        ``None`` for an ordinary one.
+
+        Scope, since the whole pair table is huge: ``center`` + ``radius``
+        keeps pairs with an endpoint within the sphere; ``selection`` (a
+        cctbx selection string, index list, mask, or :class:`Selection`) keeps
+        pairs with an endpoint in it. With neither, every pair is returned —
+        correct but large. ``cross_only`` keeps only symmetry-spanning pairs.
+        A cross-boundary pair whose mate ASU is not materialized (see
+        :meth:`add_symmetry_mates`) cannot be addressed or drawn and is
+        skipped — same rule as bonds.
+
+        A snapshot: the table is computed from the current sites and does not
+        recompute on streamed frames."""
+        model = self._data.model
+        if model is None:
+            return []
+        with self._data._lock:
+            if not model.restraints_manager_available():
+                from . import edits
+                edits.build_restraints(model)
+            rm = model.get_restraints_manager()
+            geometry = getattr(rm, "geometry", None) if rm is not None else None
+            sites = model.get_sites_cart() if geometry is not None else None
+            nb = geometry.pair_proxies(sites).nonbonded_proxies \
+                if sites is not None else None
+            if nb is None:
+                return []
+            xyz = np.asarray(self._data.coords, dtype=float)
+            in_region = np.ones(self._n_atoms, dtype=bool)
+            if center is not None:
+                c = np.asarray(_finite_vec3(center, "nonbonded center"), dtype=float)
+                if radius is None:
+                    raise ValueError(
+                        "nonbonded center needs a radius in Angstrom")
+                radius = _normalized_finite(radius, "nonbonded radius")
+                if radius <= 0:
+                    raise ValueError(
+                        f"nonbonded radius must be positive, got {radius!r}")
+                in_region = np.linalg.norm(xyz - c, axis=1) <= radius
+            elif selection is not None:
+                in_region = np.zeros(self._n_atoms, dtype=bool)
+                sel = (selection if isinstance(selection, Selection)
+                       else self.select_by(selection=selection)
+                       if isinstance(selection, str)
+                       else self.select_by(indices=selection))
+                in_region[np.asarray(sel.indices, dtype=int)] = True
+            rows: List[dict] = []
+            seen = set()
+
+            def emit(a: int, b: int, vdw: float, op) -> None:
+                if not (in_region[a] or in_region[b]):
+                    return
+                key = (a, b) if a <= b else (b, a)
+                if key in seen:
+                    return
+                seen.add(key)
+                d = float(np.linalg.norm(xyz[a] - xyz[b]))
+                rows.append({"a": a, "b": b, "distance": d,
+                             "vdw": float(vdw), "op": op})
+
+            if not cross_only:
+                for proxy in nb.simple:
+                    i, j = (int(s) for s in proxy.i_seqs)
+                    if i >= self._n_model_atoms or j >= self._n_model_atoms:
+                        continue
+                    emit(i, j, getattr(proxy, "vdw_distance", 0.0), None)
+            if self._mates or self._mate_folded:
+                for proxy in nb.asu:
+                    i, j = int(proxy.i_seq), int(proxy.j_seq)
+                    rt = nb.asu_mappings().get_rt_mx_ji(
+                        nb.asu_mappings().make_pair(i, j, proxy.j_sym))
+                    op = rt.as_xyz()
+                    target = self._mate_lookup.get((j, op))
+                    if target is not None and target < 0:
+                        target = self._mate_folded.get((j, op))
+                    if target is None or target == i:
+                        continue
+                    emit(i, target, getattr(proxy, "vdw_distance", 0.0), op)
+            return rows
+
+    def set_nonbonded(self, *, center: Any = None, radius: Optional[float] = None,
+                      selection: Any = None, cross_only: bool = False) -> List[dict]:
+        """Draw the nonbonded contact pairs cctbx tracks — thin muted lines,
+        visually distinct from restraint connectivity.
+
+        Same scoping as :meth:`nonbonded_pairs` (``center``+``radius`` or
+        ``selection``; neither draws the whole pair table — legible only on
+        tiny models). Returns the drawn ``{a, b, distance, vdw, op}`` rows.
+        The overlay is a snapshot (see :meth:`nonbonded_pairs`) and replays to
+        late clients; :meth:`clear_nonbonded` removes it. Thread-safe."""
+        rows = self.nonbonded_pairs(center=center, radius=radius,
+                                    selection=selection, cross_only=cross_only)
+        self._nonbonded_rows = rows
+        self._nonbonded = [{"a": r["a"], "b": r["b"]} for r in rows]
+        self._send_nonbonded()
+        return rows
+
+    def clear_nonbonded(self) -> None:
+        """Remove the nonbonded contact overlay. See :meth:`set_nonbonded`."""
+        self._nonbonded = []
+        self._nonbonded_rows = []
+        self._send_nonbonded()
+
+    def nonbonded(self) -> List[dict]:
+        """The drawn nonbonded contact rows, as :meth:`set_nonbonded` last computed
+        them — ``[]`` when the overlay is off. Unlike :meth:`nonbonded_pairs` this
+        does not recompute; it reports what is on screen."""
+        return [dict(r) for r in self._nonbonded_rows]
+
+    def _send_nonbonded(self) -> None:
+        message = (json.dumps({"type": "nonbonded", "action": "set",
+                               "pairs": self._nonbonded})
+                   if self._nonbonded else
+                   json.dumps({"type": "nonbonded", "action": "clear"}))
         loop = self._send_loop()
         if loop is not None:
             loop.call_soon_threadsafe(self._broadcast_text, message)
@@ -2137,6 +2325,48 @@ class LiveSession:
                 self._pending.pop(req_id, None)
         return slot["state"] if answered else None
 
+    def wait_camera_settled(self, *, timeout: float = 30.0,
+                            poll: float = 0.25) -> Optional[dict]:
+        """Block until the viewer camera reports ``transitioning`` is false and
+        return its settled :meth:`camera_state` — the wait scripted framing needs.
+
+        :meth:`orient_camera` and :meth:`focus` are fire-and-forget: they start a
+        ~250 ms tween and return before it lands, and under a slow renderer the
+        tween can stretch far past its nominal duration. A caller that issues a
+        camera move and then screenshots or clips must wait for the move to finish
+        or it captures the take-off, not the destination. ``poll`` is the delay
+        between ``camera_state`` round-trips. Returns the last reported state —
+        ``None`` when no viewer answered at all; on timeout the still-transitioning
+        state is returned rather than raising, so callers can inspect or proceed
+        anyway."""
+        timeout = _normalized_request_timeout(timeout, "camera-settle timeout")
+        if not isinstance(poll, (int, float)) or isinstance(poll, bool) \
+                or poll <= 0:
+            raise ValueError(f"camera-settle poll must be positive, got {poll!r}")
+        deadline = time.monotonic() + timeout
+        last = None
+        while True:
+            state = self.camera_state(timeout=min(5.0, max(deadline - time.monotonic(), 0.05)))
+            if state is not None:
+                last = state
+                if not state.get("transitioning", True):
+                    return last
+            if time.monotonic() >= deadline:
+                return last
+            time.sleep(min(poll, max(deadline - time.monotonic(), 0)))
+
+    @property
+    def reloading(self) -> bool:
+        """Whether a viewport reload is in flight — the attached page is
+        navigating away and outgoing commands are queued for the next client.
+
+        Topology changes (edits, mates, bond source) propagate by rebuilding the
+        page, so a driver that just triggered one can poll this (or
+        :meth:`wait_for_client` for the new page's post-build ack) instead of
+        racing the navigation gap."""
+        return bool(self._awaiting_reload
+                    and time.monotonic() - self._awaiting_reload < 15)
+
     def ping(self, *, timeout: float = 2.0) -> Optional[dict]:
         """Ask the page whether it is alive, bypassing the state-tree apply chain.
 
@@ -2582,7 +2812,7 @@ class LiveSession:
             if not isinstance(selection, str):
                 raise ValueError(
                     f"selection expression must be a string, got {selection!r}")
-            idx = [int(i) for i in self._data.selection_indices(selection)]
+            idx = self._selection_indices_with_mates(selection)
         elif mask is not None:
             m = np.asarray(mask)
             if m.shape != (self._n_atoms,):
@@ -2617,6 +2847,448 @@ class LiveSession:
                 raise ValueError(
                     "selection indices must be a sequence of atom indices") from exc
         return self._make_selection(idx)
+
+    # -- symmetry mates ---------------------------------------------------
+
+    def add_symmetry_mates(
+        self,
+        ops: Any = None,
+        *,
+        sources: Optional[Iterable[int]] = None,
+        tolerance: float = 0.1,
+    ) -> List[int]:
+        """Append read-only ghost rows for ``sources`` under crystallographic ops.
+
+        ``ops`` are operators applied in fractional space: ``sgtbx.rt_mx``
+        objects, strings ``sgtbx.rt_mx`` parses (``"-x+y,-x,z"``), or ints
+        indexing ``space_group().smx()`` (``0`` is the identity); the default
+        is every non-identity space-group operator — a full partner ASU when
+        ``sources`` is also left open. ``sources`` restricts the expansion to
+        those ASU atoms (positional indices; ghost indices are rejected).
+
+        A candidate landing within ``tolerance`` Å of an existing site — an
+        atom on a special position copies onto itself, the classic case —
+        folds onto that atom instead of materializing a duplicate.
+
+        Ghosts are appended wire indices, so every index-addressed verb
+        (select, focus, measure, interactions) accepts them; their rows copy
+        the source atom's chemistry, ``_atom_site.id`` continues the
+        sequential series, and ``push`` re-derives their positions from the
+        pushed frame. The frontend picks the new rows up on the next client
+        connect — on a live scene, call this before a viewport reload.
+        Returns the new ghost wire indices.
+        """
+        model = self._data.model
+        symmetry = model.crystal_symmetry() if model is not None else None
+        if symmetry is None or symmetry.unit_cell() is None:
+            raise ValueError(
+                "symmetry mates require a model with crystal symmetry")
+        if isinstance(tolerance, bool):
+            raise ValueError(
+                f"mate dedupe tolerance must be a finite number >= 0, got {tolerance!r}")
+        try:
+            tolerance = float(tolerance)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"mate dedupe tolerance must be a finite number >= 0, got {tolerance!r}") from exc
+        if not math.isfinite(tolerance) or tolerance < 0:
+            raise ValueError(
+                f"mate dedupe tolerance must be a finite number >= 0, got {tolerance!r}")
+        parsed = self._normalize_mate_ops(ops, symmetry.space_group())
+        if not parsed:
+            raise ValueError(
+                "no non-identity symmetry operators to expand "
+                "(a P1-only model has no mates)")
+        n_model = self._n_model_atoms
+        if sources is None:
+            src_idx = np.arange(n_model, dtype=np.int64)
+        else:
+            if isinstance(sources, (str, bytes, Mapping)):
+                raise ValueError("mate sources must be a sequence of atom indices")
+            try:
+                src_idx = np.asarray([
+                    _wire_atom_index(i, n_model, "mate source index")
+                    for i in sources], dtype=np.int64)
+            except TypeError as exc:
+                raise ValueError(
+                    "mate sources must be a sequence of atom indices") from exc
+            if not src_idx.size:
+                return []
+        from scitbx.array_family import flex  # lazy: cctbx only enters here
+        uc = symmetry.unit_cell()
+        current = self._data.arrays.xyz.astype(np.float64)
+        frac = np.asarray(uc.fractionalize(
+            flex.vec3_double(np.ascontiguousarray(current[:n_model]))
+        ).as_numpy_array())
+        new_srcs: List[int] = []
+        new_pos: List[np.ndarray] = []
+        new_ops: List[tuple] = []
+        occupied = current.copy()
+        for rt, label in parsed:
+            R = np.array(rt.r().as_double(), dtype=np.float64).reshape(3, 3)
+            T = np.array(rt.t().as_double(), dtype=np.float64)
+            mc = np.asarray(uc.orthogonalize(flex.vec3_double(
+                frac[src_idx] @ R.T + T)).as_numpy_array())
+            for k, s in enumerate(src_idx):
+                key = (int(s), rt.as_xyz())
+                if key in self._mate_lookup:
+                    continue
+                pos = mc[k]
+                dists = np.linalg.norm(occupied - pos, axis=1)
+                if np.min(dists) <= tolerance:
+                    self._mate_lookup[key] = -1  # coincident site — no ghost needed
+                    self._mate_folded[key] = int(np.argmin(dists))
+                    continue
+                new_srcs.append(int(s))
+                new_pos.append(pos)
+                new_ops.append((rt, label))
+                occupied = np.vstack([occupied, pos[None, :]])
+        if not new_srcs:
+            return []
+        n_prev = self._n_atoms
+        src_arr = np.asarray(new_srcs, dtype=np.int64)
+        arrs = self._data.arrays
+        xyz = np.asarray(new_pos, dtype=np.float32)
+        # Columns copy the source atom's chemistry; ids continue the sequential
+        # _atom_site.id series the frontend's wire index map relies on.
+        arrs.element.extend(arrs.element[i] for i in new_srcs)
+        arrs.name.extend(arrs.name[i] for i in new_srcs)
+        arrs.resname.extend(arrs.resname[i] for i in new_srcs)
+        arrs.chain.extend(arrs.chain[i] for i in new_srcs)
+        arrs.resseq = np.concatenate([arrs.resseq, arrs.resseq[src_arr]])
+        arrs.x = np.concatenate([arrs.x, xyz[:, 0]])
+        arrs.y = np.concatenate([arrs.y, xyz[:, 1]])
+        arrs.z = np.concatenate([arrs.z, xyz[:, 2]])
+        arrs.id = np.concatenate(
+            [arrs.id, np.arange(n_prev + 1, n_prev + len(new_srcs) + 1, dtype=np.int32)])
+        if arrs.altloc is not None:
+            arrs.altloc.extend(arrs.altloc[i] for i in new_srcs)
+        if arrs.b is not None:
+            arrs.b = np.concatenate([arrs.b, arrs.b[src_arr]])
+        if arrs.occ is not None:
+            arrs.occ = np.concatenate([arrs.occ, arrs.occ[src_arr]])
+        for attrs in (self._data.attributes, self._attributes):
+            for name, values in list(attrs.items()):
+                if len(values) == n_prev:
+                    attrs[name] = np.concatenate([values, values[src_arr]])
+        ghosts = list(range(n_prev, n_prev + len(new_srcs)))
+        for ghost, s, (rt, label) in zip(ghosts, new_srcs, new_ops):
+            rec = {"ghost": ghost, "source": s, "op": rt.as_xyz(), "label": label}
+            self._mates.append(rec)
+            self._mate_by_ghost[ghost] = rec
+            self._mate_lookup[(s, rt.as_xyz())] = ghost
+            self._ghosts_of_source.setdefault(s, []).append(ghost)
+            self._id_to_index[int(arrs.id[ghost])] = ghost
+        self._mate_R = np.concatenate([self._mate_R, np.stack([
+            np.array(rt.r().as_double(), dtype=np.float64).reshape(3, 3)
+            for rt, _ in new_ops])])
+        self._mate_T = np.concatenate([self._mate_T, np.stack([
+            np.array(rt.t().as_double(), dtype=np.float64) for rt, _ in new_ops])])
+        self._mate_src = np.concatenate([self._mate_src, src_arr])
+        self._mate_unit_cell = uc
+        self._n_atoms += len(new_srcs)
+        self._retopologize()
+        return ghosts
+
+    def clear_symmetry_mates(self) -> int:
+        """Drop every ghost row; returns the ASU atom count. No-op without mates."""
+        if not self._mates:
+            return self._n_atoms
+        n = self._n_model_atoms
+        arrs = self._data.arrays
+        del arrs.element[n:]
+        del arrs.name[n:]
+        del arrs.resname[n:]
+        del arrs.chain[n:]
+        arrs.resseq = arrs.resseq[:n]
+        arrs.x, arrs.y, arrs.z = arrs.x[:n], arrs.y[:n], arrs.z[:n]
+        arrs.id = arrs.id[:n]
+        if arrs.altloc is not None:
+            del arrs.altloc[n:]
+        if arrs.b is not None:
+            arrs.b = arrs.b[:n]
+        if arrs.occ is not None:
+            arrs.occ = arrs.occ[:n]
+        for attrs in (self._data.attributes, self._attributes):
+            for name, values in list(attrs.items()):
+                if len(values) == self._n_atoms:
+                    attrs[name] = values[:n]
+        self._id_to_index = {int(v): i for i, v in enumerate(arrs.id)}
+        self._mates.clear()
+        self._mate_by_ghost.clear()
+        self._mate_lookup.clear()
+        self._mate_folded.clear()
+        self._ghosts_of_source.clear()
+        self._mate_R = np.zeros((0, 3, 3))
+        self._mate_T = np.zeros((0, 3))
+        self._mate_src = np.zeros(0, dtype=np.int64)
+        self._mate_unit_cell = None
+        self._n_atoms = n
+        # Drawn nonbonded pairs index the pre-truncation atom space — a ghost
+        # endpoint is gone. Drop the overlay; the app re-arms it if wanted.
+        if self._nonbonded:
+            self._nonbonded = []
+            self._nonbonded_rows = []
+            self._send_nonbonded()
+        self._retopologize()
+        return n
+
+    def mate_indices(self) -> List[int]:
+        """Wire indices of materialized ghost rows, sorted."""
+        return sorted(self._mate_by_ghost)
+
+    def mate_info(self, index: Any) -> Optional[dict]:
+        """Provenance of a ghost row, or ``None`` for an ASU atom.
+
+        ``{"index", "source", "op", "label"}`` — ``source`` is the ASU atom the
+        ghost copies, ``op`` its ``rt_mx`` xyz string, ``label`` the display
+        name (``"2_555"``-style when the op is a space-group symmetry op).
+        """
+        i = _wire_atom_index(index, self._n_atoms, "atom index")
+        rec = self._mate_by_ghost.get(i)
+        if rec is None:
+            return None
+        return {"index": i, "source": rec["source"],
+                "op": rec["op"], "label": rec["label"]}
+
+    @property
+    def n_atoms(self) -> int:
+        """Wire atom count — ASU rows plus any materialized ghost rows."""
+        return self._n_atoms
+
+    @property
+    def model_atom_count(self) -> int:
+        """ASU atoms only — the boundary between real rows and ghost rows."""
+        return self._n_model_atoms
+
+    def source_atom_index(self, index: int) -> int:
+        """The ASU atom a wire row derives from — itself, or a ghost's source."""
+        rec = self._mate_by_ghost.get(index)
+        return rec["source"] if rec is not None else index
+
+    def _mate_cart(self, sites: np.ndarray) -> np.ndarray:
+        """The (M,3) ghost coordinates implied by an ``(n_model,3)`` frame."""
+        from scitbx.array_family import flex
+        uc = self._mate_unit_cell
+        frac = np.asarray(uc.fractionalize(
+            flex.vec3_double(np.ascontiguousarray(sites, dtype=np.float64))
+        ).as_numpy_array())
+        mf = np.einsum("mij,mj->mi", self._mate_R, frac[self._mate_src]) + self._mate_T
+        return np.asarray(uc.orthogonalize(flex.vec3_double(mf)).as_numpy_array())
+
+    def _normalize_mate_ops(self, ops: Any, space_group: Any) -> List[tuple]:
+        """Each op becomes ``(rt_mx, label)``; labels prefer PDB ``k_555``
+        numbering when the operator matches a space-group symmetry op."""
+        from cctbx import sgtbx
+        smx = list(space_group.smx())
+        if ops is None:
+            return [(rt, f"{i + 1}_555")
+                    for i, rt in enumerate(smx) if not rt.is_unit_mx()]
+        if isinstance(ops, str) or isinstance(ops, (int, np.integer)) \
+                or hasattr(ops, "as_xyz"):
+            ops = [ops]
+        try:
+            ops = list(ops)
+        except TypeError as exc:
+            raise ValueError(
+                "mate ops must be an operator or a sequence of operators") from exc
+        parsed = []
+        for op in ops:
+            if isinstance(op, bool):
+                raise ValueError(f"mate op {op!r} is not an operator")
+            if isinstance(op, (int, np.integer)):
+                if not 0 <= op < len(smx):
+                    raise ValueError(
+                        f"space-group op index {op} out of range [0, {len(smx)})")
+                rt = smx[op]
+            elif isinstance(op, str):
+                try:
+                    rt = sgtbx.rt_mx(op)
+                except RuntimeError as exc:
+                    raise ValueError(f"cannot parse mate op {op!r}") from exc
+            elif hasattr(op, "as_xyz"):
+                rt = op
+            else:
+                raise ValueError(f"mate op {op!r} is not an operator")
+            label = next((f"{i + 1}_555" for i, s in enumerate(smx) if rt == s),
+                         rt.as_xyz())
+            parsed.append((rt, label))
+        return parsed
+
+    def _wire_bonds(self) -> Optional[List[Tuple[int, int, str]]]:
+        """``(i, j, type_id)`` rows for the topology's ``_pxviewer_bond`` category.
+
+        Every bond the viewer draws is serialized from a cctbx restraint
+        object — Mol* is never left to infer connectivity, and pxviewer draws
+        no bond a restraint does not back. The ASU pairs are
+        ``bond_proxies.simple``: connectivity that already went through
+        ``pdb_interpretation`` (monomer library, links, metal coordination,
+        edits), typed by ``origin_id``. Cross-boundary bonds come from
+        ``bond_proxies.asu`` — restraints that carry ``j``'s symmetry
+        operator — resolved to the ghost row that materialized it (or the
+        site it folded onto). An edge whose mate is not on screen contributes
+        nothing, and a folded edge can emit a bond between two ordinary ASU
+        rows. ``plain_pair_sym_table`` is deliberately *not* a source: it
+        enumerates nonbonded neighbors, so separating bonds from contacts by
+        distance would be pxviewer inference — cctbx restrains nothing
+        across the boundary that is not in ``asu``.
+
+        ``None`` means "no cctbx connectivity available" — the category is
+        omitted and Mol* infers bonds as before (a model without usable
+        restraints, a model-less session, or ``bond_source="infer"``).
+        """
+        if self._bond_source != "cctbx":
+            return None
+        model = self._data.model
+        if model is None:
+            return None
+        with self._data._lock:
+            try:
+                if not model.restraints_manager_available():
+                    from . import edits
+                    edits.build_restraints(model)
+                rm = model.get_restraints_manager()
+                geometry = getattr(rm, "geometry", None) if rm is not None else None
+                sites = model.get_sites_cart() if geometry is not None else None
+                bonds = (geometry.pair_proxies(sites).bond_proxies
+                         if sites is not None else None)
+            except Exception:
+                bonds = geometry = None
+            if bonds is None:
+                return None
+            seen = set()
+            rows = []
+            for proxy in bonds.simple:
+                i, j = (int(s) for s in proxy.i_seqs)
+                key = (min(i, j), max(i, j))
+                if key in seen or i >= self._n_model_atoms or j >= self._n_model_atoms:
+                    continue
+                seen.add(key)
+                origin = getattr(proxy, "origin_id", None)
+                rows.append((i, j, _BOND_TYPE_BY_ORIGIN.get(
+                    int(origin) if origin is not None else 0, "covale")))
+            if self._mates or self._mate_folded:
+                # Every ASU bond has an image under each materialized op —
+                # between the ghost endpoints, or the sites folded endpoints
+                # landed on. Without this an expanded partner ASU would show
+                # atoms but no sticks, since Mol* inference is off wherever
+                # the category exists.
+                image_by_op: Dict[str, Dict[int, int]] = {}
+                for (src, op), target in self._mate_lookup.items():
+                    site = (target if target >= 0
+                            else self._mate_folded.get((src, op)))
+                    if site is not None:
+                        image_by_op.setdefault(op, {})[src] = site
+                asu_rows = list(rows)
+                for image in image_by_op.values():
+                    for i, j, type_id in asu_rows:
+                        a, b = image.get(i), image.get(j)
+                        if a is None or b is None or a == b:
+                            continue
+                        key = (min(a, b), max(a, b))
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        rows.append((a, b, type_id))
+                mappings = bonds.asu_mappings()
+            else:
+                mappings = None
+            if mappings is not None:
+                for proxy in bonds.asu:
+                    i, j = int(proxy.i_seq), int(proxy.j_seq)
+                    rt = mappings.get_rt_mx_ji(mappings.make_pair(i, j, proxy.j_sym))
+                    target = self._mate_lookup.get((j, rt.as_xyz()))
+                    if target is not None and target < 0:
+                        target = self._mate_folded.get((j, rt.as_xyz()))
+                    if target is None or target == i:
+                        continue
+                    key = (min(i, target), max(i, target))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    origin = getattr(proxy, "origin_id", None)
+                    rows.append((i, target, _BOND_TYPE_BY_ORIGIN.get(
+                        int(origin) if origin is not None else 0, "covale")))
+            return rows
+
+    def bonds(self) -> Optional[List[Tuple[int, int, str]]]:
+        """The restraint topology the viewer draws, as ``(i, j, type_id)`` rows.
+
+        Public mirror of what the ``_pxviewer_bond`` category carries: every row
+        is backed by a cctbx restraint proxy (see :meth:`_wire_bonds` for the
+        exact sources), ``type_id`` one of ``covale``/``disulf``/``metalc``/
+        ``hydrog``/``custm``. ``None`` when cctbx connectivity is unavailable or
+        ``bond_source`` is ``"infer"``. Indices are wire order — the same index
+        space selections and :meth:`focus` speak."""
+        return self._wire_bonds()
+
+    def _retopologize(self) -> None:
+        """Re-encode the topology and refresh the replay frame after the atom
+        count changed. Connected clients keep their old topology — they see the
+        new rows on reconnect/reload — and stale index-keyed replay state is
+        trimmed to the new count."""
+        self._topology = encode_bcif_arrays(
+            self._data.arrays, polymer=self._data.polymer,
+            secondary_structure=self._data.secondary_structure,
+            bonds=self._wire_bonds())
+        index = self._frame_index
+        self._frame_index += 1
+        self._last_frame = struct.pack("<II", _TAG_FRAME, index) + np.ascontiguousarray(
+            self._data.coords.astype("<f4")).tobytes()
+        self._data._polymer_atom_mask_cache = None
+        self._last_highlight_indices = [
+            i for i in self._last_highlight_indices if i < self._n_atoms]
+
+    @property
+    def bond_source(self) -> str:
+        return self._bond_source
+
+    def set_bond_source(self, source: str) -> str:
+        """Pick where drawn connectivity comes from: ``"cctbx"`` (the default —
+        the ``_pxviewer_bond`` category, Mol* inference off) or ``"infer"``
+        (no category; Mol*'s distance heuristics, for comparison figures and
+        debugging). Re-encodes the topology; connected clients pick up the
+        change on reload, so callers driving a viewer should reload the
+        viewport afterward (``app.set_bond_source`` does)."""
+        if source not in ("cctbx", "infer"):
+            raise ValueError(
+                f'bond source must be "cctbx" or "infer", got {source!r}')
+        if source != self._bond_source:
+            self._bond_source = source
+            self._retopologize()
+        return self._bond_source
+
+    def _selection_indices_with_mates(self, expression: str) -> List[int]:
+        """Resolve a selection string, handling the pxviewer-side
+        ``symmetry_mate`` predicate before delegating the rest to cctbx.
+
+        ``symmetry_mate`` alone names every ghost row; ``X and symmetry_mate``
+        the ghosts whose source atom matches ``X``; ``X and not
+        symmetry_mate`` is ``X`` (plain selectors are already ASU-only);
+        ``X or symmetry_mate`` unions in all ghosts. Anything fancier raises —
+        the predicate combines once, at the top level."""
+        e = expression.strip()
+        if _MATE_PREDICATE not in e:
+            return [int(i) for i in self._data.selection_indices(e)]
+        asu = set(range(self._n_model_atoms))
+        mate = set(self._mate_by_ghost)
+        if e == _MATE_PREDICATE:
+            return sorted(mate)
+        if e == f"not {_MATE_PREDICATE}":
+            return sorted(asu)
+        m = _MATE_HEAD_RE.match(e) or _MATE_TAIL_RE.match(e)
+        rest = m.group("rest") if m else None
+        if m is None or not rest or _MATE_PREDICATE in rest:
+            raise ValueError(
+                f"unsupported use of 'symmetry_mate' in selection {expression!r} — "
+                "it combines once, with 'and' or 'or', against a cctbx expression")
+        conj, neg = m.group("conj"), bool(m.group("neg"))
+        sel_x = {int(i) for i in self._data.selection_indices(rest)}
+        if conj == "and":
+            if neg:
+                return sorted(sel_x)
+            return sorted(g for g in mate if self._mate_by_ghost[g]["source"] in sel_x)
+        return sorted(sel_x | (asu if neg else mate))
 
     # -- graphics primitives ---------------------------------------------
 
@@ -2653,19 +3325,147 @@ class LiveSession:
             "dihedral", [a, b, c, d], {"opacity": opacity, "label": label}, id
         )
 
+    _LABEL_ATTACHMENTS = (
+        "top-left", "top-center", "top-right", "middle-right",
+        "bottom-right", "bottom-center", "bottom-left", "middle-left")
+
     def add_label(self, a: Any, text: str, *, size: Optional[float] = None,
+                  attachment: Optional[str] = None,
+                  tether_length: Optional[float] = None,
                   id: Optional[str] = None) -> Primitive:
         """Draw a floating text label at an atom group's position.
 
         ``size`` overrides the text size in Mol* units (default ~0.5 — labels
         render at a fixed display size, not scaled by the anchor's radius).
+        ``attachment`` pins the label's off-anchor direction — one of
+        ``LiveSession._LABEL_ATTACHMENTS``; the default is a round-robin fan.
+        Mol* names the text-block corner that touches the tether, so e.g.
+        ``'bottom-right'`` places the text up-LEFT of the anchor.
+        ``tether_length`` scales the leader line (requires ``attachment``).
+        :meth:`arrange_labels` picks attachments for the current camera.
         """
         if not isinstance(text, str) or not text:
             raise ValueError(f"label text must be a non-empty string, got {text!r}")
         options: dict = {"text": text}
         if size is not None:
             options["size"] = _normalized_finite(size, "label size")
+        if attachment is not None:
+            if attachment not in self._LABEL_ATTACHMENTS:
+                raise ValueError(
+                    f"label attachment must be one of: {', '.join(self._LABEL_ATTACHMENTS)}")
+            options["attachment"] = attachment
+            options["tether"] = True
+            if tether_length is not None:
+                options["tetherLength"] = _normalized_finite(tether_length, "tether length")
+        elif tether_length is not None:
+            raise ValueError("tether_length needs an explicit attachment")
         return self._add_primitive("label", [a], options, id)
+
+    def arrange_labels(self, ids: Any = None, *, camera: Optional[dict] = None,
+                       margin: float = 12.0,
+                       text_px: Optional[float] = None,
+                       tether_px: Optional[float] = None) -> dict:
+        """Re-place label primitives for the CURRENT camera view.
+
+        Projects every atom into viewport pixels, then for each label tries the
+        eight attachment directions: the label's estimated text rect sits at
+        anchor + direction * (tether + half-box). A candidate is scored by atoms
+        in front of the anchor landing inside the rect (occluded glyphs), plus
+        overlap with already-placed labels and any part off-screen; the lowest
+        score wins and the label's stored ``attachment`` is updated — so the
+        placement replays to late viewers too. A guess-and-check helper for
+        figures: deterministic for a fixed camera, so run it after orienting.
+
+        ``ids`` limits to specific primitive ids (default: all label
+        primitives). ``camera`` supplies the view explicitly — a
+        :meth:`camera_state` dict captured while the apply chain is still
+        responsive — otherwise the settled camera is queried (which waits out
+        a busy chain, and fails when no viewer answers). ``margin`` is the
+        off-screen penalty band in px. ``text_px``/``tether_px`` override the
+        label-height / leader-length estimates in pixels when the defaults
+        misjudge the render. Returns ``{primitive_id: attachment}``.
+        """
+        cam = camera if camera is not None else self.wait_camera_settled(timeout=60)
+        if not cam:
+            raise RuntimeError("arrange_labels needs a connected viewer's camera")
+        margin = _normalized_finite(margin, "label margin")
+        pos, tgt = np.asarray(cam["position"], float), np.asarray(cam["target"], float)
+        fwd = tgt - pos
+        fwd = fwd / np.linalg.norm(fwd)
+        up = np.asarray(cam["up"], float)
+        right = np.cross(fwd, up)
+        right = right / np.linalg.norm(right)
+        upv = np.cross(right, fwd)
+        w, h = float(cam["viewport"]["width"]), float(cam["viewport"]["height"])
+        tanf = math.tan(float(cam["fov"]) / 2.0)
+
+        coords = self._current_coords()
+        rel = coords - pos
+        z = rel @ fwd
+        sx = w / 2.0 + (rel @ right) / (z * tanf) * (h / 2.0)
+        sy = h / 2.0 - (rel @ upv) / (z * tanf) * (h / 2.0)
+        visible = z > 1e-6
+
+        labels = {
+            pid: msg for pid, msg in self._primitives.items()
+            if msg.get("kind") == "label"
+            and (ids is None or pid in set(ids))}
+        # Mol*'s attachment names the text-block CORNER that touches the tether,
+        # so the block displaces the opposite way: 'top-left' puts the text
+        # down-right of its anchor. Keys are the desired screen displacement
+        # (dx right, dy up) -> attachment name that produces it.
+        OPPOSITE = {"top-left": "bottom-right", "top-center": "bottom-center",
+                    "top-right": "bottom-left", "middle-right": "middle-left",
+                    "bottom-right": "top-left", "bottom-center": "top-center",
+                    "bottom-left": "top-right", "middle-left": "middle-right"}
+        DIRS = {"top-left": (-1, 1), "top-center": (0, 1), "top-right": (1, 1),
+                "middle-right": (1, 0), "bottom-right": (1, -1),
+                "bottom-center": (0, -1), "bottom-left": (-1, 0), "middle-left": (-1, 0)}
+
+        placed: List[tuple] = []   # (x0, y0, x1, y1) rects already committed
+        chosen: dict = {}
+        for pid, msg in labels.items():
+            opts = msg["options"]
+            text = opts.get("text", "?")
+            size = float(opts.get("size", 0.5))
+            tlen = float(opts.get("tetherLength", 1.4))
+            group = msg["groups"][0]
+            anchor = coords[group].mean(axis=0)
+            va = anchor - pos
+            az = float(va @ fwd)
+            ax = w / 2.0 + float(va @ right) / (az * tanf) * (h / 2.0)
+            ay = h / 2.0 - float(va @ upv) / (az * tanf) * (h / 2.0)
+            # Text geometry estimates (calibrated against a 1500px viewport:
+            # Mol* label height ~= 0.022 * size * viewport-h; char aspect ~0.6).
+            # The estimate errs small more often than large, so pad it.
+            th = (text_px if text_px is not None else 0.022 * size * h) * 1.3
+            tw = max(1.0, len(text)) * 0.6 * th
+            lead = tether_px if tether_px is not None else tlen * th
+            best, best_score = None, float("inf")
+            for direction, (dx, dy) in DIRS.items():
+                off = lead + 0.5 * math.hypot(tw * dx, th * dy)
+                cx, cy = ax + dx * off, ay - dy * off   # screen y is down
+                x0, y0, x1, y1 = cx - tw / 2, cy - th / 2, cx + tw / 2, cy + th / 2
+                inside = ((visible) & (z < az) &
+                          (sx >= x0) & (sx <= x1) & (sy >= y0) & (sy <= y1))
+                score = 10.0 * float(inside.sum())
+                for rx0, ry0, rx1, ry1 in placed:
+                    if x0 < rx1 and x1 > rx0 and y0 < ry1 and y1 > ry0:
+                        score += 5.0
+                if x0 < margin or y0 < margin or x1 > w - margin or y1 > h - margin:
+                    score += 3.0
+                if score < best_score:
+                    best, best_score = direction, score
+            opts["attachment"] = OPPOSITE[best]
+            opts["tether"] = True
+            opts["tetherLength"] = tlen
+            self._send_control(msg)
+            dx, dy = DIRS[best]
+            off = lead + 0.5 * math.hypot(tw * dx, th * dy)
+            cx, cy = ax + dx * off, ay - dy * off
+            placed.append((cx - tw / 2, cy - th / 2, cx + tw / 2, cy + th / 2))
+            chosen[pid] = OPPOSITE[best]
+        return chosen
 
     def remove_primitive(self, primitive_id: str) -> None:
         """Remove a primitive (angle/distance/dihedral/label) by its id. Thread-safe."""
@@ -2739,10 +3539,24 @@ class LiveSession:
         resolve prose via :meth:`select_by` first); omit for the whole structure. ``opacity`` sets transparency and
         ``params`` passes type-specific options. Returns the id; representations track
         streamed coordinates.
+
+        With no color argument at all the layer inherits the base representation's
+        coloring (uniform color, theme, carbon tint, or attribute coloring) rather
+        than reverting to the renderer's element-symbol default — adding a layer is
+        additive, not a restyle. Pass ``color='element-symbol'`` explicitly for the
+        default look over a colored model.
         """
         self._validate_representation_id(id)
         spec = self._make_repr_spec(
             type, color, color_value, carbon_color, on, opacity, params, id)
+        if color is None and color_value is None and carbon_color is None:
+            base = next(iter(self._representations.values()), None)
+            if base is not None:
+                for field in ("color", "colorValue", "carbonColor"):
+                    if field in base:
+                        spec[field] = base[field]
+                if "attribute" in base:
+                    spec["attribute"] = dict(base["attribute"])
         self._representations[spec["id"]] = spec
         self._send_representations()
         hook = getattr(self, "_on_attribute_coloring", None)
@@ -3534,8 +4348,6 @@ class LiveSession:
                     websocket,
                     json.dumps({"type": "interactions", "action": "set", "contacts": self._interactions_contacts}),
                 )
-            if self._computed_interactions_visible:
-                await self._locked_send(websocket, json.dumps({"type": "computed-interactions", "visible": True}))
             if self._volume_scroll_target is not None:
                 await self._locked_send(
                     websocket,
@@ -3592,6 +4404,11 @@ class LiveSession:
             if self._clashes:
                 await self._locked_send(
                     websocket, json.dumps({"type": "clashes", "action": "set", "pairs": self._clashes})
+                )
+            if self._nonbonded:
+                await self._locked_send(
+                    websocket, json.dumps({"type": "nonbonded", "action": "set",
+                                           "pairs": self._nonbonded})
                 )
             for payload in self._probe_dots_payloads.values():
                 await self._locked_send(websocket, payload)

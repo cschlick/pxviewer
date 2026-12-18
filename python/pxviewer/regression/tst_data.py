@@ -144,6 +144,32 @@ def exercise_a_single_chain_is_still_labeled_a():
     assert set(site["auth_asym_id"]) == set(["A"])
 
 
+def exercise_bond_category_carries_cctbx_connectivity():
+    """``_pxviewer_bond`` serializes (atom_1, atom_2, type_id) rows on wire
+    indices — the channel that replaces Mol*'s distance inference with
+    cctbx-declared connectivity."""
+    b = block(encode_bcif_arrays(protein_arrays(3)))
+    assert "_pxviewer_bond" not in b  # no bonds argument, no category
+
+    b = block(encode_bcif_arrays(protein_arrays(3), bonds=[]))
+    assert b["_pxviewer_bond"] == {"atom_1": [], "atom_2": [], "type_id": []}
+
+    b = block(encode_bcif_arrays(
+        protein_arrays(4),
+        bonds=[(0, 1, "covale"), (2, 3, "metalc"), (0, 2, "disulf"),
+               (1, 3, "hydrog")]))
+    assert b["_pxviewer_bond"] == {
+        "atom_1": [0, 2, 0, 1], "atom_2": [1, 3, 2, 3],
+        "type_id": ["covale", "metalc", "disulf", "hydrog"]}
+
+    for bad in (
+            [(-1, 1, "covale")], [(0, 4, "covale")], [(0, 0, "covale")],
+            [(0, 1, "other")], [(0, 1)], [(0, 1, "covale", 9)], ["abc"],
+            [(0.5, 1, "covale")], [(True, 1, "covale")], [(0, {1}, "covale")]):
+        with raises(ValueError):
+            encode_bcif_arrays(protein_arrays(4), bonds=bad)
+
+
 def exercise_malformed_atom_columns_and_options_are_rejected():
     """Every wire column must be one-dimensional, finite, the same length and
     honestly typed before BinaryCIF construction starts."""

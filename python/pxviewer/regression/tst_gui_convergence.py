@@ -20,7 +20,7 @@ from pxviewer.regression.tst_utils import _exercise_selected
 #: (persisted prefs, the viewport widget, tree-population reads, pane state).
 _PLUMBING = {
     "_active_model_id", "_can_hide", "_clip_padding",
-    "_default_model_interactions", "_default_model_reps", "_default_shown_types",
+    "_default_model_reps", "_default_shown_types",
     "_hotspot_hydrogens", "_loaded_summary", "_markers", "_minimize_idle",
     "_model_entry", "_models", "_reflections", "_settings",
     "_tug_diagnostics", "_tug_scope", "_tug_settle_seconds", "_tug_strength",

@@ -497,17 +497,14 @@ def exercise_selection_and_control_boundaries_are_strict():
                                  clip=False, context=False)
         before = (
             app._active_model_id, dict(app._scene_selection),
-            app._computed_interactions_visible, app._focus_surroundings,
+            app._focus_surroundings,
             app._tug_enabled, app._tug_into_density, app._tug_diagnostics,
             app._tug_continuous, app._maps_after_drag, app._live_diff,
             getattr(app, "_hotspot_hydrogens", False),
-            app._default_model_interactions,
             list(app._default_model_reps), set(app._default_shown_types))
         jobs_before = app.job_state()
         calls = [
             lambda: app.set_model_visible(mid, "false"),
-            lambda: app.set_model_interactions(mid, "yes"),
-            lambda: app.set_computed_interactions("yes"),
             lambda: app.set_focus_surroundings("yes"),
             lambda: app.set_tug_enabled("yes"),
             lambda: app.set_tug_into_density("yes"),
@@ -555,11 +552,10 @@ def exercise_selection_and_control_boundaries_are_strict():
                 raise AssertionError("a malformed selection/control was accepted")
         assert (
             app._active_model_id, dict(app._scene_selection),
-            app._computed_interactions_visible, app._focus_surroundings,
+            app._focus_surroundings,
             app._tug_enabled, app._tug_into_density, app._tug_diagnostics,
             app._tug_continuous, app._maps_after_drag, app._live_diff,
             getattr(app, "_hotspot_hydrogens", False),
-            app._default_model_interactions,
             list(app._default_model_reps), set(app._default_shown_types)) == before
         assert app.job_state() == jobs_before
 
@@ -583,35 +579,6 @@ def exercise_selection_and_control_boundaries_are_strict():
                 else:
                     raise AssertionError("a bad screenshot path started a job")
         assert app.job_state() == jobs
-    finally:
-        app.stop()
-
-
-def exercise_an_interactions_failure_is_reported_not_swallowed():
-    """'No overlay drawn' must not look like 'no contacts found' — a failed send
-    warns, and the recorded flag keeps matching what actually drew."""
-    import warnings
-
-    from pxviewer.appcore import AppCore
-    from pxviewer.loader import sample_structure_path
-
-    app = AppCore(port=0)
-    try:
-        app._webapp.start()
-        app.load_file(sample_structure_path())
-        mid = app._models[0]["id"]
-        entry = app._model_entry(mid)
-
-        def fail(visible):
-            raise RuntimeError("boom")
-
-        entry["session"].set_computed_interactions = fail
-        with warnings.catch_warnings(record=True) as seen:
-            warnings.simplefilter("always")
-            app.set_model_interactions(mid, True)
-        assert any("interactions" in str(w.message) for w in seen), \
-            [str(w.message) for w in seen]
-        assert not entry.get("interactions", False)
     finally:
         app.stop()
 
@@ -3180,19 +3147,6 @@ def exercise_push_bookkeeping_rolls_back_on_failure():
         app.reset_view()
         assert app._focused_residue is None
 
-        # The computed-interactions flag follows the overlay drawn — both the
-        # toggle and the load-time reset.
-        app._session = FailingControl()
-        app._computed_interactions_visible = False
-        with raises(RuntimeError):
-            app.set_computed_interactions(True)
-        assert app._computed_interactions_visible is False
-        app._computed_interactions_visible = True
-        with raises(RuntimeError):
-            app._reset_interactions()
-        assert app._computed_interactions_visible is True
-        app._session = None
-        app._computed_interactions_visible = False
     finally:
         app.stop()
 

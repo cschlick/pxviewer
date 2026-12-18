@@ -100,6 +100,28 @@ def _validated_url(url: str) -> str:
     return url
 
 
+class _Capture:
+    """A screenshot request on the viewport's job queue — a sentinel the
+    browser thread answers with the compositor frame (URLs are plain
+    strings; anything structured is a capture)."""
+    __slots__ = ("future",)
+
+    def __init__(self, future):
+        self.future = future
+
+
+class _Eval:
+    """A JS evaluation request — same thread rule as :class:`_Capture`.
+
+    The result must be JSON-serializable (the test hooks all return strings
+    or ``None``); failures resolve to the exception."""
+    __slots__ = ("js", "future")
+
+    def __init__(self, js, future):
+        self.js = js
+        self.future = future
+
+
 def try_browser_viewport(**kwargs):
     """A :class:`BrowserViewport`, or None — with the reason printed.
 
@@ -161,6 +183,37 @@ class BrowserViewport:
             return
         self._jobs.put(url)
 
+    def screenshot(self, timeout: float = 60.0) -> "bytes | None":
+        """A compositor-level capture of the page as PNG bytes.
+
+        Pixels are a viewport operation: this reads the frame the compositor
+        already drew rather than asking the page to re-read its own canvas —
+        the in-page path (``LiveSession.screenshot``) starves under headless
+        RAF throttling while the compositor still has a complete frame. The
+        capture runs on the browser thread, so it serializes behind queued
+        navigations the same way loads do. ``None`` when the browser is dead
+        or the capture errors; ``TimeoutError`` from the future is not caught
+        so callers see the real failure."""
+        if self._dead.is_set():
+            return None
+        from concurrent.futures import Future
+        fut: "Future[bytes | None]" = Future()
+        self._jobs.put(_Capture(fut))
+        return fut.result(timeout=timeout)
+
+    def evaluate(self, js: str, timeout: float = 30.0):
+        """Evaluate ``js`` on the page and return the result (or the exception).
+
+        Diagnostic surface for the page-side test hooks (``__cameraState``,
+        ``__dumpVol``, …): the alternative — a kernel round-trip through the
+        ws — can't see what the page itself has built."""
+        if self._dead.is_set():
+            return None
+        from concurrent.futures import Future
+        fut: "Future" = Future()
+        self._jobs.put(_Eval(js, fut))
+        return fut.result(timeout=timeout)
+
     def close(self) -> None:
         """Shut the browser down. Idempotent."""
         self._dead.set()
@@ -187,6 +240,12 @@ class BrowserViewport:
             ])
             page = browser.new_context(
                 viewport={"width": width, "height": height}).new_page()
+            # The page is otherwise a black box: viewer build failures and JS
+            # exceptions only surface here.
+            page.on("console", lambda m: print(
+                f"pxviewer[page:{m.type}] {m.text}", file=sys.stderr))
+            page.on("pageerror", lambda e: print(
+                f"pxviewer[page:error] {e}", file=sys.stderr))
             self._ready.put(None)
         except Exception as exc:  # noqa: BLE001 — surfaced to the caller
             self._ready.put(exc)
@@ -194,9 +253,24 @@ class BrowserViewport:
             return
 
         while True:
-            url = self._jobs.get()
-            if url is None or self._dead.is_set():
+            job = self._jobs.get()
+            if job is None or self._dead.is_set():
                 break
+            if isinstance(job, _Capture):
+                try:
+                    job.future.set_result(page.screenshot(type="png"))
+                except Exception as exc:  # noqa: BLE001 — report to the caller
+                    job.future.set_result(None)
+                    print(f"pxviewer: viewport capture failed: {exc}",
+                          file=sys.stderr)
+                continue
+            if isinstance(job, _Eval):
+                try:
+                    job.future.set_result(page.evaluate(job.js))
+                except Exception as exc:  # noqa: BLE001 — report to the caller
+                    job.future.set_result(exc)
+                continue
+            url = job
             try:
                 # domcontentloaded, not "load": Mol* keeps booting async — the
                 # ws handshake (what the app actually waits on) happens after.

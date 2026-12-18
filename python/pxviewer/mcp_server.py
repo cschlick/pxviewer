@@ -237,7 +237,10 @@ def _wait_ready(timeout: float = 60.0) -> None:
         time.sleep(0.5)
     if session is not None and session.client_count >= 1:
         try:
-            if session.screenshot(timeout=max(1.0, deadline - time.time())):
+            grab = getattr(app, "capture_frame", None)
+            shot = (grab or session.screenshot)(
+                timeout=max(1.0, deadline - time.time()))
+            if shot:
                 return
         except Exception:
             pass
@@ -269,9 +272,14 @@ def _shot_frame(session, *, timeout: float, retries: int = 6,
     timeout = _normalized_timeout(timeout)
     retries = _normalized_retries(retries)
     settle = _normalized_settle(settle)
+    # The app's capture prefers a viewport compositor when one exists —
+    # headless Chromium starves the in-page readback but its compositor
+    # still has the frame.
+    grab = getattr(_app, "capture_frame", None) if _app is not None else None
+    shot = grab if callable(grab) else session.screenshot
     png = None
     for _ in range(retries):
-        png = session.screenshot(timeout=timeout)
+        png = shot(timeout=timeout)
         if not png or not _blank_frame(png):
             return png
         time.sleep(settle)

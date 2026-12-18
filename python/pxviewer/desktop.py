@@ -1080,6 +1080,59 @@ def _reveal_in_file_manager(path) -> None:
         pass
 
 
+def _make_contacts_table_model():
+    """A QAbstractTableModel over grouped nonbonded-contact rows.
+
+    The drawn set is already scoped (a selection's or a sphere's contacts), so
+    the model simply holds the ``_contact_groups`` output — no laziness needed.
+    """
+    from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+
+    class ContactsTableModel(QAbstractTableModel):
+        HEADERS = ("Contact", "Symmetry", "Pairs", "Min Å")
+
+        def __init__(self):
+            super().__init__()
+            self._groups = []
+
+        def set_groups(self, groups) -> None:
+            self.beginResetModel()
+            self._groups = list(groups)
+            self.endResetModel()
+
+        def atoms_for_row(self, row: int):
+            return self._groups[row]["atoms"]
+
+        def rowCount(self, parent=QModelIndex()):
+            return 0 if parent.isValid() else len(self._groups)
+
+        def columnCount(self, parent=QModelIndex()):
+            return 0 if parent.isValid() else len(self.HEADERS)
+
+        def headerData(self, section, orientation,
+                       role=Qt.ItemDataRole.DisplayRole):
+            if (orientation == Qt.Orientation.Horizontal
+                    and role == Qt.ItemDataRole.DisplayRole):
+                return self.HEADERS[section]
+            return None
+
+        def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+            if not index.isValid() or role != Qt.ItemDataRole.DisplayRole:
+                return None
+            g = self._groups[index.row()]
+            col = index.column()
+            if col == 0:
+                (c1, r1, n1), (c2, r2, n2) = g["res"]
+                return f"{c1}:{n1} {r1} ↔ {c2}:{n2} {r2}"
+            if col == 1:
+                return g["op"] or "—"
+            if col == 2:
+                return g["count"]
+            return f"{g['min']:.2f}"
+
+    return ContactsTableModel()
+
+
 def _make_restraint_table_model():
     """A QAbstractTableModel over a GeometryRestraints category (built lazily post-Qt).
 
@@ -1992,11 +2045,26 @@ class ControlsWindow:
                 "selection/focus_on_apply", "true" if on else "false"))
         sl.addWidget(self._focus_on_select)
 
-        # Selection clipping is a property of the object, so it lives with the rest
-        # of the object's look: the Appearance pane's Clip sphere row ("On
-        # selection" = selections isolate, the default). The neighborhood
-        # context is likewise a standing style choice, in the Settings tab's
-        # Selection box (_build_settings_tab), where _context_on_select is built.
+        # Selection clipping is a property of the object, so its full control is
+        # the Appearance pane's Clip sphere row ("On selection" = selections
+        # isolate, the default; "Around view center"/"Fixed point" place it
+        # instead). This checkbox is the two-state view of that same state:
+        # checked <-> the model's sphere mode is "selection", and the row's
+        # dropdown reads "On selection"; Off/view/point there reads unchecked
+        # here. The persisted value is the standing policy — a new model's
+        # sphere starts armed or not from selection/clip_on_apply
+        # (_initial_sphere_mode). The neighborhood context is likewise a
+        # standing style choice, in the Settings tab's Selection box
+        # (_build_settings_tab), where _context_on_select is built.
+        self._clip_on_select = QCheckBox("Clip on selection")
+        self._clip_on_select.setToolTip(
+            "Fit the clip sphere to each applied selection — the same state as "
+            "the model's Clip sphere 'On selection' mode (Appearance pane). "
+            "Remembered across restarts as the default for models loaded later.")
+        self._clip_on_select.toggled.connect(self._on_clip_on_select_toggled)
+        sl.addWidget(self._clip_on_select)
+        self._sync_clip_on_select()
+
         # What a viewport click selects. Atom is the default — a click takes exactly
         # the atom under the cursor — while a residue-level worklist (Components, a
         # validation table) flips it to Residue, since a click there wants the whole
@@ -2161,9 +2229,37 @@ class ControlsWindow:
         self._rs_diff_btn.clicked.connect(self._on_real_space_difference)
         self._register_busy_button(self._rs_diff_btn, "Real-space difference")
         map_row.addWidget(self._rs_diff_btn)
+        self._selmap_btn = self._make_text_button(
+            "From selection",
+            "Generate a density map over the selected atoms — one Gaussian per "
+            "atom, blurred to a resolution you choose")
+        self._selmap_btn.clicked.connect(self._on_map_from_selection)
+        map_row.addWidget(self._selmap_btn)
         map_row.addStretch(1)
         map_layout.addLayout(map_row)
         layout.addWidget(map_tools)
+
+        sym_tools = QGroupBox("Symmetry mates")
+        sym_layout = QVBoxLayout(sym_tools)
+        sym_layout.addWidget(QLabel(
+            "Atoms that exist only across the asymmetric-unit boundary\n"
+            "(SYMMETRY_MATES.md: the site the file is missing):"))
+        sym_row = QHBoxLayout()
+        self._symmates_btn = self._make_text_button(
+            "Show mates…",
+            "Show symmetry-mate copies — whole residues that complete sites "
+            "crossing the asymmetric-unit boundary, or a full symmetry-"
+            "expanded partner ASU. With a selection, only the mates bonding "
+            "to it appear (select the metal, get its missing ligands)")
+        self._symmates_btn.clicked.connect(self._on_symmetry_mates)
+        sym_row.addWidget(self._symmates_btn)
+        self._symmates_hide_btn = self._make_text_button(
+            "Hide", "Drop the symmetry-mate copies")
+        self._symmates_hide_btn.clicked.connect(self._on_hide_symmetry_mates)
+        sym_row.addWidget(self._symmates_hide_btn)
+        sym_row.addStretch(1)
+        sym_layout.addLayout(sym_row)
+        layout.addWidget(sym_tools)
 
         layout.addWidget(self._build_refine_group())
 
@@ -3706,11 +3802,9 @@ class ControlsWindow:
         defaults_layout.addWidget(QLabel("Show:"))
         show_grid = QGridLayout()
         show_checks = {}
-        for i, label in enumerate(_STRUCTURE_TYPE_ORDER + ["Mol* interactions"]):
+        for i, label in enumerate(_STRUCTURE_TYPE_ORDER):
             check = QCheckBox(label)
-            shown = (self._desktop._default_model_interactions
-                     if label == "Mol* interactions"
-                     else label in self._desktop._default_shown_types)
+            shown = label in self._desktop._default_shown_types
             check.setChecked(shown)
             check.toggled.connect(
                 lambda on, value=label: self._desktop.set_default_model_show(value, on))
@@ -4041,8 +4135,7 @@ class ControlsWindow:
             lab.setMinimumWidth(80)
             r.addWidget(lab)
             r.addWidget(self._make_type_combo(
-                mid, types, set(it.get("hidden_types") or []),
-                interactions=bool(it.get("interactions"))), stretch=1)
+                mid, types, set(it.get("hidden_types") or [])), stretch=1)
             self._appearance_layout.addLayout(r)
 
             _model_live = self._desktop.model_appearance(mid)
@@ -4060,6 +4153,11 @@ class ControlsWindow:
                     lambda: self._desktop.set_model_sphere(
                         mid, (self._desktop.model_sphere_state(mid).get("mode")
                               or "view"), r, refresh=False)))
+            self._add_nonbonded_row(
+                self._desktop.model_nonbonded_state(mid),
+                on_pick=lambda mode, r: self._set_nonbonded(mid, mode, r),
+                on_radius=lambda r: self._set_nonbonded(
+                    mid, "view", r, refresh=False))
 
             if it.get("has_restraints_cif"):
                 # A ligand built here — export the pair a refinement needs: its fitted
@@ -4555,6 +4653,57 @@ class ControlsWindow:
         self._appearance_layout.addLayout(row)
         return combo, radius
 
+    def _add_nonbonded_row(self, state, on_pick, on_radius):
+        """The Contacts row — draw the close contacts cctbx tracks as thin lines.
+
+        "On selection" draws the nonbonded contacts touching the picked atoms and
+        tracks each new pick; "Around view center" draws every contact within the
+        radius of where the camera target sits — bounded, because a whole pair
+        table is spaghetti. These are proximity neighbors, not restraints: they
+        draw hairlines, never the restraint dash, and list under Geometry ▸
+        Contacts, not the restraint tables."""
+        from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel
+
+        state = dict(state or {})
+        mode = state.get("mode") or "off"
+        row = QHBoxLayout()
+        lab = QLabel("Contacts")
+        lab.setMinimumWidth(80)
+        row.addWidget(lab)
+        combo = QComboBox()
+        for text, value in (("Off", "off"),
+                            ("On selection", "selection"),
+                            ("Around view center", "view")):
+            combo.addItem(text, value)
+        idx = combo.findData(mode)
+        combo.setCurrentIndex(idx if idx >= 0 else 0)
+        radius = QDoubleSpinBox()
+        radius.setRange(0.5, 50.0)
+        radius.setDecimals(1)
+        radius.setSingleStep(0.5)
+        radius.setSuffix(" Å")
+        radius.setValue(float(state.get("radius") or 5.0))
+        radius.setEnabled(mode == "view")
+        radius.setToolTip(
+            "How far contacts reach from the view center — the pair table is "
+            "huge, so 'Around view center' bounds it to this sphere.")
+        combo.setToolTip(
+            "Draw the nonbonded contacts cctbx tracks — close neighbors, NOT "
+            "restraints. 'On selection' shows the picked atoms' contacts and "
+            "follows each new pick; 'Around view center' shows every contact "
+            "within the radius. They draw as thin lines and list under "
+            "Geometry ▸ Contacts.")
+        combo.currentIndexChanged.connect(
+            lambda _i, c=combo, r=radius: (r.setEnabled(c.currentData() == "view"),
+                                           on_pick(c.currentData(), r.value())))
+        radius.valueChanged.connect(
+            lambda v, c=combo: on_radius(float(v)) if c.currentData() == "view"
+            else None)
+        row.addWidget(combo)
+        row.addWidget(radius)
+        self._appearance_layout.addLayout(row)
+        return combo, radius
+
     def _add_box_row(self, box, on_pick, on_radius):
         """The clip box — carve the map's grid to a cube before meshing.
 
@@ -4879,6 +5028,8 @@ class ControlsWindow:
         self._restraint_subtab_start = subtabs.count()
         for key, label, columns in CATEGORIES:
             subtabs.addTab(self._build_restraint_subtab(key, columns), label)
+        self._contacts_subtab_index = subtabs.count()
+        subtabs.addTab(self._build_contacts_subtab(), "Contacts")
         subtabs.currentChanged.connect(self._on_geometry_subtab_changed)
         layout.addWidget(subtabs)
         return tab
@@ -4929,6 +5080,137 @@ class ControlsWindow:
         }
         return tab
 
+    def _build_contacts_subtab(self):
+        """The Contacts tab — the drawn nonbonded set, grouped to stay readable.
+
+        Rows are ``(residue_i, residue_j, symmetry op)`` groups of the pairs
+        ``set_nonbonded`` last computed — count and closest distance — not the
+        raw cctbx pair table, which would be an unbounded list. Clicking a row
+        selects the group's closest pair in the scene."""
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import (
+            QAbstractItemView,
+            QLabel,
+            QStackedWidget,
+            QTableView,
+            QVBoxLayout,
+            QWidget,
+        )
+
+        tab = QWidget()
+        outer = QVBoxLayout(tab)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        stack = QStackedWidget()
+        msg = QLabel(
+            "No nonbonded contacts are drawn.\n\n"
+            "Arm Contacts on the model's Appearance pane — 'On selection' draws "
+            "the picked atoms' contacts, 'Around view center' every contact "
+            "within the radius.")
+        msg.setWordWrap(True)
+        msg.setContentsMargins(12, 12, 12, 12)
+        msg.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+
+        view = QTableView()
+        model = _make_contacts_table_model()
+        view.setModel(model)
+        view.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        view.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        view.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        view.verticalHeader().setVisible(False)
+        view.setAlternatingRowColors(True)
+        view.setWordWrap(False)
+        view.horizontalHeader().setStretchLastSection(True)
+        view.selectionModel().selectionChanged.connect(
+            lambda *_: self._on_contacts_selection())
+
+        stack.addWidget(msg)   # page 0
+        stack.addWidget(view)  # page 1
+        outer.addWidget(stack)
+
+        self._contacts_tab = {
+            "stack": stack, "msg": msg, "view": view, "model": model,
+        }
+        return tab
+
+    def _contact_groups(self, mid):
+        """The drawn nonbonded rows grouped by ``(residue, residue, sym op)``."""
+        entry = self._desktop._model_entry(mid, missing_ok=True) if mid else None
+        session = entry.get("session") if entry else None
+        model = getattr(session, "model", None) if session is not None else None
+        if session is None or model is None:
+            return []
+        rows = session.nonbonded()
+        if not rows:
+            return []
+        atoms = model.get_hierarchy().atoms()
+        n_model = session.model_atom_count
+
+        def res_key(i):
+            if i >= n_model:
+                info = session.mate_info(i)
+                i = info["source"] if info else i
+            if i >= len(atoms):
+                return ("?", "?", "?")
+            atom = atoms[i]
+            rg = atom.parent().parent()
+            return (rg.parent().id.strip() or "—",
+                    f"{rg.resseq.strip()}{rg.icode.strip()}",
+                    atom.parent().resname.strip())
+
+        groups = {}
+        for r in rows:
+            ka, kb = res_key(r["a"]), res_key(r["b"])
+            lo, hi = (ka, kb) if ka <= kb else (kb, ka)
+            key = (lo, hi, r["op"] or "")
+            g = groups.get(key)
+            if g is None:
+                groups[key] = g = {"res": (lo, hi), "op": r["op"] or "",
+                                   "count": 0, "min": float("inf"), "atoms": ()}
+            g["count"] += 1
+            if r["distance"] < g["min"]:
+                g["min"] = r["distance"]
+                g["atoms"] = (r["a"], r["b"])
+        return list(groups.values())
+
+    def _fill_contacts(self) -> None:
+        """Refresh the Contacts sub-tab from the drawn nonbonded set."""
+        info = getattr(self, "_contacts_tab", None)
+        if info is None:
+            return
+        groups = self._contact_groups(self._table_model_id)
+        info["model"].set_groups(groups)
+        info["stack"].setCurrentWidget(info["view"] if groups else info["msg"])
+
+    def _on_contacts_selection(self) -> None:
+        """Contacts row -> select its closest pair (ghost endpoints resolve to
+        their ASU source — the scene selection speaks model atoms)."""
+        info = getattr(self, "_contacts_tab", None)
+        mid = self._table_model_id
+        entry = (self._desktop._model_entry(mid, missing_ok=True)
+                 if info is not None and mid else None)
+        session = entry.get("session") if entry else None
+        if session is None or getattr(session, "model", None) is None:
+            return
+        n_model = session.model_atom_count
+        picked = []
+        for idx in info["view"].selectionModel().selectedRows():
+            for i in info["model"].atoms_for_row(idx.row()):
+                if i >= n_model:
+                    mate = session.mate_info(i)
+                    i = mate["source"] if mate else None
+                if i is not None and i < n_model and i not in picked:
+                    picked.append(i)
+        if picked:
+            self._desktop._select_fragment(
+                mid, session, entry, picked, focus=False, clip=False, context=False)
+
+    def _set_nonbonded(self, mid, mode, radius=None, refresh=True) -> None:
+        """The Contacts row's verb — set the overlay, then refresh its table."""
+        self._safe(lambda: self._desktop.set_model_nonbonded(
+            mid, mode, radius, refresh=refresh))
+        self._fill_contacts()
+
     def _engage_step_view(self, view) -> None:
         """Remember a table as Space's target: the last one the user engaged keeps
         the key, so leaving its tab (or clicking the viewport) does not demote the
@@ -4951,6 +5233,8 @@ class ControlsWindow:
     def _on_geometry_subtab_changed(self, index: int) -> None:
         if index >= self._restraint_subtab_start:  # a restraint tab
             self._ensure_restraints()
+        if index == getattr(self, "_contacts_subtab_index", -1):
+            self._fill_contacts()
         # Space steps the focused table; the table you can see is the one that
         # should answer, without having to click into it first. Switching the
         # sub-tab is itself the deliberate engagement that moves the key to it.
@@ -5462,6 +5746,164 @@ class ControlsWindow:
             self._desktop.compute_real_space_difference()
         except Exception as exc:
             self._set_status(str(exc))
+
+    def _on_map_from_selection(self) -> None:
+        """Generate a density map over the selected atoms: a Gaussian at each
+        atom, summed and blurred to a nominal resolution. The result arrives as
+        an ordinary volume object."""
+        from PySide6.QtWidgets import (
+            QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QLabel,
+            QMessageBox, QVBoxLayout)
+
+        dialog = QDialog(self._window)
+        dialog.setWindowTitle("Map from selection")
+        outer = QVBoxLayout(dialog)
+        intro = QLabel(
+            "Sum a Gaussian at each selected atom into a density map — the "
+            "blur is the nominal resolution, so it reads like a real map at "
+            "that resolution.")
+        intro.setWordWrap(True)
+        outer.addWidget(intro)
+
+        form = QFormLayout()
+        res_spin = QDoubleSpinBox()
+        res_spin.setRange(0.5, 30.0)
+        res_spin.setSingleStep(0.5)
+        res_spin.setValue(4.0)
+        res_spin.setSuffix(" Å")
+        spacing_spin = QDoubleSpinBox()
+        spacing_spin.setRange(0.1, 10.0)
+        spacing_spin.setSingleStep(0.1)
+        spacing_spin.setDecimals(2)
+        spacing_spin.setValue(round(4.0 / 3.0, 2))
+        spacing_spin.setSuffix(" Å")
+        pad_spin = QDoubleSpinBox()
+        pad_spin.setRange(0.0, 50.0)
+        pad_spin.setValue(5.0)
+        pad_spin.setSuffix(" Å")
+        form.addRow("Resolution:", res_spin)
+        form.addRow("Grid spacing:", spacing_spin)
+        form.addRow("Padding:", pad_spin)
+        outer.addLayout(form)
+
+        # Spacing defaults to resolution/3 until the user overrides it.
+        auto = {"on": True}
+        def _res_changed(v):
+            if auto["on"]:
+                auto["on"] = False
+                spacing_spin.setValue(round(v / 3.0, 2))
+                auto["on"] = True
+        def _spacing_changed(_v):
+            if auto["on"]:
+                auto["on"] = False
+        res_spin.valueChanged.connect(_res_changed)
+        spacing_spin.valueChanged.connect(_spacing_changed)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Generate map")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        outer.addWidget(buttons)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            self._desktop.generate_map_from_selection(
+                resolution=res_spin.value(),
+                spacing=spacing_spin.value(),
+                padding=pad_spin.value())
+        except Exception as exc:
+            QMessageBox.warning(
+                self._window, "Could not generate map", str(exc))
+
+    def _on_symmetry_mates(self) -> None:
+        """Show symmetry-mate ghost atoms — the surgical bonded scope when a
+        selection names a site, an explicit scope choice otherwise."""
+        from PySide6.QtWidgets import (
+            QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QLabel,
+            QMessageBox, QRadioButton, QVBoxLayout)
+
+        mid = self._desktop._active_model_id
+        entry = self._desktop._model_entry(mid) if mid else None
+        session = entry["session"] if entry else None
+        model = getattr(session, "model", None)
+        symmetry = model.crystal_symmetry() if model is not None else None
+        if symmetry is None or symmetry.unit_cell() is None:
+            QMessageBox.warning(
+                self._window, "No crystal symmetry",
+                "The model has no crystal symmetry to expand "
+                "(a P1-only or boxed model has no mates).")
+            return
+        sg = symmetry.space_group()
+        n_ops = len(list(sg.smx())) - 1  # identity excluded
+        has_sel = bool(self._desktop._scene_selection.get(mid))
+
+        dialog = QDialog(self._window)
+        dialog.setWindowTitle("Symmetry mates")
+        outer = QVBoxLayout(dialog)
+        intro = QLabel(
+            "Show copies of residues generated by crystallographic symmetry. "
+            "They are read-only copies — edits move the source atom and the "
+            "copies follow." + (
+                "\nBonded scope uses the current selection: mates that bond "
+                "to it, like the ligands a symmetry axis hides." if has_sel else ""))
+        intro.setWordWrap(True)
+        outer.addWidget(intro)
+
+        form = QFormLayout()
+        bonded_radio = QRadioButton(
+            "Bonded mates" + (" to the selection" if has_sel else ""))
+        bonded_radio.setChecked(True)
+        full_radio = QRadioButton(
+            f"Full expansion ({n_ops} space-group ops" +
+            (", residues of the selection)" if has_sel else ")"))
+        form.addRow(bonded_radio)
+        form.addRow(full_radio)
+        dist_spin = QDoubleSpinBox()
+        dist_spin.setRange(1.5, 5.0)
+        dist_spin.setSingleStep(0.1)
+        dist_spin.setValue(2.7)
+        dist_spin.setSuffix(" Å")
+        dist_spin.setToolTip(
+            "Cross-boundary pairs within this distance count as bonded")
+        form.addRow("Bond cutoff:", dist_spin)
+        outer.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Show mates")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        outer.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        try:
+            if full_radio.isChecked():
+                ops = [i for i, rt in enumerate(sg.smx()) if not rt.is_unit_mx()]
+                result = self._desktop.show_symmetry_mates(mid, ops=ops)
+            else:
+                result = self._desktop.show_symmetry_mates(
+                    mid, distance_max=dist_spin.value())
+        except Exception as exc:
+            QMessageBox.warning(
+                self._window, "Could not show mates", str(exc))
+            return
+        if result["ghosts"]:
+            self._set_status(
+                f"{result['ghosts']} symmetry-mate atoms "
+                f"({', '.join(result['ops'])})")
+        else:
+            self._set_status(
+                "No mates needed — every candidate folded onto an existing site")
+
+    def _on_hide_symmetry_mates(self) -> None:
+        try:
+            self._desktop.hide_symmetry_mates()
+            self._set_status("Symmetry mates hidden")
+        except Exception as exc:
+            QMessageBox.warning(
+                self._window, "Could not hide mates", str(exc))
 
     def _on_localres_wizard(self) -> None:
         """Color a map by local resolution computed from its two half-maps.
@@ -6471,6 +6913,9 @@ class ControlsWindow:
             self._set_current_tree_row("model", changed)
         # Viewer -> Geometry: reflect the picks in the atoms + restraint tables.
         self._apply_geometry_filter()
+        # A selection-scoped Contacts overlay re-armed in the app; its table
+        # lists the new pick's contacts.
+        self._fill_contacts()
 
     def _on_atom_picked(self, mid: str, index: int, shift: bool,
                         rep: str = "") -> None:
@@ -6904,13 +7349,9 @@ class ControlsWindow:
                 if it["visible"] is None:
                     pass  # reflections: nothing drawable, so no eye to click
                 elif it["kind"] in ("model", "volume", "negative") and not self._desktop._can_hide:
-                    # Hiding is disabled on software WebGL (this VM's SwiftShader). The
-                    # original reason — "hiding segfaults the software renderer" — turned out
-                    # to be a misread of the object-tree use-after-free (the tree rebuilding
-                    # itself from inside its own item signal), which crashed on every
-                    # renderer because no renderer was involved. The block stays only
-                    # because software rendering has not been re-tested since; it is likely
-                    # safe to lift. Not a dead control: a click flashes why
+                    # Only reachable if a caller cleared _can_hide post-construction —
+                    # hiding works on software WebGL now (the old segfault was a tree
+                    # use-after-free, never the renderer). A click flashes why
                     # (see _on_tree_item_clicked).
                     if eye_shown:
                         node.setIcon(0, eye_shown)
@@ -7002,6 +7443,7 @@ class ControlsWindow:
             self._selection_label.setText(
                 self._desktop.selection_description(self._scene_selection))
         self._sync_probe_toggles()  # the dots-owning model may have been removed
+        self._sync_clip_on_select()  # active model or its sphere mode may have changed
 
     def _on_tree_current_changed(self, current, _previous) -> None:
         if self._suppress_model_events or current is None:
@@ -7024,24 +7466,19 @@ class ControlsWindow:
 
             QTimer.singleShot(0, activate)
 
-    def _make_type_combo(self, mid, types, hidden, *, interactions=False):
-        """The model's authoritative Show menu: structure types plus Mol* interactions."""
+    def _make_type_combo(self, mid, types, hidden):
+        """The model's authoritative Show menu: its structure types."""
         combo = _make_checkable_combo()
-        combo.setToolTip(
-            "Show or hide structure types and Mol*-computed interactions in this model.")
+        combo.setToolTip("Show or hide structure types in this model.")
         for label in types:
             combo.add_checkable(label, label not in hidden, label)  # before on_change
-        combo.add_checkable("Mol* interactions", interactions, "Mol* interactions")
         combo.on_change = lambda label, shown, d=mid: self._on_type_toggle(d, label, shown)
         return combo
 
     def _on_type_toggle(self, mid: str, label: str, shown: bool) -> None:
         if self._suppress_model_events:
             return
-        if label == "Mol* interactions":
-            self._desktop.set_model_interactions(mid, shown)
-        else:
-            self._desktop.set_model_type_hidden(mid, label, not shown)  # checked = shown
+        self._desktop.set_model_type_hidden(mid, label, not shown)  # checked = shown
 
     def _sync_table_model_combo(self, model_items) -> None:
         """Rebuild the table's model dropdown, following the active model unless pinned."""
@@ -7168,10 +7605,44 @@ class ControlsWindow:
 
     def _selection_flags(self):
         """The selection behavior switches, as (focus, context). Clip is not a
-        pane switch any more — it is the object's Clip sphere mode, read at the
-        selection sites themselves."""
+        flag of its own — it is the object's Clip sphere mode (the "Clip on
+        selection" checkbox and the Appearance dropdown are two views of it),
+        read at the selection sites themselves."""
         return (self._focus_on_select.isChecked(),
                 self._context_on_select.isChecked())
+
+    def _sync_clip_on_select(self) -> None:
+        """Catch the "Clip on selection" checkbox up with the active model's Clip
+        sphere mode — the readout half of the shared state (the Appearance
+        dropdown and any API caller are the other write paths). No model yet:
+        show the stored default a first model would inherit. Blocked so the
+        display can't write back and flip the preference just by being read."""
+        if getattr(self, "_clip_on_select", None) is None:
+            return  # a sync can arrive before the Selection tab is built
+        entry = self._desktop._model_entry(
+            self._desktop._active_model_id, missing_ok=True)
+        if entry is not None:
+            checked = self._desktop._sphere_state(entry)["mode"] == "selection"
+        else:
+            checked = str(self._desktop._settings.value(
+                "selection/clip_on_apply", "true")).lower() != "false"
+        self._clip_on_select.blockSignals(True)
+        try:
+            self._clip_on_select.setChecked(checked)
+        finally:
+            self._clip_on_select.blockSignals(False)
+
+    def _on_clip_on_select_toggled(self, on: bool) -> None:
+        """The write half: checked puts the active model's Clip sphere in
+        "selection" mode, unchecked turns it off — the same call the Appearance
+        dropdown's Off/"On selection" entries make. The preference is written
+        either way, so the choice also stands as the default a model loads
+        with (see _initial_sphere_mode)."""
+        self._desktop._settings.setValue(
+            "selection/clip_on_apply", "true" if on else "false")
+        mid = self._desktop._active_model_id
+        if mid is not None:
+            self._desktop.set_model_sphere(mid, "selection" if on else "off")
 
     def _push_component_selection_to_viewer(self) -> None:
         """Component rows -> the viewer: select what the rows name.

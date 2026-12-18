@@ -713,6 +713,89 @@ def sample_at_sites(map_manager: Any, sites_cart: Any, *, array: Any = None) -> 
     return out
 
 
+def gaussian_grid_from_sites(
+    sites: Any,
+    weights: Any = None,
+    *,
+    resolution: float = 4.0,
+    spacing: Any = None,
+    padding: float = 5.0,
+    max_voxels: int = 64_000_000,
+) -> Tuple[np.ndarray, Tuple[float, float, float], Tuple[int, int, int]]:
+    """A molmap-style density grid: one Gaussian per Cartesian site, summed.
+
+    ``resolution`` sets the Gaussian width — ``sigma = resolution / (pi*sqrt(2))``,
+    the ChimeraX ``molmap`` ``sigmaFactor`` convention — so the number the user
+    picks reads like a map resolution. ``spacing`` defaults to ``resolution/3``
+    and ``padding`` is the clear margin around the sites' bounding box.
+
+    Returns ``(grid, spacing, origin)`` in the conventions
+    :meth:`VolumeData.from_numpy` takes — grid point ``(i, j, k)`` sits at
+    ``(origin + index) * spacing`` in the sites' Cartesian frame.
+    """
+    pts = np.asarray(sites, dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[1] != 3 or pts.shape[0] == 0:
+        raise ValueError("map sites must be a non-empty (n, 3) coordinate array")
+    if not np.isfinite(pts).all():
+        raise ValueError("map sites must be finite")
+    n_sites = pts.shape[0]
+    if weights is None:
+        w = np.ones(n_sites, dtype=np.float64)
+    else:
+        w = np.asarray(weights, dtype=np.float64).reshape(-1)
+        if w.shape[0] != n_sites or not np.isfinite(w).all():
+            raise ValueError("site weights must be finite and one per site")
+
+    res = _finite_number(resolution, "map resolution")
+    if res <= 0:
+        raise ValueError(f"map resolution must be positive, got {resolution!r}")
+    if spacing is None:
+        spacing = res / 3.0
+    if np.isscalar(spacing):
+        sp = (_finite_number(spacing, "map spacing"),) * 3
+    else:
+        seq = _sequence(spacing, "map spacing")
+        if len(seq) != 3:
+            raise ValueError("map spacing must be a scalar or three values")
+        sp = tuple(_finite_number(s, "map spacing") for s in seq)
+    if min(sp) <= 0:
+        raise ValueError(f"map spacing must be positive, got {spacing!r}")
+    sp = np.asarray(sp, dtype=np.float64)
+    pad = _finite_number(padding, "map padding")
+    if pad < 0:
+        raise ValueError(f"map padding must be nonnegative, got {padding!r}")
+    max_voxels = _positive_int(max_voxels, "map voxel cap")
+
+    lo = pts.min(axis=0) - pad
+    hi = pts.max(axis=0) + pad
+    origin = np.floor(lo / sp).astype(np.int64)
+    dims = np.ceil((hi - origin * sp) / sp).astype(np.int64) + 1
+    if int(dims.prod()) > max_voxels:
+        raise ValueError(
+            f"map would be {tuple(dims)} ({int(dims.prod()):,} voxels) — "
+            "coarsen the grid spacing or raise the resolution")
+
+    grid = np.zeros(tuple(int(d) for d in dims), dtype=np.float32)
+    sigma = res / (np.pi * np.sqrt(2.0))
+    cutoff = 3.0 * sigma
+    inv2 = -0.5 / (sigma * sigma)
+    world0 = origin * sp  # cartesian position of grid vertex (0, 0, 0)
+    for p, wgt in zip(pts, w):
+        i0 = np.maximum(np.ceil((p - cutoff - world0) / sp).astype(np.int64), 0)
+        i1 = np.minimum(
+            np.floor((p + cutoff - world0) / sp).astype(np.int64) + 1, dims)
+        if (i1 <= i0).any():
+            continue
+        dx = world0[0] + np.arange(i0[0], i1[0]) * sp[0] - p[0]
+        dy = world0[1] + np.arange(i0[1], i1[1]) * sp[1] - p[1]
+        dz = world0[2] + np.arange(i0[2], i1[2]) * sp[2] - p[2]
+        grid[i0[0]:i1[0], i0[1]:i1[1], i0[2]:i1[2]] += wgt * np.exp(
+            inv2 * (dx[:, None, None] ** 2
+                    + dy[None, :, None] ** 2
+                    + dz[None, None, :] ** 2)).astype(np.float32)
+    return grid, tuple(float(s) for s in sp), tuple(int(o) for o in origin)
+
+
 def _encode_affine_grid(map_manager: Any) -> bytes:
     """The affine + f32 grid common to every live map payload, without any per-payload
     header: everything the browser needs to *place* a grid but nothing about how to draw it.

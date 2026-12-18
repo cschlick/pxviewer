@@ -108,31 +108,13 @@ def exercise_interactions_are_replayed_to_a_late_client():
         run_client(scenario)
 
 
-def exercise_computed_interactions_are_a_toggle():
-    """Mol* computes these itself, so the session only says whether to show them."""
+def exercise_computed_interactions_are_gone():
+    """pxviewer draws only what cctbx objects contain — Mol*'s inference is off."""
     with session() as live:
-        async def scenario():
-            async with client(live) as ws:
-                live.set_computed_interactions(True)
-                assert await next_text(ws, "computed-interactions") == {
-                    "type": "computed-interactions", "visible": True}
-                live.hide_computed_interactions()
-                assert await next_text(ws, "computed-interactions") == {
-                    "type": "computed-interactions", "visible": False}
-
-        run_client(scenario)
-
-
-def exercise_computed_interactions_are_replayed_to_a_late_client():
-    with session() as live:
-        live.show_computed_interactions()
-
-        async def scenario():
-            async with client(live) as ws:
-                assert await next_text(ws, "computed-interactions") == {
-                    "type": "computed-interactions", "visible": True}
-
-        run_client(scenario)
+        for name in ("set_computed_interactions", "show_computed_interactions",
+                     "hide_computed_interactions"):
+            assert not hasattr(live, name), name
+        assert not hasattr(live, "_computed_interactions_visible")
 
 
 # -- clashes ------------------------------------------------------------------
@@ -328,7 +310,7 @@ def exercise_boolean_controls_do_not_accept_truthy_values():
     with session() as live:
         state = (
             live._structure_visible, dict(live._volume_visibility),
-            dict(live._volume_negative_hidden), live._computed_interactions_visible,
+            dict(live._volume_negative_hidden),
             live._localres_visible, live._tug_mode, live._focus_surroundings,
             dict(live._representations), dict(live._primitives),
             live._attribute_counter)
@@ -336,7 +318,6 @@ def exercise_boolean_controls_do_not_accept_truthy_values():
             lambda: live.set_structure_visible("false"),
             lambda: live.set_volume_visible("volume-1", "false"),
             lambda: live.set_volume_negative_visible("volume-1", "false"),
-            lambda: live.set_computed_interactions("yes"),
             lambda: live.set_localres_visible("yes"),
             lambda: live.set_tug_mode("yes"),
             lambda: live.set_focus_surroundings("yes"),
@@ -357,7 +338,7 @@ def exercise_boolean_controls_do_not_accept_truthy_values():
                 call()
         assert (
             live._structure_visible, dict(live._volume_visibility),
-            dict(live._volume_negative_hidden), live._computed_interactions_visible,
+            dict(live._volume_negative_hidden),
             live._localres_visible, live._tug_mode, live._focus_surroundings,
             dict(live._representations), dict(live._primitives),
             live._attribute_counter) == state
