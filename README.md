@@ -534,16 +534,10 @@ reference atoms rather than fixed points, their endpoints **track the streamed
 coordinates**. The set is replayed to viewers that connect later. (See the
 `interactions` demo.)
 
-**Computed — Mol\* infers them.** When Python doesn't have a contact table — e.g.
-a structure loaded and parsed entirely in the browser — let Mol\* compute the
-contacts on every structure in the scene:
-
-```python
-session.set_computed_interactions(True)   # or show_/hide_computed_interactions()
-```
-
-In the desktop app the **Show computed interactions** button under *Display*
-toggles this.
+pxviewer is exclusively a viewer for what cctbx objects contain — there is **no
+computed-contact path**. Mol\*'s inference (its `'interactions'` representation
+and computed-interactions custom prop) is disabled outright: every dashed
+contact on screen is a pair Python supplied, extracted from a cctbx object.
 
 ### Clashes
 
@@ -767,7 +761,6 @@ WebSocket; binary messages are little-endian and begin with a `uint32` tag.
 | server → client | primitive | JSON `{"type":"primitive","action":"add"\|"remove"\|"clear","kind":…,"id":str,"groups":[[int…]…],"options":{…}}` |
 | server → client | representations | JSON `{"type":"representations","reprs":[{id,type,color?,colorValue?,on?,opacity?,params?,attribute?},…]}` (`color:"attribute"` + `attribute:{key,domain,palette}` colors by the per-atom values sent under `key` on the attribute channel) |
 | server → client | interactions | JSON `{"type":"interactions","action":"set","contacts":[{kind,a,b,description?},…]}` or `{"type":"interactions","action":"clear"}` (explicit typed contacts) |
-| server → client | computed-interactions | JSON `{"type":"computed-interactions","visible":bool}` (Mol\*-inferred contacts) |
 | server → client | clashes | JSON `{"type":"clashes","action":"set","pairs":[{a,b},…]}` or `{"type":"clashes","action":"clear"}` (steric clashes, drawn red) |
 | server → client | mouse-selection-mode | JSON `{"type":"mouse-selection-mode","enabled":bool}` |
 | server → client | camera-state | JSON `{"type":"camera-state","reqId":int}` — answered by `camera-state-result` |

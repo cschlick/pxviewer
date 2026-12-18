@@ -119,7 +119,7 @@ Load two models and one map first.
      sane numbers and units (Å² for B); **Fit** snaps the range to the model; **Reset**
      restores defaults; typing your own range recolors and then *stays put* — nothing
      silently recomputes your scale afterwards.
-3. Open the structure-type dropdown; toggle Water, Protein, Mol* interactions.
+3. Open the structure-type dropdown; toggle Water, Protein.
    - **Watch for:** the click that opens the popup does not itself toggle an item;
      each toggle hides/shows just that class; everything-off leaves an empty but stable
      viewport.

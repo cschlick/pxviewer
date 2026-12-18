@@ -38,3 +38,10 @@ and user-controlled instead of emergent. Decision at the time: keep
 one-rep-per-model plus the one automatic neighborhood layer (simple,
 predictable), and build this only when mixed persistent views are missed in
 real work.
+
+## Symmetry mates
+
+**Today:** every semantic layer assumes atoms live in the asymmetric unit —
+nothing can draw, select, or tabulate a symmetry mate, so cross-symmetry
+bonds (a threefold metal site, a disulfide on a special position) are
+unrepresentable. Design and slice order: `SYMMETRY_MATES.md`.
