@@ -829,6 +829,23 @@ function resolvePalette(palette: any): any {
  * Builds the Mol* state tree once from a topology BinaryCIF and exposes an
  * `update()` that swaps coordinates in place. Also forwards pick events.
  */
+/**
+ * The nodes that hide and show with a model: overlays that belong to it. Deliberately
+ * not `localresSurface` -- that is a loaded map's own drawing (its colored
+ * representation), with its own checkbox. Listing it here once hid the map with the
+ * model and, worse, re-showed a map the user had hidden.
+ */
+export function modelOverlayRoots(viewer: any): (StateObjectSelector | undefined)[] {
+    const roots: (StateObjectSelector | undefined)[] = [
+        viewer.interactionsNode, viewer.clashesNode, viewer.nonbondedNode, viewer.mapVolume,
+        viewer.hotspotVolume, viewer.hotspotRepr,
+        ...viewer.primitives.values(),
+    ];
+    for (const nodes of viewer.probeChannels.values()) roots.push(...nodes);
+    for (const nodes of viewer.markupChannels.values()) roots.push(...nodes);
+    return roots;
+}
+
 export class LiveViewer {
     private liveTraj!: StateObjectSelector<SO.Molecule.Trajectory, LiveTrajectory>;
     private structure!: StateObjectSelector<SO.Molecule.Structure>;
@@ -2497,14 +2514,7 @@ export class LiveViewer {
         if (this.structure?.ref) {
             setSubtreeVisibility(this.plugin.state.data, this.structure.ref, !visible);
         }
-        const roots: (StateObjectSelector | undefined)[] = [
-            this.interactionsNode, this.clashesNode, this.nonbondedNode, this.mapVolume,
-            this.hotspotVolume, this.hotspotRepr, this.localresSurface,
-            ...this.primitives.values(),
-        ];
-        for (const nodes of this.probeChannels.values()) roots.push(...nodes);
-        for (const nodes of this.markupChannels.values()) roots.push(...nodes);
-        for (const node of roots) {
+        for (const node of modelOverlayRoots(this)) {
             if (node?.ref && this.plugin.state.data.tree.transforms.has(node.ref)) {
                 setSubtreeVisibility(this.plugin.state.data, node.ref, !visible);
             }

@@ -36,7 +36,8 @@ _esbuild = next(iter(sorted(glob.glob(os.path.join(_vendored, "bin", "esbuild"))
                             + glob.glob(os.path.join(_vendored, "esbuild.exe")))), "")
 if not os.path.isdir(_frontend):
     skip("no frontend/ in this tree (installed package)")
-for _test in ("localres-grids.test.ts", "camera-lock.test.ts", "live-wire.test.ts"):
+for _test in ("localres-grids.test.ts", "camera-lock.test.ts", "live-wire.test.ts",
+              "structure-visible.test.ts"):
     if not os.path.isfile(os.path.join(_frontend, "src", _test)):
         skip(f"frontend test {_test} not present")
 node = shutil.which("node")
@@ -73,6 +74,10 @@ def exercise_the_camera_lock_sends_only_the_flag():
 
 def exercise_malformed_live_wire_payloads_are_dropped():
     _run_frontend_test("live-wire.test.ts", "OK (live wire boundaries)")
+
+
+def exercise_hiding_a_model_leaves_the_colored_map_alone():
+    _run_frontend_test("structure-visible.test.ts", "OK (structure visibility)")
 
 
 def run():
