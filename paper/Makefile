@@ -22,6 +22,11 @@ fig_gui.png: figure1.pxview.json regen_figure.py FORCE
 fig_validation.png: fig_validation.py FORCE
 	$(PYTHON) fig_validation.py
 
+# Map-model agreement and local resolution: fetches 9R04 / EMD-53478 (cached
+# in the app's working directory) and opens the real desktop windows.
+fig_mapmodel.png: fig_mapmodel.py FORCE
+	$(PYTHON) fig_mapmodel.py
+
 FORCE:
 
 pxviewer.pdf: pxviewer.tex $(FIGURES)

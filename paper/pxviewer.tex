@@ -257,9 +257,29 @@ Two further tools consolidate the picture.
   \label{fig:hotspots}}
 \end{figure}
 
-\subsection{Real space map-model aggreement}
+\subsection{Real space map-model agreement}
 
-A deposited cryo-EM resolution is a global average; \pxviewer{} computes local resolution and colors the structure or map by it, making the soft-periphery/sharp-core distinction directly visible.
+Geometry validation asks whether a model is plausible; it does not ask whether the model is where the data put it.
+For a model paired with a map, \pxviewer{} colors the model by how well each atom agrees with the density, on a fixed absolute scale so that a color means the same thing on every structure.
+Two measures are offered, both computed by cctbx against the model as it currently stands: the local map--model correlation, in which the experimental map is correlated with a map calculated from the model in a 2~\AA{} sphere around each atom, and the Q-score \citep{qscore2020}, which scores the radial density profile around each atom against that of a well-resolved atom.
+On a ribbon, which draws residues rather than atoms, each residue takes the value of its worst atom (Fig.~\ref{fig:mapmodel}a).
+
+\paragraph{Local resolution.}
+A poor fit is not always a modeling error: the density may simply not be good enough there to say.
+A deposited cryo-EM resolution is one number for the whole reconstruction, and almost no map is uniform.
+Given the two half-maps, \pxviewer{} computes a local-resolution map with cctbx --- the resolution at which the local half-map Fourier shell correlation falls to 0.143 at each point --- and colors the map surface by it (Fig.~\ref{fig:mapmodel}b); for an EMDB entry the half-maps are fetched alongside the map.
+The color range is set explicitly rather than following the contour, so a figure's colors keep their meaning across thresholds, and can be fitted on request to the values the current contour shows.
+Read side by side, the two colorings separate the regions where the model disagrees with good density, which are worth rebuilding, from those where the map is too soft to support any detailed model.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\textwidth]{fig_mapmodel.png}
+  \caption{Map--model agreement and local resolution for p53 bound to the nucleosome (PDB 9R04, EMD-53478), a reconstruction quoted at 4.2~\AA{}; both panels are taken through the same camera.
+  (a)~The model as a ribbon colored by local map--model correlation, each residue taking the value of its worst atom, from pink (0 or below) to teal (1). The histone core fits its density; the DNA ends and the p53 domains at the right do not.
+  (b)~The map surface, at its opening contour, colored by local resolution computed from the two deposited half-maps, from blue (4.2~\AA{}) to red (7.4~\AA{}); the range is fitted to the values on the displayed surface. The core is resolved close to the quoted figure, while the periphery, where the model agrees least, is several {\aa}ngstr{\"o}m worse.
+  Both panels are real viewport captures produced by \texttt{fig\_mapmodel.py}; the color bars are typeset beneath them from the ranges the application reports.
+  \label{fig:mapmodel}}
+\end{figure}
 
 %% =====================================================================
 \section{Interactive workflows}
