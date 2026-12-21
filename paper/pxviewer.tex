@@ -386,25 +386,32 @@ All of these put the viewer inside the notebook, owned by its kernel and by the 
 \pxviewer{} runs the other direction: the kernel belongs to the application, and the notebook is a client of it.
 There is no widget in the cell to go stale; a terminal session, a notebook and an MCP agent observe and drive the same running scene, and closing the client leaves the viewer --- and the state it displays --- intact.
 
-\section{Agentic control through MCP}
+\section{Agentic control through code execution}
 \label{sec:mcp}
 
-\pxviewer{} exposes a Model Context Protocol (MCP) server, so an external agent --- a language-model client, a pipeline script or another program --- can drive the \emph{visible} viewer rather than a headless approximation of it.
-The server attaches to a running application over HTTP for interactive sessions, or spawns its own instance over stdio; in both cases the user watches the same window the agent is manipulating, which makes an automated figure-construction sequence inspectable and interruptible.
-Where no display exists at all, the spawned instance is the GUI-agnostic core: the Mol* page runs in headless Chromium, so frames, screenshots and saved views are the same rendered output the desktop would produce --- \texttt{python -m pxviewer mcp} works unchanged on a figure-generation box, with no X11 or Qt widgets involved.
-
-Rather than mirror the API through a schema of wrapped verbs, the server hands the agent the application's own Python kernel: one tool, \texttt{python(code)}, executes in the same namespace the Console tab shows (Sec.~\ref{sec:scripting} describes the bindings; Table~\ref{tab:console} lists them).
+An agent drives \pxviewer{} the way a user at the console does: by executing Python in the application's own kernel.
+There is no separate agent API.
+One tool, \texttt{python(code)}, runs in the same namespace the Console tab shows (Sec.~\ref{sec:scripting} describes the bindings; Table~\ref{tab:console} lists them), and the Model Context Protocol (MCP) is the transport that carries the code in and the result out, not the interface itself.
 The objects are the API --- \texttt{session.model} is the real \emph{mmtbx} model, selections made by executed code \emph{are} the application's selections, and names assigned in one call persist for the next, so an agent can stage intermediate cctbx objects in the namespace rather than re-deriving them.
 Discovery is the namespace's own: the agent reads \texttt{api} and \texttt{help}, inspects \texttt{dir(session)}, and composes verbs the same way a user at the console would.
 What remains as named tools is what execution cannot do as well --- viewport liveness, page recovery, and binary image output (Table~\ref{tab:mcp}).
 
+The agent --- a language-model client, a pipeline script or another program --- drives the \emph{visible} viewer rather than a headless approximation of it.
+The server attaches to a running application over HTTP for interactive sessions, or spawns its own instance over stdio; in both cases the user watches the same window the agent is manipulating, which makes an automated figure-construction sequence inspectable and interruptible.
+Where no display exists at all, the spawned instance is the GUI-agnostic core: the Mol* page runs in headless Chromium, so frames, screenshots and saved views are the same rendered output the desktop would produce --- \texttt{python -m pxviewer mcp} works unchanged on a figure-generation box, with no X11 or Qt widgets involved.
+
+This is the pattern now described as code execution with MCP \citep{anthropic_codeexec2025} or ``Code Mode'' \citep{cloudflare_codemode2025}: an agent composes more reliably, and at lower cost, by writing code against an API than by calling a large catalogue of tools one at a time, because intermediate results stay in the execution environment rather than passing through the model.
+Those systems arrive at a code API by wrapping an existing tool catalogue.
+Here nothing is wrapped: the code interface is the application's native one, with the docstrings, exceptions and return types of the cctbx objects themselves, so the agent writes against the same contract a human scripter does.
+
 The cost of that choice is real, and it is deliberate.
 A schema of named verbs is also a capability boundary --- a host can grant or deny each operation --- and \texttt{python(code)} collapses that to a single permission: execute code in the application's process.
-This is the code-execution pattern Anthropic's own MCP guidance recommends for composable APIs, on the reasoning that an agent composes more faithfully through real objects than through a large catalogue of thin wrappers; it suits a viewer whose value is exactly the breadth a live cctbx model exposes, provided the trust envelope is drawn correctly.
+\pxviewer{} does not sandbox the code: it must reach the live objects to be useful, so the boundary is drawn around who can reach the kernel rather than around what the code can do.
+That suits a single-user desktop tool, where the agent is granted exactly the trust a console user already has, and it would not suit a shared or networked service.
 
 \begin{table}[H]
 \centering
-\caption{The MCP surface: one execution tool, plus operational plumbing that exec cannot do as well.
+\caption{What travels over MCP: one execution tool, plus operational plumbing that exec cannot do as well.
 Everything the console can express is reachable through \texttt{python}.}
 \label{tab:mcp}
 \begin{tabular}{@{}lp{10.5cm}@{}}
@@ -431,7 +438,7 @@ replayed on reconnect \\
 Two properties are treated as contract rather than convention.
 First, \emph{actions report postconditions, not requests}: exec'd code returns the real exception with its traceback, so a failed call cannot masquerade as success; \texttt{save\_screenshot} returns only after the bytes are on disk; and every background job --- fetch, validation, map computation --- records its outcome where \texttt{status} can read it.
 Second, \emph{the state is shared, not mirrored}: an agent reading \texttt{session.model.get\_sites\_cart()} holds the same array the panels are showing, and a selection it makes is simultaneously the selection the tables highlight --- there is no agent-only representation to keep in sync.
-The trust envelope is therefore drawn tightly: the endpoint listens on loopback only and refuses requests carrying a browser \texttt{Origin} header, so it gives an agent the same trust a console user already has without becoming a network surface.
+The boundary on who can reach the kernel is drawn tightly: the endpoint listens on loopback only and refuses requests carrying a browser \texttt{Origin} header, so it does not become a network surface.
 
 Recovery is likewise agent-visible.
 Because every viewport message queues behind serialized scene work, a single slow state-tree update makes a healthy page look dead; \texttt{ping} bypasses that chain and reports which update is holding it and for how long, distinguishing ``busy'' from ``wedged''.
@@ -559,6 +566,14 @@ Describing and sharing molecular visualizations using the MolViewSpec toolkit.
 
 \bibitem{molview} \emph{molview}: a Mol*-based protein viewer for Jupyter notebooks with a py3Dmol-compatible API.
 \url{https://github.com/54yyyu/molview}
+
+\bibitem{anthropic_codeexec2025} Jones A, Kelly C (2025).
+Code execution with MCP: building more efficient agents.
+Anthropic Engineering, \url{https://www.anthropic.com/engineering/code-execution-with-mcp}
+
+\bibitem{cloudflare_codemode2025} Cloudflare (2025).
+Code Mode: the better way to use MCP.
+The Cloudflare Blog, \url{https://blog.cloudflare.com/code-mode/}
 
 \end{thebibliography}
 \end{document}
